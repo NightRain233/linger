@@ -38,13 +38,14 @@ const host = () => {
 };
 
 describe("createInboxSourceFeature", () => {
-  it("matches only Meta Contexts", () => {
+  it("matches meta, alter_ego, and document Contexts", () => {
     const feature = createInboxSourceFeature({
       wakes: registrar(),
       host: host().host,
     });
     expect(featureMatches(feature, { contextKind: "meta" })).toBe(true);
-    expect(featureMatches(feature, { contextKind: "alter_ego" })).toBe(false);
+    expect(featureMatches(feature, { contextKind: "alter_ego" })).toBe(true);
+    expect(featureMatches(feature, { contextKind: "document" })).toBe(true);
   });
 
   it("fails assembly without the registrar or host capability", () => {
@@ -56,33 +57,52 @@ describe("createInboxSourceFeature", () => {
     ).toThrow("inbox-source feature requires wakes and host");
   });
 
-  it("hands each wake for the bound Context to the host and unregisters on release", async () => {
-    const wakes = registrar();
-    const hostFixture = host();
-    const feature = createInboxSourceFeature({
-      wakes,
-      host: hostFixture.host,
-    });
-    const { context } = makeTestFeatureContext();
-    const composed = composeContextFeatures({ context, features: [feature] });
-    expect(composed.matched).toEqual([INBOX_SOURCE_FEATURE_ID]);
-    await composed.bindSources({ bootstrap: "new" });
+  it.each([
+    {
+      kind: "meta" as const,
+      agentId: "agent-1",
+      roomId: "room-1",
+    },
+    {
+      kind: "alter_ego" as const,
+      agentId: "agent-1",
+      taskId: "task-1",
+    },
+    {
+      kind: "document" as const,
+      agentId: "agent-1",
+      documentId: "doc-1",
+    },
+  ])(
+    "hands each wake for bound $kind Context to the host and unregisters on release",
+    async (ref) => {
+      const wakes = registrar();
+      const hostFixture = host();
+      const feature = createInboxSourceFeature({
+        wakes,
+        host: hostFixture.host,
+      });
+      const { context } = makeTestFeatureContext({ ref });
+      const composed = composeContextFeatures({ context, features: [feature] });
+      expect(composed.matched).toEqual([INBOX_SOURCE_FEATURE_ID]);
+      await composed.bindSources({ bootstrap: "new" });
 
-    expect(wakes.targets).toHaveLength(1);
-    expect(wakes.targets[0]!.ref).toEqual(context.ref);
-    wakes.targets[0]!.wake("queued");
-    wakes.targets[0]!.wake("steered");
-    expect(hostFixture.wakes.map(({ kind }) => kind)).toEqual([
-      "queued",
-      "steered",
-    ]);
-    // The host receives only the restricted bound context.
-    const bound = hostFixture.wakes[0]!.context;
-    expect(bound.signal).toBe(context.signal);
-    expect(bound).not.toHaveProperty("steer");
-    expect(bound).not.toHaveProperty("followUp");
+      expect(wakes.targets).toHaveLength(1);
+      expect(wakes.targets[0]!.ref).toEqual(context.ref);
+      wakes.targets[0]!.wake("queued");
+      wakes.targets[0]!.wake("steered");
+      expect(hostFixture.wakes.map(({ kind }) => kind)).toEqual([
+        "queued",
+        "steered",
+      ]);
+      // The host receives only the restricted bound context.
+      const bound = hostFixture.wakes[0]!.context;
+      expect(bound.signal).toBe(context.signal);
+      expect(bound).not.toHaveProperty("steer");
+      expect(bound).not.toHaveProperty("followUp");
 
-    await composed.release();
-    expect(wakes.stops).toEqual([wakes.targets[0]]);
-  });
+      await composed.release();
+      expect(wakes.stops).toEqual([wakes.targets[0]]);
+    },
+  );
 });

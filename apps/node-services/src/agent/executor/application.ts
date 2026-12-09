@@ -476,7 +476,11 @@ export const createAgentManagerApplication = (
       stateRevision,
     );
     if (!record) return false;
-    agentManager.scheduleContextPreparation(record.ref);
+    // Unused-Room preparation applies only to change hints; a work wake
+    // carries queued input and must not queue preparation ahead of its claim.
+    if (mode === "changed") {
+      agentManager.scheduleContextPreparation(record.ref);
+    }
     return true;
   };
   const refreshRuntimeContext = (contextKey: string, stateRevision?: string) =>

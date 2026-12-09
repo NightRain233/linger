@@ -32,8 +32,10 @@ export interface InboxSourceFeatureDeps {
 /**
  * The Inbox is the Context's source of TeamHub input. TeamHub queues a Run or
  * a steer in the transaction that writes each Message; on Context binding
- * this feature registers the bound instance for that Context's wake hints and
- * hands each one to the host. The registration stops with the Context.
+ * every Context kind registers the bound instance for wake hints and fallback
+ * waiting-Run scans so queued Runs on Meta, AlterEgo, and Document Contexts
+ * are taken up and recovered without a process restart. The registration stops
+ * with the Context.
  */
 export function createInboxSourceFeature(
   deps: InboxSourceFeatureDeps,
@@ -42,7 +44,7 @@ export function createInboxSourceFeature(
     throw new Error("inbox-source feature requires wakes and host");
   return defineFeature({
     id: INBOX_SOURCE_FEATURE_ID,
-    match: { contextKinds: ["meta"] },
+    match: { contextKinds: ["meta", "alter_ego", "document"] },
     context: {
       ports: { onContextBound: {} },
       create: (context) => ({

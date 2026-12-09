@@ -1647,7 +1647,7 @@ export class ContextExecutor<TRuntimeSettings> {
     this.#assertNotStopped();
     const runId = await this.#requireState().enqueueTrustedTurn(messages);
     this.#inputEpoch += 1;
-    this.#log("debug", "trusted_turn.persisted", {
+    this.#log("info", "trusted_turn.persisted", {
       runId,
       messageCount: messages.length,
       messageIds: messages.map(({ messageId }) => messageId),

@@ -87,17 +87,30 @@ describe("RunWakeDispatcher", () => {
     dispatcher.close();
   });
 
-  it("wakes every waiting Context the fallback scan lists, even after a lost hint", async () => {
+  it("wakes every waiting Context the fallback scan lists and logs scan_finished at info when waiting > 0 and debug when 0", async () => {
+    const log = logger();
+    const listWaitingContexts = vi
+      .fn<(signal: AbortSignal) => Promise<readonly string[]>>()
+      .mockResolvedValueOnce([key])
+      .mockResolvedValueOnce([]);
     const dispatcher = new RunWakeDispatcher({
       claimContext: async () => true,
-      listWaitingContexts: async () => [key],
-      logger: logger(),
+      listWaitingContexts,
+      logger: log,
     });
     const bound = target();
     dispatcher.registerTarget(bound.value);
     await dispatcher.scanNow();
     // The scan does not know whether a Run or a steer waits, so it reads.
     expect(bound.kinds).toEqual(["steered"]);
+    expect(log.log).toHaveBeenCalledWith("info", "run_wake.scan_finished", {
+      waitingContextCount: 1,
+    });
+
+    await dispatcher.scanNow();
+    expect(log.log).toHaveBeenCalledWith("debug", "run_wake.scan_finished", {
+      waitingContextCount: 0,
+    });
     dispatcher.close();
   });
 

@@ -293,6 +293,7 @@ export class RunnerOperationState {
   readonly #priority: RunPriority;
   #yieldSessionId?: string;
   #yieldRequested = false;
+  #yielded = false;
   #yieldOverdue = false;
   #yieldTimer: ReturnType<typeof setTimeout> | undefined;
   #stopTimer: ReturnType<typeof setTimeout> | undefined;
@@ -418,6 +419,11 @@ export class RunnerOperationState {
   /** The terminal envelope type, once the Operation ended. */
   get outcomeType(): string | undefined {
     return this.#outcomeEnvelope?.type;
+  }
+
+  /** Whether the Operation ended via an accepted scheduler yield. */
+  get yielded(): boolean {
+    return this.#yielded;
   }
 
   /** The Runtime's failure code, when the Operation failed with one. */
@@ -1010,13 +1016,18 @@ export class RunnerOperationState {
           this.#phase = "running";
           this.#backgroundTools = [];
         }
+        // Pi emits status.changed: working only once model output starts
+        // (leaving thinking or streaming a tool call), whereas Claude emits
+        // EventStatus without a turn ID at session init before model work.
         if (
           envelope.event.type === "tool.called" ||
           envelope.event.type === "tool.returned" ||
           envelope.event.type === "model.responded" ||
           envelope.event.type === "message.delta" ||
           (envelope.event.type === "status.changed" &&
-            envelope.event.status === "thinking")
+            (envelope.event.status === "thinking" ||
+              (envelope.event.status === "working" &&
+                this.start.runtime_type === "pi")))
         )
           this.#observedNativeWork = true;
         if (envelope.event.type === "human_interaction.requested") {
@@ -1095,18 +1106,21 @@ export class RunnerOperationState {
       case "operation.cancelled": {
         const id = this.#yieldSessionId;
         const runtime = this.start.runtime_type;
-        const error =
-          this.#yieldRequested && id && envelope.reason === "scheduler_yield"
-            ? new ProviderRunYieldedError(
-                namesOwnSession(runtime)
-                  ? { threadId: id }
-                  : {
-                      provider: runtime,
-                      sessionId: id,
-                      lingerMaterialized: true,
-                    },
-              )
-            : new RunnerOperationError("cancelled", envelope.reason, false);
+        const yielded = Boolean(
+          this.#yieldRequested && id && envelope.reason === "scheduler_yield",
+        );
+        if (yielded) this.#yielded = true;
+        const error = yielded
+          ? new ProviderRunYieldedError(
+              namesOwnSession(runtime)
+                ? { threadId: id! }
+                : {
+                    provider: runtime,
+                    sessionId: id!,
+                    lingerMaterialized: true,
+                  },
+            )
+          : new RunnerOperationError("cancelled", envelope.reason, false);
         this.#complete(() => this.#outcome.reject(error), true);
         break;
       }

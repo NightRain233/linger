@@ -625,6 +625,96 @@ describe("TeamHub Execution Context store", () => {
       ).not.toThrow();
     }
   });
+
+  it("re-emits a cached held record on work claimByKey without another network read, while non-work claims stay quiet", async () => {
+    const context = runtimeContext("suspended");
+    const getContext = vi.fn(async () => context);
+    const store = await startedStore({ getContext });
+    const published: ExecutionContextRecord[] = [];
+    store.subscribe((record) => published.push(record));
+
+    try {
+      await store.claimByKey(context.context_key, false, "work");
+      expect(getContext).toHaveBeenCalledTimes(1);
+      expect(published).toHaveLength(1);
+
+      // A repeated work claim for an already-held Context re-emits the cached
+      // record with zero extra network reads so a missing executor can recover.
+      await store.claimByKey(context.context_key, false, "work");
+      expect(getContext).toHaveBeenCalledTimes(1);
+      expect(published).toHaveLength(2);
+      expect(published[1]).toEqual(published[0]);
+
+      // Non-work claims returning the cached record do not re-emit.
+      await store.claimByKey(context.context_key, false, "changed", "1");
+      await store.claimByKey(context.context_key, false, "ensure");
+      expect(getContext).toHaveBeenCalledTimes(1);
+      expect(published).toHaveLength(2);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it.each(["changed", "ensure"] as const)(
+    "notifies listeners once when a work wake coalesces onto an in-flight %s refresh with unchanged state_revision",
+    async (refreshMode) => {
+      const context = runtimeContext("suspended");
+      let releaseRefresh: (() => void) | undefined;
+      let calls = 0;
+      const getContext = vi.fn(async () => {
+        calls += 1;
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            releaseRefresh = resolve;
+          });
+        }
+        return context;
+      });
+      const store = await startedStore({ getContext });
+      const published: ExecutionContextRecord[] = [];
+      store.subscribe((record) => published.push(record));
+
+      try {
+        await store.claimByKey(context.context_key, false, "work");
+        expect(getContext).toHaveBeenCalledTimes(1);
+        expect(published).toHaveLength(1);
+
+        // Start an in-flight non-work refresh for the already-held Context.
+        const refreshing = store.claimByKey(
+          context.context_key,
+          true,
+          refreshMode,
+        );
+        await vi.waitFor(() => expect(releaseRefresh).toBeDefined());
+
+        // Two concurrent work wakes coalesce onto the in-flight refresh.
+        const wake1 = store.claimByKey(context.context_key, false, "work");
+        const wake2 = store.claimByKey(context.context_key, false, "work");
+
+        releaseRefresh!();
+        const [refreshed, woke1, woke2] = await Promise.all([
+          refreshing,
+          wake1,
+          wake2,
+        ]);
+
+        expect(refreshed).toEqual(published[0]);
+        expect(woke1).toEqual(published[0]);
+        expect(woke2).toEqual(published[0]);
+        expect(getContext).toHaveBeenCalledTimes(2);
+        expect(published).toHaveLength(2);
+        expect(published[1]).toEqual(published[0]);
+
+        // A subsequent non-work refresh with unchanged state_revision and no
+        // coalesced work wake stays quiet.
+        await store.claimByKey(context.context_key, true, refreshMode);
+        expect(getContext).toHaveBeenCalledTimes(3);
+        expect(published).toHaveLength(2);
+      } finally {
+        await store.close();
+      }
+    },
+  );
 });
 
 const startedStore = async (

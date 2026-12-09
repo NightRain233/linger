@@ -57,6 +57,7 @@ import {
   AgentManagerError,
   AgentIdentityResolutionError,
 } from "../../../src/agent/executor/agent-manager-api.js";
+import { ContextExecutor } from "../../../src/agent/executor/context-executor.js";
 import {
   ExecutorRegistry,
   type ExecutorRegistryDependencies,
@@ -3765,7 +3766,7 @@ describe("Execution Context AgentManager", () => {
     },
   );
 
-  it("materializes a Document with Meta configuration and no Inbox behavior", async () => {
+  it("materializes a Document with Meta configuration and registers its wake target", async () => {
     const runWakes = new RecordingRunWakes();
     const harness = createHarness({ runWakes });
     await harness.manager.registerAgent(registration, { agentId: "agent-1" });
@@ -3784,7 +3785,7 @@ describe("Execution Context AgentManager", () => {
     expect(harness.sources.starts).toEqual(
       expect.arrayContaining([expect.objectContaining({ target: ref })]),
     );
-    expect(runWakes.targets).not.toEqual(
+    expect(runWakes.targets).toEqual(
       expect.arrayContaining([expect.objectContaining({ ref })]),
     );
   });
@@ -7135,5 +7136,154 @@ describe("Execution Context Room presence preparation", () => {
     const fake = harness.fakes.get(encodeExecutionContextRef(ref))!;
     await vi.waitFor(() => expect(resumes(fake)).toHaveLength(2));
     expect(releaseIfIdle).not.toHaveBeenCalled();
+  });
+
+  it("nudges notifyWorkAvailable after in-flight activation resolves and logs trusted_turn.persisted at info", async () => {
+    vi.stubEnv("AGENT_LOG_LEVEL", "info");
+    setAgentLogOptions({ format: "json" });
+    const standardOutput = vi
+      .spyOn(console, "log")
+      .mockImplementation(() => undefined);
+    const notifyWorkSpy = vi.spyOn(
+      ContextExecutor.prototype,
+      "notifyWorkAvailable",
+    );
+    try {
+      const activationGate = new Deferred();
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = createInMemoryExecutionContextStore();
+      await seedGhost(ghostStore);
+      const ref: ExecutionContextRef = {
+        kind: "alter_ego",
+        agentId: "agent-1",
+        taskId: "task-trusted-turn-nudge",
+      };
+      await contextStore.ensure(ref, "suspended");
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.startGate = activationGate;
+          return fake;
+        },
+      });
+      await harness.manager.ensureBinding(ref);
+      const starting = harness.manager.startContext(ref);
+      const fake = harness.fakes.get(encodeExecutionContextRef(ref))!;
+      await vi.waitFor(() => expect(fake.activations).toHaveLength(1));
+
+      // Submit a trusted turn while activation is still in flight (RunLoop does
+      // not exist yet when acceptTrustedTurn commits).
+      const submitting = harness.manager.submitTrustedTurn({
+        target: ref,
+        messages: [message()],
+      });
+      await vi.waitFor(() => expect(fake.received).toHaveLength(1));
+      expect(notifyWorkSpy).not.toHaveBeenCalled();
+
+      activationGate.resolve();
+      await Promise.all([starting, submitting]);
+
+      // requestActive notifies once on completion, and submitTrustedTurn nudges
+      // notifyWorkAvailable again right after requestActive resolves.
+      expect(notifyWorkSpy).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(fake.inputs).toHaveLength(1));
+
+      const persistedLogs = standardOutput.mock.calls
+        .map(([line]) => JSON.parse(String(line)))
+        .filter((entry) => entry.event === "trusted_turn.persisted");
+      expect(persistedLogs).toContainEqual(
+        expect.objectContaining({
+          level: "info",
+          event: "trusted_turn.persisted",
+          contextKey: encodeExecutionContextRef(ref),
+          messageCount: 1,
+        }),
+      );
+    } finally {
+      notifyWorkSpy.mockRestore();
+      setAgentLogOptions();
+      vi.unstubAllEnvs();
+      standardOutput.mockRestore();
+    }
+  });
+
+  it("returns the persisted runId from submitTrustedTurn when requestStop runs concurrently as activation settles", async () => {
+    const originalRequestActive = ContextExecutor.prototype.requestActive;
+    let triggerStop: (() => Promise<void>) | undefined;
+    let getStatus: (() => string) | undefined;
+    let trustedTurnJoined = false;
+    const requestActiveSpy = vi
+      .spyOn(ContextExecutor.prototype, "requestActive")
+      .mockImplementation(function (
+        this: ContextExecutor<TestRuntime>,
+        reason: string,
+        persistTarget?: boolean,
+      ) {
+        triggerStop = () => this.requestStop();
+        getStatus = () => this.status;
+        if (reason === "trusted_turn") {
+          trustedTurnJoined = true;
+        }
+        return originalRequestActive.call(this, reason, persistTarget);
+      });
+    const notifyWorkSpy = vi.spyOn(
+      ContextExecutor.prototype,
+      "notifyWorkAvailable",
+    );
+    try {
+      const activationGate = new Deferred();
+      const ghostStore = createInMemoryGhostStore<TestRuntime>();
+      const contextStore = createInMemoryExecutionContextStore();
+      await seedGhost(ghostStore);
+      const ref: ExecutionContextRef = {
+        kind: "alter_ego",
+        agentId: "agent-1",
+        taskId: "task-trusted-turn-concurrent-stop",
+      };
+      await contextStore.ensure(ref, "suspended");
+      const harness = createHarness({
+        ghostStore,
+        contextStore,
+        createRuntime: () => {
+          const fake = new FakeRuntime();
+          fake.startGate = activationGate;
+          return fake;
+        },
+      });
+      await harness.manager.ensureBinding(ref);
+      const starting = harness.manager.startContext(ref);
+      const fake = harness.fakes.get(encodeExecutionContextRef(ref))!;
+      await vi.waitFor(() => expect(fake.activations).toHaveLength(1));
+
+      const submitting = harness.manager.submitTrustedTurn({
+        target: ref,
+        messages: [message()],
+      });
+      await vi.waitFor(() => expect(trustedTurnJoined).toBe(true));
+      expect(triggerStop).toBeDefined();
+
+      // Queue stop directly behind the in-flight activation on #transitionTail
+      // so stop() sets #stopped = true in the microtask before submitTrustedTurn
+      // resumes from requestActive("trusted_turn").
+      const stopping = triggerStop!();
+
+      activationGate.resolve();
+      const [submitted] = await Promise.all([submitting, starting, stopping]);
+
+      expect(submitted.agentRunRef).toBeTruthy();
+      expect(getStatus!()).toBe("stopped");
+      // Confirm the post-activation nudge actually hit the stopped race and
+      // was ignored rather than losing the persisted runId.
+      expect(notifyWorkSpy).toHaveBeenCalledTimes(2);
+      expect(notifyWorkSpy.mock.results[1]).toMatchObject({
+        type: "throw",
+        value: expect.objectContaining({ code: "stopped" }),
+      });
+    } finally {
+      requestActiveSpy.mockRestore();
+      notifyWorkSpy.mockRestore();
+    }
   });
 });

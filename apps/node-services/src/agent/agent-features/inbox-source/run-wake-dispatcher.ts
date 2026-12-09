@@ -152,9 +152,13 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     // A waiting Context may hold a queued Run or a steer, so its target
     // reads the work state instead of claiming on trust.
     for (const key of keys) this.wake(key, "steered");
-    this.#logger.log("debug", RUN_WAKE_LOG_EVENTS.scanFinished, {
-      waitingContextCount: keys.length,
-    });
+    this.#logger.log(
+      keys.length > 0 ? "info" : "debug",
+      RUN_WAKE_LOG_EVENTS.scanFinished,
+      {
+        waitingContextCount: keys.length,
+      },
+    );
   }
 
   #schedule(): void {

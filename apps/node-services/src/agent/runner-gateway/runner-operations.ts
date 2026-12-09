@@ -630,7 +630,10 @@ export class RunnerOperations {
     // Keep only its authenticated identity; the terminal owns measurement.
     if (prepare && connection) retireOperationPreparation(connection, prepare);
     this.#operations.delete(operationId);
-    this.#releaseLease(operation, operation.outcomeType ?? "retired");
+    this.#releaseLease(
+      operation,
+      operation.yielded ? "yielded" : (operation.outcomeType ?? "retired"),
+    );
     const receipts = operation.inputReceipts();
     if (receipts) {
       this.#awaitingInputReceipts.set(operationId, operation);

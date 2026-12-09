@@ -60,7 +60,12 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
   readonly #held = new Set<string>();
   readonly #binds = new Map<
     string,
-    { mode: BindMode; promise: Promise<ExecutionContextRecord | null> }
+    {
+      mode: BindMode;
+      notifyForWork: boolean;
+      notified: boolean;
+      promise: Promise<ExecutionContextRecord | null>;
+    }
   >();
   readonly #listeners = new Set<
     (record: Readonly<ExecutionContextRecord>) => void
@@ -162,17 +167,38 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     this.#assertOpen();
     const pending = this.#binds.get(contextKey);
     if (pending) {
+      if (mode === "work") pending.notifyForWork = true;
+      const emitPendingForWork = (
+        record: ExecutionContextRecord | null,
+      ): ExecutionContextRecord | null => {
+        if (
+          record &&
+          mode === "work" &&
+          !pending.notified &&
+          !this.#closed &&
+          this.#held.has(contextKey)
+        ) {
+          pending.notified = true;
+          for (const listener of this.#listeners) listener(record);
+        }
+        return record;
+      };
       // A hint can resolve without binding an explicit request.
-      return mode !== "changed" && pending.mode === "changed"
-        ? pending.promise.then(
-            (record) =>
-              record ??
-              this.claimByKey(contextKey, refreshRecord, mode, stateRevision),
-          )
+      if (mode !== "changed" && pending.mode === "changed") {
+        return pending.promise.then((record) =>
+          record
+            ? emitPendingForWork(record)
+            : this.claimByKey(contextKey, refreshRecord, mode, stateRevision),
+        );
+      }
+      return mode === "work"
+        ? pending.promise.then(emitPendingForWork)
         : pending.promise;
     }
     const entry = {
       mode,
+      notifyForWork: mode === "work",
+      notified: false,
       promise: Promise.resolve<ExecutionContextRecord | null>(null),
     };
     entry.promise = this.#bind(
@@ -180,6 +206,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       refreshRecord,
       mode,
       stateRevision,
+      entry,
     ).finally(() => {
       if (this.#binds.get(contextKey) === entry) this.#binds.delete(contextKey);
     });
@@ -192,6 +219,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     refreshRecord: boolean,
     mode: BindMode,
     stateRevision: string | undefined,
+    entry: { notifyForWork: boolean; notified: boolean },
   ): Promise<ExecutionContextRecord | null> {
     if (this.#held.has(contextKey)) {
       const held = this.#contexts.get(contextKey)?.state_revision;
@@ -199,8 +227,19 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         stateRevision !== undefined &&
         held !== undefined &&
         BigInt(held) >= BigInt(stateRevision);
-      if (!refreshRecord || current)
-        return this.#records.get(contextKey) ?? null;
+      if (!refreshRecord || current) {
+        const record = this.#records.get(contextKey) ?? null;
+        // A work wake only calls claimByKey when no wake target is bound.
+        // Re-emitting the held record triggers #reconcileStoredContext without
+        // another network read or ensure_binding so an already-held Context
+        // missing an executor still materializes, binds inbox-source, and
+        // drains its early wake.
+        if (record && entry.notifyForWork) {
+          entry.notified = true;
+          for (const listener of this.#listeners) listener(record);
+        }
+        return record;
+      }
     }
     const observation = this.#beginObservation();
     try {
@@ -211,10 +250,19 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         if (isTeamHubNotFound(error)) return null;
         throw error;
       }
-      if (this.#closed || !this.#isCurrentObservation(contextKey, observation))
-        return this.#held.has(contextKey)
+      if (
+        this.#closed ||
+        !this.#isCurrentObservation(contextKey, observation)
+      ) {
+        const record = this.#held.has(contextKey)
           ? (this.#records.get(contextKey) ?? null)
           : null;
+        if (!this.#closed && record && entry.notifyForWork) {
+          entry.notified = true;
+          for (const listener of this.#listeners) listener(record);
+        }
+        return record;
+      }
       const bind =
         this.#held.has(contextKey) ||
         mode !== "changed" ||
@@ -223,7 +271,12 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
         this.#remember(context, false, observation);
         return null;
       }
-      return this.#remember(context, true, observation);
+      return this.#remember(context, true, observation, {
+        force: entry.notifyForWork,
+        onNotify: () => {
+          entry.notified = true;
+        },
+      });
     } finally {
       this.#endObservation(observation);
     }
@@ -622,6 +675,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     context: RuntimeContext,
     hold: boolean,
     observation?: number,
+    notify?: { readonly force?: boolean; readonly onNotify?: () => void },
   ): ExecutionContextRecord {
     const key = context.context_key;
     const remembered = this.#contexts.get(key);
@@ -630,7 +684,12 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
       remembered &&
       BigInt(context.state_revision) < BigInt(remembered.state_revision)
     ) {
-      return this.#records.get(key)!;
+      const record = this.#records.get(key)!;
+      if (notify?.force && this.#held.has(key)) {
+        notify.onNotify?.();
+        for (const listener of this.#listeners) listener(record);
+      }
+      return record;
     }
     const mergedContext = this.#mergeObservedCompactionState(
       context,
@@ -653,13 +712,15 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     }
     if (
       (this.#held.has(key) || (wasHeld && terminal)) &&
-      (!wasHeld ||
+      (notify?.force ||
+        !wasHeld ||
         rebound ||
         !previous ||
         previous.targetResidency !== record.targetResidency ||
         previous.terminalReason !== record.terminalReason ||
         remembered?.state_revision !== mergedContext.state_revision)
     ) {
+      notify?.onNotify?.();
       for (const listener of this.#listeners) listener(record);
     }
     let unheld = this.#records.size - this.#held.size;

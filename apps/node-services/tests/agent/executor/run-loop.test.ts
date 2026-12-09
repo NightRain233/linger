@@ -3441,6 +3441,119 @@ describe("RunLoop", () => {
     harness.state.close();
   });
 
+  it.each([true, false])(
+    "publishes queue_ahead and restores working after a yielded Run re-enters ModelQueue (hasMarkReady=%s) and logs yieldCount",
+    async (hasMarkReady) => {
+      const openedSessions: Array<{
+        readonly updates: RuntimeStatusUpdate[];
+        readyCount: number;
+      }> = [];
+      const statusPublisher: RuntimeStatusPublisher = {
+        async open() {
+          const record = {
+            updates: [] as RuntimeStatusUpdate[],
+            readyCount: 0,
+          };
+          openedSessions.push(record);
+          return {
+            publish(updates) {
+              record.updates.push(...updates);
+            },
+            ...(hasMarkReady
+              ? {
+                  markReady() {
+                    record.readyCount += 1;
+                    record.updates.push({
+                      type: "status.changed",
+                      status: "working",
+                    });
+                  },
+                }
+              : {}),
+          };
+        },
+        async close() {},
+      };
+      const harness = createHarness(
+        undefined,
+        undefined,
+        statusPublisher,
+        { threadId: "retained" },
+        { kind: "alter_ego", agentId: "agent-1", taskId: "task-1" },
+      );
+
+      const first = new FakeRun();
+      const resumed = new FakeRun();
+      const resumeGate = deferred<AgentRun>();
+      let startCalls = 0;
+      const baseStartRun = harness.provider.startRun.bind(harness.provider);
+      vi.spyOn(harness.provider, "startRun").mockImplementation(
+        async (session, input, spec) => {
+          startCalls += 1;
+          if (startCalls === 2) {
+            harness.provider.starts.push({ session, input, spec });
+            return resumeGate.promise;
+          }
+          return baseStartRun(session, input, spec);
+        },
+      );
+      harness.provider.runs.push(first);
+      const runId = enqueue(
+        harness.state,
+        message("original task", "meta:agent-1:task-1"),
+      );
+
+      harness.execution.start();
+      await vi.waitFor(() => expect(first.waitCalls).toBe(1));
+      first.fail(new ProviderRunYieldedError({ threadId: "retained" }));
+
+      await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(2));
+      expect(openedSessions).toHaveLength(1);
+      const session = openedSessions[0]!;
+      const updatesBeforeYieldQueue = session.updates.length;
+
+      harness.provider.starts[1]!.spec.onQueueWait?.(2);
+      await vi.waitFor(() =>
+        expect(session.updates.slice(updatesBeforeYieldQueue)).toEqual([
+          { type: "status.changed", status: "queued", queueAhead: 2 },
+        ]),
+      );
+
+      resumeGate.resolve(resumed);
+      await vi.waitFor(() =>
+        expect(session.updates.slice(updatesBeforeYieldQueue)).toEqual([
+          { type: "status.changed", status: "queued", queueAhead: 2 },
+          { type: "status.changed", status: "working" },
+        ]),
+      );
+      if (hasMarkReady) {
+        expect(session.readyCount).toBe(2);
+      }
+
+      resumed.complete("done after yield");
+      await vi.waitFor(() =>
+        expect(harness.state.getLocalRun(runId)?.status).toBe("succeeded"),
+      );
+
+      const yieldedLogs = harness.log.mock.calls.filter(
+        (call) => call[1] === "local_run.yielded",
+      );
+      expect(yieldedLogs).toEqual([
+        ["info", "local_run.yielded", { runId, yieldCount: 1 }],
+      ]);
+      const completedLog = harness.log.mock.calls.find(
+        (call) => call[1] === "local_run.provider_completed",
+      );
+      expect(completedLog?.[2]).toMatchObject({
+        runId,
+        yieldCount: 1,
+      });
+
+      await harness.execution.drain({ cancelActive: false });
+      harness.state.close();
+    },
+  );
+
   it("cancels queued and running Local Runs without re-enqueueing input", async () => {
     const harness = createHarness();
     const queuedRunId = enqueue(harness.state, message("queued"));
