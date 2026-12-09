@@ -1735,6 +1735,53 @@ func TestPiMinimalSkillIndexFor16KContextWindow(t *testing.T) {
 	if string(compactInstructions) != staticPrefix {
 		t.Fatalf("64K instructions should equal SystemPrompt without inline index, got %q", compactInstructions)
 	}
+
+	// Managed local and BYOK models use the compact inline skill index up to 64K
+	// (covering 24K and 32K local contexts), while 128K+ cloud BYOK keeps --skill.
+	for _, tc := range []struct {
+		id          string
+		model       string
+		defaultMod  string
+		window      int
+		wantMinimal bool
+	}{
+		{"byok-24k", "localmodels-byok/Qwen4-35B-A3B", "", 24 * 1024, true},
+		{"byok-32k", "localmodels-byok/Qwen4-35B-A3B", "", 32 * 1024, true},
+		{"byok-64k", "localmodels-byok/Qwen4-35B-A3B", "", 64 * 1024, true},
+		{"byok-default-24k", piDefaultModel, "localmodels-byok/Qwen4-35B-A3B", 24 * 1024, true},
+		{"local-32k", "localmodels-lib-qwen4/Qwen4", "", 32 * 1024, true},
+		{"byok-128k", "localmodels-byok/gpt-4o", "", 128 * 1024, false},
+		{"byok-200k", "localmodels-byok/claude-sonnet-4", "", 200 * 1024, false},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{
+				AssignSessionID: tc.id,
+				Model:           tc.model,
+				DefaultModel:    tc.defaultMod,
+				SystemPrompt:    staticPrefix,
+				ContextWindow:   tc.window,
+			}))
+			if outcome.Status != statusCompleted {
+				t.Fatalf("%s run outcome = %+v", tc.id, outcome)
+			}
+			argvBytes, _ := os.ReadFile(argv)
+			hasSkillFlag := strings.Contains(string(argvBytes), "--skill")
+			if tc.wantMinimal && hasSkillFlag {
+				t.Fatalf("%s should omit --skill, got argv %q", tc.id, argvBytes)
+			}
+			if !tc.wantMinimal && !hasSkillFlag {
+				t.Fatalf("%s should pass --skill, got argv %q", tc.id, argvBytes)
+			}
+			gotPrompt, err := os.ReadFile(filepath.Join(h.root, tc.id, piInstructionsName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasInline := strings.HasPrefix(string(gotPrompt), staticPrefix+"\n\n<skills>")
+			if hasInline != tc.wantMinimal {
+				t.Fatalf("%s inline skills = %t, want %t", tc.id, hasInline, tc.wantMinimal)
+			}
+		})
+	}
 }
 
 func TestPiMinimalSkillsThresholdMatchesNode(t *testing.T) {
@@ -1743,17 +1790,25 @@ func TestPiMinimalSkillsThresholdMatchesNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	re := regexp.MustCompile(`export const MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW = (\d+)\s*\*\s*1024`)
-	m := re.FindSubmatch(raw)
-	if len(m) != 2 {
-		t.Fatalf("could not parse MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW from %s", tsPath)
-	}
-	kib, err := strconv.Atoi(string(m[1]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := kib * 1024; got != piMinimalSkillsMaxContextWindow {
-		t.Fatalf("Node threshold = %d, Daemon piMinimalSkillsMaxContextWindow = %d", got, piMinimalSkillsMaxContextWindow)
+	for _, check := range []struct {
+		tsConst string
+		goVal   int
+	}{
+		{"MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW", piMinimalSkillsMaxContextWindow},
+		{"LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW", piLocalMinimalSkillsMaxContextWindow},
+	} {
+		re := regexp.MustCompile(`export const ` + check.tsConst + ` = (\d+)\s*\*\s*1024`)
+		m := re.FindSubmatch(raw)
+		if len(m) != 2 {
+			t.Fatalf("could not parse %s from %s", check.tsConst, tsPath)
+		}
+		kib, err := strconv.Atoi(string(m[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := kib * 1024; got != check.goVal {
+			t.Fatalf("Node %s = %d, Daemon = %d", check.tsConst, got, check.goVal)
+		}
 	}
 }
 

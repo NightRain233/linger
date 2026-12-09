@@ -11,6 +11,7 @@ import { createUserMemoryTracker } from "../../../src/agent/agent-features/user-
 import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
 import {
   COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
+  LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   STATIC_PREFIX_END_MARKER,
   type InstructionTier,
@@ -185,19 +186,31 @@ describe("renderStaticPrefixBundle", () => {
       MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
     );
     expect(bundle.minimal_max_context_tokens).toBe(32 * 1024);
+    expect(bundle.local_minimal_max_context_tokens).toBe(
+      LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
+    );
+    expect(bundle.local_minimal_max_context_tokens).toBe(64 * 1024);
   });
 
-  it("pins the 32K minimal threshold to the Daemon Pi skills threshold", () => {
+  it("pins the 32K and 64K local minimal thresholds to the Daemon Pi skills thresholds", () => {
     const goFile = path.resolve(
       import.meta.dirname,
       "../../../../computer/local-daemon/internal/provider/native/pi_skills.go",
     );
     const source = readFileSync(goFile, "utf8");
-    const match =
-      /const piMinimalSkillsMaxContextWindow = (\d+)\s*\*\s*1024/u.exec(source);
-    expect(match).not.toBeNull();
-    expect(Number(match![1]) * 1024).toBe(
+    const generalMatch =
+      /piMinimalSkillsMaxContextWindow\s*=\s*(\d+)\s*\*\s*1024/u.exec(source);
+    expect(generalMatch).not.toBeNull();
+    expect(Number(generalMatch![1]) * 1024).toBe(
       MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
+    );
+    const localMatch =
+      /piLocalMinimalSkillsMaxContextWindow\s*=\s*(\d+)\s*\*\s*1024/u.exec(
+        source,
+      );
+    expect(localMatch).not.toBeNull();
+    expect(Number(localMatch![1]) * 1024).toBe(
+      LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
     );
   });
 

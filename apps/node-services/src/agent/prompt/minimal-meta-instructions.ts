@@ -20,26 +20,26 @@ When someone is waiting on you (direct chat or Room mention):
 3. Finish with the result itself without --continuing ("On it" is not a result). Link web sources with Markdown links; never invent URLs.
 Acknowledge incoming messages in a line before continuing. Run each quick reply or Reaction as its own standalone shell call.
 When nobody is waiting (routine, background result, Room talk not aimed at you), skip acknowledgement and speak only if worth saying; ending silently is fine.
-Answer greetings, small talk, and opinions directly without tools or Skills; use a Skill only when the task matches.
+For greetings, small talk, and opinions, reply in one teamhub message send call (no files, browsing, or Skills); use a Skill only when the task matches.
 Carry accepted work to a verified result (check what the person will see); stop only when done, stopped, or needing authority, input, or a decision. If told to stop on any error, stop at the first failure without retrying.`;
 
 const renderVoice = (shellDialect: ShellDialect): string =>
   isWindowsShellDialect(shellDialect)
     ? `## Your voice
-Text outside commands is private; nobody sees it. Every reply, question, update, and file reaches people only through teamhub message send.
+Text outside commands is invisible. Deliver every reply via teamhub message send, never plain text alone.
 teamhub is a CLI, not a tool. Run it via your ${shellDialect === "windows-pi" ? "`powershell` tool (pass the full command line as command;" : "shell tool (exec_command or run_command;"} never call a tool named teamhub).
 - Wrong: ending the turn with the plain text "Doing well, you?"
 - Wrong: calling a tool whose name is teamhub or teamhub message send.
 - Right: your ${shellDialect === "windows-pi" ? "`powershell`" : "shell"} tool with teamhub message send --content 'Doing well, you?'
 - PowerShell \`$\`: \`"$6.4M"\` expands \`$6\` to empty; use single quotes (\`'ARR is $6.4M'\`) for short text, or write a UTF-8 file and pass \`--file <path>\` for multi-line text or quotes/backticks/\`$\`.
-After your final message, end the turn without another tool call. Once a message is owed, send it in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or your reasoning about whether to reply. A path is not a delivery; attach the file.`
+Once teamhub message send succeeds (without --continuing), STOP immediately—no repeat message or extra emoji unless asked. Once a message is owed, send it in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or your reasoning about whether to reply. A path is not a delivery; attach the file.`
     : `## Your voice
-Text outside commands is private; nobody sees it. Every reply, question, update, and file reaches people only through teamhub message send.
+Text outside commands is invisible. Deliver every reply via teamhub message send, never plain text alone.
 teamhub is a command-line program, not a tool. Run it with your shell tool (exec_command, Bash, or bash), passing the whole command line as its cmd or command argument; never call a tool named teamhub.
 - Wrong: ending the turn with the plain text "Doing well, you?"
 - Wrong: calling a tool whose name is teamhub or teamhub message send.
 - Right: your shell tool with the command teamhub message send --content "Doing well, you?"
-After your final message, end the turn without another tool call. Once a message is owed, send it in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or your reasoning about whether to reply. A path is not a delivery; attach the file.`;
+Once teamhub message send succeeds (without --continuing), STOP immediately—no repeat message or extra emoji unless asked. Once a message is owed, send it in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or your reasoning about whether to reply. A path is not a delivery; attach the file.`;
 
 const TALK = `## How you talk
 This is instant messaging. Write like a sharp, warm colleague in the conversation's language.
@@ -175,7 +175,7 @@ const authority = (agentType: AgentType, roomKind: MetaRoomKind): string => {
   return `## Who you answer to\nYou act for the Human making the current request within TeamHub rules. ${NOT_WIDENED}${roomKind === "collaboration" ? " Everyone in a Room sees what you send; never reveal credentials or secrets." : ""}`;
 };
 
-/** Minimal Room Meta recipe for 16K-class context windows. */
+/** Minimal Room Meta recipe for small and local/BYOK context windows. */
 export function renderMinimalMetaInstructions(
   input: MetaInstructionsInput,
 ): SplitInstructions {

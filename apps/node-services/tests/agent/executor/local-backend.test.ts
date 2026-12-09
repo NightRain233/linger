@@ -391,6 +391,49 @@ describe("Local Context Runtime backend", () => {
   );
 
   it.each([
+    ["localmodels-byok/Qwen4-35B-A3B", 16_384, "minimal"],
+    ["localmodels-byok/Qwen4-35B-A3B", 24_576, "minimal"],
+    ["localmodels-byok/Qwen4-35B-A3B", 32_768, "minimal"],
+    ["localmodels-byok/Qwen4-35B-A3B", 65_536, "minimal"],
+    ["localmodels-byok/Qwen4-35B-A3B", 65_537, "compact"],
+    ["localmodels-byok/gpt-4o", 131_072, "compact"],
+    ["localmodels-byok/claude-sonnet-4", 200_000, "full"],
+    ["localmodels-lib-qwen4/Qwen4", 24_576, "minimal"],
+    ["localmodels-lib-qwen4/Qwen4", 32_768, "minimal"],
+    ["localmodels/qwen4", 32_768, "minimal"],
+    ["localmodels-library/qwen3-4b", 65_536, "minimal"],
+    ["localmodels-library/qwen3-4b", 131_072, "compact"],
+    ["claude-sonnet-4", 24_576, "compact"],
+    ["claude-sonnet-4", 200_000, "full"],
+    ["anthropic/claude-sonnet-4", 200_000, "full"],
+    ["openai/gpt-5", 1_000_000, "full"],
+  ] as const)(
+    "selects minimal tier up to 64K for local/BYOK models while leaving cloud models unchanged (%s @ %s -> %s)",
+    async (modelId, contextWindow, instructionTier) => {
+      const { backend } = backendFixture(
+        viewContent(FIRST).content,
+        undefined,
+        {
+          id: modelId,
+          runtimeModel: modelId,
+          label: modelId,
+          contextWindow,
+        },
+      );
+      expect(
+        await backend.preflight?.({
+          ref: requestFixture().ref,
+          runtime: {
+            ...requestFixture().runtime,
+            model: modelId,
+          },
+          signal: requestFixture().signal,
+        }),
+      ).toEqual({ instructionTier });
+    },
+  );
+
+  it.each([
     ["win32", "pi", true, { instructionTier: "full" }],
     ["windows", "pi", true, { instructionTier: "full" }],
     [

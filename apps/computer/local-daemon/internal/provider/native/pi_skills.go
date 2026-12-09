@@ -11,15 +11,20 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// piMinimalSkillsMaxContextWindow matches MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW
-// in apps/node-services/src/agent/prompt/instruction-tier.ts: models at or below
-// this window omit Pi's full-description --skill expansion and read a compact
-// inline skill index instead. Keep both constants equal.
-// Note: disabling micro_prefix on the Local Computer Daemon reverts only this
-// local Pi skill-index cutoff to 16K; Agent Service's server-side 32K minimal
-// prompt tier remains a static cross-service baseline.
-const piMinimalSkillsMaxContextWindow = 32 * 1024
-const piLegacyMinimalSkillsMaxContextWindow = 16 * 1024
+// piMinimalSkillsMaxContextWindow and piLocalMinimalSkillsMaxContextWindow
+// match MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW and
+// LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW in
+// apps/node-services/src/agent/prompt/instruction-tier.ts: models at or below
+// their threshold omit Pi's full-description --skill expansion and read a
+// compact inline skill index instead. Keep both pairs of constants equal.
+// Note: disabling micro_prefix on the Local Computer Daemon reverts this
+// local Pi skill-index cutoff to 16K for every model; Agent Service's
+// server-side minimal prompt tier remains a static cross-service baseline.
+const (
+	piMinimalSkillsMaxContextWindow       = 32 * 1024
+	piLocalMinimalSkillsMaxContextWindow  = 64 * 1024
+	piLegacyMinimalSkillsMaxContextWindow = 16 * 1024
+)
 
 const (
 	piSkillFrontmatterReadLimit = 16 * 1024
@@ -27,8 +32,19 @@ const (
 	piSkillHintMaxRunes         = 56
 )
 
+func piMinimalSkillsThreshold(spec RunSpec) int {
+	model := strings.TrimSpace(spec.Model)
+	if model == "" || model == piDefaultModel {
+		model = strings.TrimSpace(spec.DefaultModel)
+	}
+	if model == "localmodels-byok" || IsManagedPiModel(model) {
+		return piLocalMinimalSkillsMaxContextWindow
+	}
+	return piMinimalSkillsMaxContextWindow
+}
+
 func usesMinimalSkillIndex(spec RunSpec) bool {
-	limit := piMinimalSkillsMaxContextWindow
+	limit := piMinimalSkillsThreshold(spec)
 	if spec.DisableMicroPrefix {
 		limit = piLegacyMinimalSkillsMaxContextWindow
 	}
