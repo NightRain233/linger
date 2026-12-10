@@ -3,7 +3,11 @@ export {
   type MemoryClient,
   type MemoryDocument,
 } from "./client.js";
-export { AgentMemoryCoordinator, type AgentMemoryHost } from "./coordinator.js";
+export {
+  AgentMemoryCoordinator,
+  type AgentMemoryExtractionProfile,
+  type AgentMemoryHost,
+} from "./coordinator.js";
 export {
   memoryInstructions,
   memoryOutputSchema,

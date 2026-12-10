@@ -1027,7 +1027,7 @@ export const validateRuntimeModelCatalog = (
         (model.concurrency !== undefined &&
           (!Number.isSafeInteger(model.concurrency) ||
             model.concurrency < 1 ||
-            model.concurrency > 32)) ||
+            model.concurrency > 64)) ||
         (model.concurrencyFixed !== undefined &&
           typeof model.concurrencyFixed !== "boolean")
       ) {

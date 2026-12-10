@@ -495,8 +495,10 @@ const silentLogger: Pick<JsonLogger, "log"> = { log: () => undefined };
 
 /** How long a finished call's answer waits for a caller that left. */
 const RESULT_TTL_MS = 60 * 60_000;
-/** Pause before another attempt after a timeout or a failed attempt. */
+/** Pause before another attempt after a timeout or a failed attempt on remote endpoints. */
 const RETRY_DELAY_MS = 5_000;
+/** Shorter retry pause when targeting a local or private Pi endpoint. */
+const LOCAL_RETRY_DELAY_MS = 300;
 /** Background availability circuit breaker bounds per (computerId, runtimeType).
  * Interactive calls bypass this gate so background failures never starve them. */
 const BACKGROUND_BREAKER_THRESHOLD = 2;
@@ -680,6 +682,8 @@ interface Entry {
   /** Where the latest attempt ran; absent when it never reached the
    * Runtime, such as while the background backoff holds it back. */
   placement?: ModelPlacement;
+  /** True when the latest attempt targeted a local or private Pi endpoint. */
+  localTarget?: boolean;
 }
 
 function targetOf(request: ModelTarget): ModelTarget {
@@ -1104,6 +1108,8 @@ async function invokeAttempt(
     claimedProbe = admission.claimedProbe;
   }
   entry.placement = placement;
+  entry.localTarget =
+    runtimeType === "pi" && targetModel?.link !== "subscription";
   const startedAt = state.now();
   const callLog = state.options.callLog;
   callLog?.started({
@@ -1372,7 +1378,10 @@ async function executeCall(
       if (error.kind === "yielded") continue;
       if (!retryableKinds.has(error.kind) || attempt >= attempts) throw error;
       attempt += 1;
-      await sleep(RETRY_DELAY_MS, signal);
+      await sleep(
+        entry.localTarget ? LOCAL_RETRY_DELAY_MS : RETRY_DELAY_MS,
+        signal,
+      );
     }
   }
 }
@@ -1836,10 +1845,8 @@ function logReason(message: string): string {
     .join("");
 }
 
-function unfence(text: string): string {
-  const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n\s*```\s*$/iu.exec(text);
-  return fenced?.[1] ?? text.trim();
-}
+const CLOSED_THINK_BLOCK_RE = /<think>[\s\S]*?<\/think>/giu;
+const UNCLOSED_THINK_TAG_RE = /<think\b/iu;
 
 function tryParseJson(text: string): unknown {
   try {
@@ -1849,70 +1856,97 @@ function tryParseJson(text: string): unknown {
   }
 }
 
-/** Extracts the first top-level balanced `{ ... }` JSON object from mixed text
- * in linear time without descending into an unclosed outer object. */
-function extractBalancedJsonObject(text: string): unknown {
-  let start = text.indexOf("{");
-  while (start >= 0) {
+/** Extracts the first top-level balanced JSON object or array from mixed text
+ * in linear time without descending into an unclosed outer container. */
+function extractBalancedJSON(text: string): string | undefined {
+  for (let start = 0; start < text.length; start += 1) {
+    const opener = text[start];
+    if (opener !== "{" && opener !== "[") continue;
+    const closer = opener === "{" ? "}" : "]";
     let depth = 0;
     let inString = false;
     let escaped = false;
     let closedAt = -1;
-    for (let index = start; index < text.length; index += 1) {
-      const ch = text[index]!;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i]!;
       if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === '"') inString = false;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
         continue;
       }
       if (ch === '"') {
         inString = true;
-      } else if (ch === "{") {
+        continue;
+      }
+      if (ch === opener) {
         depth += 1;
-      } else if (ch === "}") {
+      } else if (ch === closer) {
         depth -= 1;
         if (depth === 0) {
-          closedAt = index;
+          closedAt = i;
           break;
         }
       }
     }
-    // An unclosed `{` reached end-of-string (likely truncated JSON): stop
+    // An unclosed opener reached end-of-string (likely truncated JSON): stop
     // rather than stepping into nested child objects inside it.
     if (closedAt < 0) return undefined;
-    const parsed = tryParseJson(text.slice(start, closedAt + 1));
-    if (parsed !== undefined) return parsed;
-    start = text.indexOf("{", closedAt + 1);
+    const candidate = text.slice(start, closedAt + 1);
+    if (tryParseJson(candidate) !== undefined) return candidate;
+    // Skip past balanced non-JSON braces in surrounding prose in linear time.
+    start = closedAt;
   }
   return undefined;
 }
 
-/** Parses strict JSON first, then falls back to an embedded JSON code block or
- * outermost JSON object after stripping closed `<think>` reasoning wrappers. */
-function parseStructuredJson(answer: string): unknown {
-  const direct = tryParseJson(answer);
-  if (direct !== undefined) return direct;
-  const cleaned = answer.replace(/<think>[\s\S]*?<\/think>/giu, "").trim();
-  // An unclosed `<think` block means the reply was cut off inside reasoning;
-  // never mine JSON snippets from unfinished chain-of-thought.
-  if (/<think\b/iu.test(cleaned)) return undefined;
-  if (cleaned !== answer) {
-    const afterThink = tryParseJson(unfence(cleaned));
-    if (afterThink !== undefined) return afterThink;
+export function unfence(text: string): string {
+  const trimmed = text.trim();
+  if (
+    (trimmed.startsWith("{") || trimmed.startsWith("[")) &&
+    tryParseJson(trimmed) !== undefined
+  ) {
+    return trimmed;
   }
-  // A reply that already starts with `{` is a malformed or truncated top-level
-  // JSON object; fail so the caller retries instead of extracting child objects.
-  if (cleaned.startsWith("{")) return undefined;
+  const cleaned = trimmed.replace(CLOSED_THINK_BLOCK_RE, "").trim();
+  // An unclosed `<think` block means the reply was cut off inside reasoning;
+  // return the raw trimmed text so structured parsing rejects it cleanly.
+  if (UNCLOSED_THINK_TAG_RE.test(cleaned)) return trimmed;
+  if (
+    cleaned !== trimmed &&
+    (cleaned.startsWith("{") || cleaned.startsWith("[")) &&
+    tryParseJson(cleaned) !== undefined
+  ) {
+    return cleaned;
+  }
+  const exactFenced =
+    /^\s*```(?:json)?\s*\r?\n([\s\S]*?)\r?\n\s*```\s*$/iu.exec(cleaned);
+  if (exactFenced?.[1] !== undefined) {
+    const inner = exactFenced[1].trim();
+    return extractBalancedJSON(inner) ?? inner;
+  }
   for (const match of cleaned.matchAll(
-    /```(?:json)?\s*\n([\s\S]*?)\n\s*```/giu,
+    /```(?:json)?\s*\r?\n([\s\S]*?)\r?\n\s*```/giu,
   )) {
     const inner = match[1]?.trim();
     if (!inner) continue;
-    const parsed = tryParseJson(inner);
-    if (parsed !== undefined) return parsed;
+    const extracted = extractBalancedJSON(inner);
+    if (extracted !== undefined) return extracted;
   }
-  return extractBalancedJsonObject(cleaned);
+  return extractBalancedJSON(cleaned) ?? cleaned;
+}
+
+/** Parses strict JSON first, then falls back to an unfenced code block or
+ * outermost balanced JSON value after stripping closed `<think>` wrappers. */
+function parseStructuredJson(answer: string): unknown {
+  const direct = tryParseJson(answer);
+  if (direct !== undefined) return direct;
+  const unfenced = unfence(answer);
+  return unfenced === answer ? undefined : tryParseJson(unfenced);
 }
 
 /** Active Another Me placements read from TeamHub. */

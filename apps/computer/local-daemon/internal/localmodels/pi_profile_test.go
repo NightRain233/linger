@@ -364,7 +364,9 @@ func TestPiMaxTokensDefaultAndTinyContextClamp(t *testing.T) {
 		{contextWindow: 32768, want: 8192},
 		{contextWindow: 65536, want: 16384},
 		{contextWindow: 131072, want: 32768},
-		{contextWindow: 262144, want: 32768},
+		{contextWindow: 196608, want: 49152},
+		{contextWindow: 262144, want: 65536},
+		{contextWindow: 524288, want: 65536},
 	} {
 		got := piMaxTokens(tc.contextWindow)
 		if got != tc.want {
@@ -533,8 +535,10 @@ func TestManagedPiProfileUpgradesLegacyMaxTokensAndPreservesOverridesAndByok(t *
 	if !ok || samplingOverride["temperature"] != float64(0.2) {
 		t.Fatalf("managed provider lost modelOverrides: %#v", rawDoc.Providers[spec24k.Provider])
 	}
-	if headers, ok := rawDoc.Providers[spec24k.Provider]["headers"].(map[string]any); !ok || headers["X-User-Header"] != "keep-header" || headers["Connection"] != "close" {
-		t.Fatalf("managed provider headers not merged: %#v", rawDoc.Providers[spec24k.Provider]["headers"])
+	if headers, ok := rawDoc.Providers[spec24k.Provider]["headers"].(map[string]any); !ok || headers["X-User-Header"] != "keep-header" {
+		t.Fatalf("managed provider headers lost user header: %#v", rawDoc.Providers[spec24k.Provider]["headers"])
+	} else if _, hasConn := headers["Connection"]; hasConn {
+		t.Fatalf("managed provider unexpectedly forced Connection header: %#v", headers)
 	}
 	if gotTag := rawDoc.Providers["ollama-user"]["customTag"]; gotTag != "keep-me" {
 		t.Fatalf("custom user provider lost customTag: %#v", rawDoc.Providers["ollama-user"])
@@ -1590,5 +1594,63 @@ func TestBuildByokProviderEntrySupportedEffortsAndThinkingControlInterplay(t *te
 	second, err := LoadByokCredentials(stateDir)
 	if err != nil || second == nil || len(second.SupportedEfforts) != 3 || second.SupportedEfforts[0] != "none" {
 		t.Fatalf("second LoadByokCredentials corrupted by caller mutation: %+v, %v", second, err)
+	}
+}
+
+func TestByokDefaultReasoningEffortAndLargeContextMaxTokensUpgrade(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		efforts []string
+		ctx     uint64
+		want    string
+	}{
+		{name: "unprobed_stays_none", efforts: nil, ctx: 262144, want: "none"},
+		{name: "small_ctx_stays_none", efforts: []string{"none", "low", "medium", "high", "xhigh"}, ctx: 32768, want: "none"},
+		{name: "64k_multi_level_defaults_low", efforts: []string{"none", "low", "medium", "high", "xhigh"}, ctx: 65536, want: "low"},
+		{name: "256k_multi_level_defaults_low", efforts: []string{"none", "low", "high", "xhigh"}, ctx: 262144, want: "low"},
+		{name: "256k_without_low_defaults_next_lowest", efforts: []string{"none", "high", "xhigh"}, ctx: 262144, want: "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ByokDefaultReasoningEffort(tc.efforts, tc.ctx); got != tc.want {
+				t.Fatalf("ByokDefaultReasoningEffort(%v, %d) = %q, want %q", tc.efforts, tc.ctx, got, tc.want)
+			}
+		})
+	}
+
+	stateDir := t.TempDir()
+	creds := ByokCredentials{
+		Schema:           byokCredentialsSchema,
+		Protocol:         "openai-chat",
+		BaseURL:          "http://127.0.0.1:8000",
+		Path:             "/v1",
+		Endpoint:         "/chat/completions",
+		APIKey:           "sk-strata",
+		ModelID:          "Qwen4-35B-A3B",
+		ContextWindow:    262144,
+		SupportedEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+		KeySaved:         true,
+	}
+	piDir, _, err := WriteByokPiProfile(stateDir, creds, "http://127.0.0.1:8000/v1", "openai-completions")
+	if err != nil {
+		t.Fatalf("WriteByokPiProfile: %v", err)
+	}
+	if got := readManagedPiSettings(piDir).DefaultThinkingLevel; got != "low" {
+		t.Fatalf("defaultThinkingLevel = %q, want low", got)
+	}
+	byokModel := readManagedPiModels(piDir)[byokPiProviderID].Models[0]
+	if byokModel.MaxTokens != 65536 {
+		t.Fatalf("256K BYOK maxTokens = %d, want 65536", byokModel.MaxTokens)
+	}
+	if byokModel.ThinkingLevelMap["medium"] == nil || *byokModel.ThinkingLevelMap["medium"] != "medium" ||
+		byokModel.ThinkingLevelMap["xhigh"] == nil || *byokModel.ThinkingLevelMap["xhigh"] != "xhigh" {
+		t.Fatalf("ThinkingLevelMap missing medium/xhigh: %+v", byokModel.ThinkingLevelMap)
+	}
+
+	// Legacy 32768 auto maxTokens on a 256K model upgrades to 65536, while a manual 20000 override stays pinned.
+	if got := resolveByokPiMaxTokens(262144, &piModelEntry{ContextWindow: 262144, MaxTokens: 32768}); got != 65536 {
+		t.Fatalf("resolveByokPiMaxTokens(legacy 32768) = %d, want 65536", got)
+	}
+	if got := resolveByokPiMaxTokens(262144, &piModelEntry{ContextWindow: 262144, MaxTokens: 20000}); got != 20000 {
+		t.Fatalf("resolveByokPiMaxTokens(manual 20000) = %d, want 20000", got)
 	}
 }

@@ -18,16 +18,22 @@ import (
 )
 
 const (
-	// piDefaultKeepRecentTokens matches Pi's built-in compaction.keepRecentTokens.
+	// piDefaultKeepRecentTokens matches Pi's built-in compaction.keepRecentTokens
+	// ceiling for <=60K context windows.
 	piDefaultKeepRecentTokens = 20000
+	// piLargeMaxCompactionKeepRecentTokens caps dynamic keepRecentTokens for
+	// large (>60K) context windows.
+	piLargeMaxCompactionKeepRecentTokens = 65536
+	// piLargeKeepRecentMinContext is the context window threshold above which
+	// keepRecentTokens scales up dynamically to min(contextWindow/3, 65536).
+	piLargeKeepRecentMinContext = 60000
 	// piMinCompactionReserveTokens prevents overly aggressive compaction at small context windows.
 	piMinCompactionReserveTokens = 6144
-	// piMaxCompactionReserveTokens matches Pi's built-in compaction.reserveTokens cap.
+	// piMaxCompactionReserveTokens is the baseline compaction.reserveTokens floor
+	// for large context windows when maxTokens is smaller or unknown.
 	piMaxCompactionReserveTokens = 16384
 	// piMinCompactionKeepRecentTokens preserves recent conversational turns at small windows.
 	piMinCompactionKeepRecentTokens = 1024
-	// piMaxCompactionKeepRecentTokens matches Pi's built-in compaction.keepRecentTokens cap.
-	piMaxCompactionKeepRecentTokens = 20000
 	// piMaxSafeJSInt is Number.MAX_SAFE_INTEGER in JavaScript.
 	piMaxSafeJSInt = 9007199254740991
 	// piSettingsLockRetries and piSettingsLockRetryGap bound lock contention (~500ms)
@@ -44,21 +50,106 @@ var ErrUnmanagedPiAgentDir = errors.New("Pi agent directory is not Linger-manage
 
 var piSettingsSyncMu sync.Mutex
 
+func piAutoCompactionMaxTokens(contextWindow int) int {
+	if contextWindow <= 0 {
+		return 0
+	}
+	capTokens := 32768
+	if contextWindow >= 196608 {
+		capTokens = 65536
+	}
+	tokens := max(contextWindow/4, 8192)
+	if tokens > capTokens {
+		tokens = capTokens
+	}
+	if half := contextWindow / 2; tokens > half {
+		tokens = max(half, 1)
+	}
+	return tokens
+}
+
 // PiCompactionThresholds computes dynamic Pi compaction.reserveTokens and
-// compaction.keepRecentTokens thresholds for a model context window size.
+// compaction.keepRecentTokens thresholds for a model context window size,
+// inferring default auto maxTokens for that context window.
 func PiCompactionThresholds(contextWindow int) (reserveTokens, keepRecentTokens int) {
+	return PiCompactionThresholdsWithMaxTokens(contextWindow, piAutoCompactionMaxTokens(contextWindow))
+}
+
+// PiCompactionThresholdsWithMaxTokens computes dynamic Pi compaction
+// reserveTokens and keepRecentTokens for a model context window and output
+// maxTokens cap. reserveTokens scales to max(16384, maxTokens) capped cleanly
+// at contextWindow/4 (while preserving small-window floors); keepRecentTokens
+// stays compact (<=20000) for <=60K contexts and scales to
+// min(contextWindow/3, 65536) for larger contexts.
+func PiCompactionThresholdsWithMaxTokens(contextWindow, maxTokens int) (reserveTokens, keepRecentTokens int) {
 	if contextWindow <= 0 {
 		return 0, 0
 	}
-	reserveTokens = min(max(contextWindow/4, piMinCompactionReserveTokens), piMaxCompactionReserveTokens)
+	quarter := contextWindow / 4
+	reserveCap := max(piMaxCompactionReserveTokens, maxTokens)
+	if quarter >= piMaxCompactionReserveTokens {
+		reserveCap = min(reserveCap, quarter)
+	} else {
+		reserveCap = piMaxCompactionReserveTokens
+	}
+	reserveTokens = min(max(quarter, piMinCompactionReserveTokens), reserveCap)
 	if half := contextWindow / 2; reserveTokens > half {
 		reserveTokens = half
 	}
-	keepRecentTokens = min(max(contextWindow/8, piMinCompactionKeepRecentTokens), piMaxCompactionKeepRecentTokens)
+	keepCap := min(contextWindow/3, piLargeMaxCompactionKeepRecentTokens)
+	if contextWindow <= piLargeKeepRecentMinContext {
+		keepRecentTokens = min(max(contextWindow/8, piMinCompactionKeepRecentTokens), min(keepCap, piDefaultKeepRecentTokens))
+	} else {
+		keepRecentTokens = max(keepCap, piMinCompactionKeepRecentTokens)
+	}
 	if maxKeep := max(0, contextWindow-reserveTokens) / 2; keepRecentTokens > maxKeep {
 		keepRecentTokens = maxKeep
 	}
 	return reserveTokens, keepRecentTokens
+}
+
+func piReadModelMaxTokens(agentDir string) map[string]int {
+	file, err := os.Open(filepath.Join(agentDir, "models.json"))
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, piModelsConfigReadBudget+1))
+	if err != nil || len(raw) > piModelsConfigReadBudget {
+		return nil
+	}
+	var doc struct {
+		Providers map[string]struct {
+			Models []struct {
+				ID        string `json:"id"`
+				MaxTokens int    `json:"maxTokens"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	result := make(map[string]int)
+	for providerID, entry := range doc.Providers {
+		p := strings.TrimSpace(providerID)
+		if p == "" {
+			continue
+		}
+		for _, m := range entry.Models {
+			id := strings.TrimSpace(m.ID)
+			if id != "" && m.MaxTokens > 0 {
+				result[p+"/"+id] = m.MaxTokens
+			}
+		}
+	}
+	return result
+}
+
+func piCompactionThresholdsForModel(contextWindow int, maxTokensByModel map[string]int, modelID string) (int, int) {
+	if maxTokens, ok := maxTokensByModel[modelID]; ok && maxTokens > 0 {
+		return PiCompactionThresholdsWithMaxTokens(contextWindow, maxTokens)
+	}
+	return PiCompactionThresholds(contextWindow)
 }
 
 type piCompactionOverride struct {
@@ -266,7 +357,8 @@ func SyncPiCompactionModelOverrides(agentDir string, modelContextWindows map[str
 
 	cleanAgentDir := filepath.Clean(agentDir)
 	settingsPath := filepath.Join(cleanAgentDir, "settings.json")
-	if piSettingsOverridesUpToDate(settingsPath, updates) {
+	maxTokensByModel := piReadModelMaxTokens(cleanAgentDir)
+	if piSettingsOverridesUpToDate(settingsPath, updates, maxTokensByModel) {
 		return nil
 	}
 
@@ -314,7 +406,7 @@ func SyncPiCompactionModelOverrides(agentDir string, modelContextWindows map[str
 	}
 	sort.Strings(keys)
 	for _, modelID := range keys {
-		reserveTokens, keepRecentTokens := PiCompactionThresholds(updates[modelID])
+		reserveTokens, keepRecentTokens := piCompactionThresholdsForModel(updates[modelID], maxTokensByModel, modelID)
 		entry, err := piEnsureNestedObject(overrides, modelID)
 		if err != nil {
 			return err
@@ -342,7 +434,7 @@ func SyncPiCompactionModelOverrides(agentDir string, modelContextWindows map[str
 	return piWritePrivate(settingsPath, encoded)
 }
 
-func piSettingsOverridesUpToDate(settingsPath string, updates map[string]int) bool {
+func piSettingsOverridesUpToDate(settingsPath string, updates map[string]int, maxTokensByModel map[string]int) bool {
 	info, err := os.Lstat(settingsPath)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false
@@ -363,7 +455,7 @@ func piSettingsOverridesUpToDate(settingsPath string, updates map[string]int) bo
 		return false
 	}
 	for modelID, contextWindow := range updates {
-		reserveTokens, keepRecentTokens := PiCompactionThresholds(contextWindow)
+		reserveTokens, keepRecentTokens := piCompactionThresholdsForModel(contextWindow, maxTokensByModel, modelID)
 		entry, ok := overrides[modelID].(map[string]any)
 		if !ok {
 			return false

@@ -1046,8 +1046,8 @@ func TestLibraryRefreshSyncsDirectLocalPiProfile(t *testing.T) {
 	if entry.BaseURL != "http://127.0.0.1:18100/v1" || entry.API != "openai-completions" {
 		t.Fatalf("unexpected provider entry: %+v", entry)
 	}
-	if entry.Headers["Connection"] != "close" {
-		t.Fatalf("expected Connection: close header, got %+v", entry.Headers)
+	if _, hasConn := entry.Headers["Connection"]; hasConn {
+		t.Fatalf("expected Connection header omitted for HTTP/1.1 keep-alive, got %+v", entry.Headers)
 	}
 	if entry.APIKey != "local-secret-$$key" {
 		t.Fatalf("APIKey = %q, want escaped local-secret-$$key", entry.APIKey)

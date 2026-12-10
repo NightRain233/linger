@@ -169,6 +169,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 		Logger:              slog.Default(),
 		ManagedMCPExtension: r.ManagedMCPExtension,
 		WindowsGitBashPath:  activeGitBashPath,
+		LocalEngine:         target.Engine,
 	}
 	runWithEffort := r.RunWarmupWithEffort
 	if runWithEffort == nil {

@@ -590,6 +590,39 @@ func TestByokRuntimeCatalogsAttachesEffectiveConcurrencyOnlyToByokModels(t *test
 	if coexisting[0].Models[1].Concurrency != 0 {
 		t.Fatalf("coexisting local model = %+v, want concurrency=0", coexisting[0].Models[1])
 	}
+
+	// Probed multi-level >=64K BYOK defaults to "low"; <64K stays "none".
+	effortsDiag := []provider.RuntimeDiagnostic{{
+		Type: "pi",
+		Models: []provider.RuntimeModel{{
+			ID:                     "localmodels-byok/Qwen4-35B-A3B",
+			Label:                  "Qwen4-35B-A3B",
+			ContextWindow:          262144,
+			AllowedReasoningEffort: []string{"none", "low", "medium", "high", "xhigh"},
+			DefaultReasoningEffort: "none",
+		}},
+	}}
+	byokQwen := &localmodels.OverlayState{
+		Mode:         "byok",
+		Runtime:      "pi",
+		RuntimeModel: "localmodels-byok/Qwen4-35B-A3B",
+		ModelLabel:   "Qwen4-35B-A3B",
+	}
+	largeByok := byokRuntimeCatalogs(effortsDiag, byokQwen, &localmodels.ByokCredentials{
+		ContextWindow:    262144,
+		SupportedEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+		ProbedSlots:      8,
+	})
+	if got := largeByok[0].Models[0]; got.DefaultReasoningEffort != "low" || got.Concurrency != 8 {
+		t.Fatalf("256K multi-level BYOK model = %+v, want DefaultReasoningEffort=low Concurrency=8", got)
+	}
+	smallByok := byokRuntimeCatalogs(effortsDiag, byokQwen, &localmodels.ByokCredentials{
+		ContextWindow:    32768,
+		SupportedEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+	})
+	if got := smallByok[0].Models[0]; got.DefaultReasoningEffort != "none" {
+		t.Fatalf("32K constrained BYOK model = %+v, want DefaultReasoningEffort=none", got)
+	}
 }
 
 func TestShapeDiscoveredResultReappliesByokOverlayAcrossPeriodicRefreshes(t *testing.T) {

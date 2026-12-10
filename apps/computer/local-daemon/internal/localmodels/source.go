@@ -1149,6 +1149,27 @@ func (m *ModelSource) SupportsByokNativeJSONSchema(piModel string, streaming boo
 	return trimmed == byokPiProviderID+"/"+creds.ModelID
 }
 
+// ByokEngineForModel returns the detected serving engine (for example
+// "polystrata") recorded on saved BYOK credentials when piModel matches the
+// configured BYOK model or is empty while BYOK is active.
+func (m *ModelSource) ByokEngineForModel(piModel string) string {
+	if m == nil || m.stateDir == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(piModel)
+	if trimmed != "" && !IsByokRuntimeModel(trimmed) {
+		return ""
+	}
+	creds, err := LoadByokCredentials(m.stateDir)
+	if err != nil || creds == nil {
+		return ""
+	}
+	if trimmed != "" && trimmed != byokPiProviderID && !strings.HasSuffix(trimmed, "/"+byokPiProviderID) && trimmed != byokPiProviderID+"/"+creds.ModelID {
+		return ""
+	}
+	return normalizeByokEngine(creds.Engine)
+}
+
 func (m *ModelSource) byokThinkingControl(piModel string) string {
 	if m == nil || m.stateDir == "" {
 		return ""

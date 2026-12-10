@@ -9,6 +9,7 @@ import {
   ModelCallError,
   ModelBudgetSpentError,
   ModelRunBudget,
+  unfence,
   type BackgroundCallOutcome,
   type ModelCallUsageReport,
   type ModelPlacement,
@@ -2683,5 +2684,96 @@ describe("Model call usage accounting", () => {
     expect(afterProse.output).toEqual({
       actions: [{ tool: "finish", summary: "extracted" }],
     });
+  });
+});
+
+describe("unfence and local endpoint retry delay", () => {
+  it("extracts balanced JSON objects or arrays from prose and fences", () => {
+    expect(unfence(`{"answer":"ok"}`)).toBe(`{"answer":"ok"}`);
+    expect(unfence('```json\n{"answer":"fenced"}\n```')).toBe(
+      `{"answer":"fenced"}`,
+    );
+    expect(
+      unfence(
+        'Sure, here is the result:\n```json\n{"answer":"wrapped","brace":"}"}\n```\nHope that helps!',
+      ),
+    ).toBe(`{"answer":"wrapped","brace":"}"}`);
+    expect(
+      unfence(
+        `Note {not json} ahead.\n{"answer":"bare","nested":{"quote":"a \\" } b"}}\nAll done.`,
+      ),
+    ).toBe(`{"answer":"bare","nested":{"quote":"a \\" } b"}}`);
+    expect(unfence(`Items: [1, {"k": "]"}] thanks.`)).toBe(`[1, {"k": "]"}]`);
+    expect(unfence("plain non-json text")).toBe("plain non-json text");
+  });
+
+  it("does not mine child objects from truncated JSON or unclosed think blocks, and strips closed think blocks", () => {
+    const truncated =
+      '{"actions":[{"tool":"finish","summary":"first"},{"tool":"finish","summary":"cut';
+    expect(unfence(truncated)).toBe(truncated);
+
+    const unclosedThink =
+      '<think>Could I return {"tool":"finish","summary":"premature"}? Still checking...';
+    expect(unfence(unclosedThink)).toBe(unclosedThink);
+
+    expect(unfence('<think>{"fake":1}</think> {"real":2}')).toBe('{"real":2}');
+    expect(
+      unfence(
+        '<THINK>Draft:\n```json\n{"fake":1}\n```\n</THINK>\n```json\n{"real":2}\n```',
+      ),
+    ).toBe('{"real":2}');
+    expect(unfence('{"answer":"<think>literal</think>"}')).toBe(
+      '{"answer":"<think>literal</think>"}',
+    );
+  });
+
+  it("parses structured replies wrapped in brief prose on the first attempt", async () => {
+    const { modelCall, invokeModel } = setup({
+      placements: [alice],
+      outcomes: [
+        completed('Here is your JSON:\n{"answer":"extracted"}\nDone.'),
+      ],
+    });
+    const result = await modelCall.call({
+      ...work,
+      schemaName: "answer_schema",
+      outputSchema: schema,
+      input: "Return answer",
+    });
+    expect(result.output).toEqual({ answer: "extracted" });
+    expect(invokeModel).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses 300ms retry delay for local/private Pi endpoints instead of 5000ms", async () => {
+    vi.useFakeTimers();
+    const piPlacement: ModelPlacement = {
+      ...alice,
+      runtimeType: "pi",
+      model: "localmodels-byok/Qwen4-35B-A3B",
+    };
+    const { modelCall, invokeModel } = setup({
+      placements: [piPlacement],
+      runtimeModels: (_computerId, runtimeType) =>
+        runtimeType === "pi"
+          ? [
+              {
+                id: "localmodels-byok/Qwen4-35B-A3B",
+                runtimeModel: "localmodels-byok/Qwen4-35B-A3B",
+                isDefault: true,
+                link: "api",
+              },
+            ]
+          : undefined,
+      outcomes: [
+        { outcome: "timed_out", duration_ms: 0 },
+        completed("recovered-fast"),
+      ],
+    });
+    const call = modelCall.text({ ...work, input: "ping" });
+    await vi.advanceTimersByTimeAsync(299);
+    expect(invokeModel).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(call).resolves.toMatchObject({ output: "recovered-fast" });
+    expect(invokeModel).toHaveBeenCalledTimes(2);
   });
 });

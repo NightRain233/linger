@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -783,7 +784,7 @@ func TestResolveByokEndpointConcurrencyValidationAndRoundTrip(t *testing.T) {
 	stateDir := t.TempDir()
 	u64 := func(v uint64) *uint64 { return &v }
 
-	for _, bad := range []uint64{0, 33, 100} {
+	for _, bad := range []uint64{0, 65, 100} {
 		_, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
 			BaseURL:     "http://127.0.0.1:8080",
 			Path:        "/v1",
@@ -797,6 +798,19 @@ func TestResolveByokEndpointConcurrencyValidationAndRoundTrip(t *testing.T) {
 		if !errors.As(err, &msErr) || msErr.Code != "BYOK_INVALID_CONFIG" {
 			t.Fatalf("concurrency=%d error = %+v (%v), want BYOK_INVALID_CONFIG", bad, msErr, err)
 		}
+	}
+
+	ep64, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL:     "http://127.0.0.1:8080",
+		Path:        "/v1",
+		Endpoint:    "/chat/completions",
+		Protocol:    "openai-chat",
+		APIKey:      "sk-test",
+		ModelID:     "demo",
+		Concurrency: u64(64),
+	}, true, true)
+	if err != nil || ep64.Concurrency != 64 {
+		t.Fatalf("ResolveByokEndpoint(64) = (%+v, %v), want concurrency=64", ep64, err)
 	}
 
 	ep, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
@@ -915,7 +929,7 @@ func TestProbeByokUpstreamPrivatePropsSlots(t *testing.T) {
 	}
 
 	// 3. Out-of-range total_slots is ignored.
-	propsBody = `{"total_slots":64,"default_generation_settings":{}}`
+	propsBody = `{"total_slots":65,"default_generation_settings":{}}`
 	creds, err = ProbeByokUpstream(t.Context(), srv.Client(), ep)
 	if err != nil {
 		t.Fatalf("ProbeByokUpstream out-of-range: %v", err)
@@ -1932,5 +1946,121 @@ func TestProbeByokUpstreamPassesReasoningEffortNoneWhenAdvertised(t *testing.T) 
 	mu.Unlock()
 	if hasPlainEffort {
 		t.Fatalf("plain model probe unexpectedly sent reasoning_effort: %#v", plainChatBody)
+	}
+}
+
+func TestProbeByokUpstreamPolyStrataStatus(t *testing.T) {
+	var (
+		statusHits atomic.Int32
+		propsHits  atomic.Int32
+		chatHits   atomic.Int32
+		schemaHits atomic.Int32
+		statusBody atomic.Value
+		statusCode atomic.Int32
+	)
+	statusCode.Store(http.StatusOK)
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 8, "requested": 8},
+		"structured_output": {
+			"formats": ["json_object", "json_schema"],
+			"method": "prompt_and_validate",
+			"constrained_decoding": false,
+			"stream_buffered": true
+		}
+	}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/status":
+			statusHits.Add(1)
+			code := int(statusCode.Load())
+			w.WriteHeader(code)
+			if code == http.StatusOK {
+				_, _ = io.WriteString(w, statusBody.Load().(string))
+			}
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen4-35B-A3B","context_window":262144,"supported_reasoning_efforts":["none","low","medium","high","xhigh"]}]}`)
+		case "/props":
+			propsHits.Add(1)
+			_, _ = io.WriteString(w, `{"total_slots":2,"default_generation_settings":{"n_ctx":8192}}`)
+		case "/v1/chat/completions":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(bodyBytes), "response_format") {
+				schemaHits.Add(1)
+			}
+			chatHits.Add(1)
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	ep, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL:  srv.URL,
+		Path:     "/v1",
+		Endpoint: "/chat/completions",
+		Protocol: "openai-chat",
+		APIKey:   "sk-strata",
+		ModelID:  "Qwen4-35B-A3B",
+	}, true, true)
+	if err != nil {
+		t.Fatalf("ResolveByokEndpoint: %v", err)
+	}
+
+	// 1. PolyStrata /v1/status provides concurrency.serving, engine="polystrata",
+	// and marks native_json_schema="unsupported" without running a chat schema probe.
+	creds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+	if err != nil {
+		t.Fatalf("ProbeByokUpstream: %v", err)
+	}
+	if statusHits.Load() != 1 {
+		t.Fatalf("statusHits = %d, want 1", statusHits.Load())
+	}
+	if creds.ProbedSlots != 8 || creds.EffectiveConcurrency() != 8 {
+		t.Fatalf("ProbedSlots/Effective = (%d, %d), want (8, 8)", creds.ProbedSlots, creds.EffectiveConcurrency())
+	}
+	if creds.Engine != "polystrata" {
+		t.Fatalf("Engine = %q, want polystrata", creds.Engine)
+	}
+	if creds.NativeJSONSchema != piNativeJSONSchemaUnsupported {
+		t.Fatalf("NativeJSONSchema = %q, want %q", creds.NativeJSONSchema, piNativeJSONSchemaUnsupported)
+	}
+	if schemaHits.Load() != 0 {
+		t.Fatalf("expected zero native json_schema chat probes when /v1/status reports stream_buffered=true, got %d", schemaHits.Load())
+	}
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadByokCredentials(stateDir)
+	if err != nil || loaded == nil || loaded.Engine != "polystrata" || loaded.ProbedSlots != 8 || loaded.NativeJSONSchema != piNativeJSONSchemaUnsupported {
+		t.Fatalf("reloaded creds = %+v, %v", loaded, err)
+	}
+
+	// 2. Fail-open when /v1/status returns 404: falls back cleanly to /props total_slots.
+	statusCode.Store(http.StatusNotFound)
+	fallbackCreds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+	if err != nil {
+		t.Fatalf("ProbeByokUpstream(404 /v1/status): %v", err)
+	}
+	if fallbackCreds.Engine != "" {
+		t.Fatalf("fallback Engine = %q, want empty", fallbackCreds.Engine)
+	}
+	if fallbackCreds.ProbedSlots != 2 {
+		t.Fatalf("fallback ProbedSlots = %d, want 2 from /props", fallbackCreds.ProbedSlots)
+	}
+
+	// 3. Fail-open when /v1/status returns non-JSON.
+	statusCode.Store(http.StatusOK)
+	statusBody.Store(`not-json`)
+	nonJSONCreds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+	if err != nil {
+		t.Fatalf("ProbeByokUpstream(non-json /v1/status): %v", err)
+	}
+	if nonJSONCreds.Engine != "" || nonJSONCreds.ProbedSlots != 2 {
+		t.Fatalf("non-json fallback = (engine=%q, slots=%d), want (\"\", 2)", nonJSONCreds.Engine, nonJSONCreds.ProbedSlots)
 	}
 }

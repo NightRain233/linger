@@ -1150,6 +1150,34 @@ func TestModelInvokeSetsPiNativeJSONSchemaOnlyForLlamaCppModels(t *testing.T) {
 	if runSpec.LocalEngine != "polystrata" {
 		t.Fatalf("applyLocalModelPiProfile LocalEngine = %q, want polystrata", runSpec.LocalEngine)
 	}
+
+	// PolyStrata BYOK endpoint attributes LocalEngine="polystrata" on both
+	// model_invoke and active Run specs.
+	byokStateDir := t.TempDir()
+	if err := localmodels.SaveByokCredentials(byokStateDir, localmodels.ByokCredentials{
+		Protocol:      "openai-chat",
+		BaseURL:       "http://127.0.0.1:8000",
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-strata",
+		ModelID:       "Qwen4-35B-A3B",
+		ContextWindow: 262144,
+		Engine:        "polystrata",
+		KeySaved:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ms := localmodels.NewModelSource(localmodels.ModelSourceOptions{StateDirectory: byokStateDir})
+	d.modelSource = ms
+	t.Cleanup(ms.Close)
+	if got := d.resolveLocalPiEngine("pi", "localmodels-byok/Qwen4-35B-A3B"); got != "polystrata" {
+		t.Fatalf("resolveLocalPiEngine(byok polystrata) = %q, want polystrata", got)
+	}
+	byokSpec := provider.OperationSpec{Provider: "pi", Model: "localmodels-byok/Qwen4-35B-A3B"}
+	d.applyLocalModelPiProfile(&byokSpec)
+	if byokSpec.LocalEngine != "polystrata" {
+		t.Fatalf("applyLocalModelPiProfile(byok polystrata) LocalEngine = %q, want polystrata", byokSpec.LocalEngine)
+	}
 }
 
 func TestModelInvokeSetsPiNativeJSONSchemaForProbedByokModels(t *testing.T) {

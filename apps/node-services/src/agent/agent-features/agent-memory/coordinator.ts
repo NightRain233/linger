@@ -31,27 +31,59 @@ const STAGE_TIMEOUT_MS = { extract: 5 * 60_000, consolidate: 10 * 60_000 };
 // Passes whose stage call fails past its own attempts with an invalid or
 // timed-out output, allowed per stage before maintenance stops for the Agent.
 const MAX_STAGE_ATTEMPTS = 3;
-// Extraction shares the model with the conversation it reads, so it waits
-// for this many succeeded Meta Runs instead of following every one.
+// Extraction shares the model with the conversation it reads, so constrained
+// or low-concurrency endpoints wait for this many succeeded Meta Runs, while
+// high-concurrency (>=4 slots) unconstrained endpoints extract much sooner.
 export const RUNS_PER_EXTRACTION = 50;
+export const HIGH_CONCURRENCY_RUNS_PER_EXTRACTION = 8;
+export const HIGH_CONCURRENCY_MIN_SLOTS = 4;
 
-/**
- * Resolves how many succeeded Meta Runs trigger a memory extraction pass from
- * `LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION`, falling back to
- * `RUNS_PER_EXTRACTION` when unset or invalid (`< 1` or non-integer).
- */
-export function resolveRunsPerExtraction(
+export interface AgentMemoryExtractionProfile {
+  /** Effective concurrent serving slots for the Agent's model endpoint. */
+  readonly concurrency?: number;
+  /** True when the model runs on <=16 GiB constrained local hardware. */
+  readonly constrainedHardware?: boolean;
+}
+
+function parseExplicitRunsPerExtraction(
   env: NodeJS.ProcessEnv = process.env,
-): number {
+): number | undefined {
   const raw = env.LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION?.trim();
   if (!raw || !/^\d+$/.test(raw)) {
-    return RUNS_PER_EXTRACTION;
+    return undefined;
   }
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
-    return RUNS_PER_EXTRACTION;
+    return undefined;
   }
   return parsed;
+}
+
+/**
+ * Resolves how many succeeded Meta Runs trigger a memory extraction pass.
+ * `LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION` always wins when valid (`>= 1`);
+ * otherwise unconstrained high-concurrency (`>= 4` slots) endpoints use
+ * `HIGH_CONCURRENCY_RUNS_PER_EXTRACTION` (8) and constrained or low-slot
+ * endpoints keep `RUNS_PER_EXTRACTION` (50).
+ */
+export function resolveRunsPerExtraction(
+  env: NodeJS.ProcessEnv = process.env,
+  profile?: AgentMemoryExtractionProfile,
+): number {
+  const explicit = parseExplicitRunsPerExtraction(env);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  if (
+    profile &&
+    !profile.constrainedHardware &&
+    profile.concurrency !== undefined &&
+    Number.isSafeInteger(profile.concurrency) &&
+    profile.concurrency >= HIGH_CONCURRENCY_MIN_SLOTS
+  ) {
+    return HIGH_CONCURRENCY_RUNS_PER_EXTRACTION;
+  }
+  return RUNS_PER_EXTRACTION;
 }
 // Consolidation sends the whole memory to the model. As in Codex, it waits until the
 // Agent has had no succeeded Run for this long. Every consolidation needs a
@@ -70,15 +102,15 @@ const SOURCE_CATEGORIES: ReadonlySet<RuntimeHistoryRecord["category"]> =
 // A longer string, typically a file or page a tool returned, keeps its head.
 const MAX_SOURCE_TEXT = 4_000;
 // A stage's input, instructions included, takes half of the Agent model's
-// context window. Runtimes that report no window (such as Codex) or a large
+// context window. Runtimes that report no window (such as Codex) or a >64K
 // window keep the three-bytes-per-token estimate and fixed ceilings; runtimes
-// reporting a constrained window (<= 128K tokens, such as 65K local models)
-// use a conservative 1.5 UTF-8 bytes-per-token estimate so dense non-ASCII
-// and JSON transcripts fit below the window on the first attempt.
+// reporting a constrained window (<= 64K tokens) use a conservative 1.5
+// UTF-8 bytes-per-token estimate so dense non-ASCII and JSON transcripts fit
+// below the window on the first attempt.
 const WINDOW_INPUT_SHARE = 0.5;
 const BYTES_PER_TOKEN = 3;
 const CONSTRAINED_BYTES_PER_TOKEN = 1.5;
-const CONSTRAINED_CONTEXT_WINDOW = 131_072;
+const CONSTRAINED_CONTEXT_WINDOW = 65_536;
 const MAX_INPUT_BYTES = 400_000;
 const MAX_EXTRACTION_RECORD_BYTES = 250_000;
 const MAX_MEMORY_BYTES = 200_000;
@@ -548,7 +580,8 @@ export class AgentMemoryCoordinator {
   // When an Agent with unconsolidated work last finished a succeeded Run.
   readonly #lastRunAt = new Map<string, number>();
   readonly #timer: ReturnType<typeof setInterval>;
-  readonly #runsPerExtraction: number;
+  readonly #explicitRunsPerExtraction: number | undefined;
+  readonly #agentRunsPerExtraction = new Map<string, number>();
   constructor(
     private readonly options: {
       host: AgentMemoryHost;
@@ -564,6 +597,15 @@ export class AgentMemoryCoordinator {
         computerId: string,
         runtimeType: "codex" | "claude" | "pi" | "antigravity",
       ) => boolean;
+      /**
+       * Optional endpoint concurrency and hardware profile lookup used to
+       * scale automatic extraction frequency when no explicit override is set.
+       */
+      extractionProfile?: (target: {
+        readonly computerId: string;
+        readonly runtimeType: "codex" | "claude" | "pi" | "antigravity";
+        readonly model?: string;
+      }) => AgentMemoryExtractionProfile | undefined;
       now?: () => number;
       /**
        * Optional override for succeeded Meta Runs per extraction pass; falls
@@ -573,12 +615,12 @@ export class AgentMemoryCoordinator {
       runsPerExtraction?: number;
     },
   ) {
-    this.#runsPerExtraction =
+    this.#explicitRunsPerExtraction =
       options.runsPerExtraction !== undefined &&
       Number.isSafeInteger(options.runsPerExtraction) &&
       options.runsPerExtraction >= 1
         ? options.runsPerExtraction
-        : resolveRunsPerExtraction();
+        : parseExplicitRunsPerExtraction();
     // Run terminals (recordRun) and compaction starts (wake) arrive through
     // the Context feature ports; no self-managed subscription here.
     this.#timer = setInterval(() => {
@@ -622,12 +664,18 @@ export class AgentMemoryCoordinator {
    * Counts one succeeded Meta Run: extraction starts once enough add up, and
    * consolidation waits for the Agent to stay idle after it.
    */
-  recordRun(agentId: string): Promise<void> {
+  async recordRun(agentId: string): Promise<void> {
     this.#runs.set(agentId, (this.#runs.get(agentId) ?? 0) + 1);
     this.#lastRunAt.set(agentId, this.#now());
-    return this.#extractionDue(agentId)
-      ? this.#wake(agentId)
-      : Promise.resolve();
+    if (
+      this.#explicitRunsPerExtraction === undefined &&
+      this.options.extractionProfile !== undefined
+    ) {
+      await this.#refreshAgentExtractionThreshold(agentId);
+    }
+    if (this.#extractionDue(agentId)) {
+      await this.#wake(agentId);
+    }
   }
 
   /** Extracts and consolidates now, without waiting for Runs or idleness. */
@@ -635,8 +683,53 @@ export class AgentMemoryCoordinator {
     return this.#wake(agentId, undefined, true);
   }
 
+  #runsPerExtractionFor(agentId: string): number {
+    if (this.#explicitRunsPerExtraction !== undefined) {
+      return this.#explicitRunsPerExtraction;
+    }
+    return this.#agentRunsPerExtraction.get(agentId) ?? RUNS_PER_EXTRACTION;
+  }
+
+  async #refreshAgentExtractionThreshold(agentId: string): Promise<void> {
+    if (
+      this.#explicitRunsPerExtraction !== undefined ||
+      !this.options.extractionProfile
+    ) {
+      return;
+    }
+    try {
+      const ghost = await this.options.host.getGhost(agentId);
+      if (!ghost) return;
+      const runtime = ghost.runtime.placement.runtimeType;
+      if (
+        runtime !== "codex" &&
+        runtime !== "claude" &&
+        runtime !== "pi" &&
+        runtime !== "antigravity"
+      ) {
+        return;
+      }
+      const profile = this.options.extractionProfile({
+        computerId: ghost.runtime.placement.computerId,
+        runtimeType: runtime,
+        ...(ghost.runtime.model ? { model: ghost.runtime.model } : {}),
+      });
+      if (profile !== undefined) {
+        this.#agentRunsPerExtraction.set(
+          agentId,
+          resolveRunsPerExtraction(process.env, profile),
+        );
+      }
+    } catch {
+      // Fall back to the previously observed or default threshold when Ghost
+      // lookup is transiently unavailable.
+    }
+  }
+
   #extractionDue(agentId: string): boolean {
-    return (this.#runs.get(agentId) ?? 0) >= this.#runsPerExtraction;
+    return (
+      (this.#runs.get(agentId) ?? 0) >= this.#runsPerExtractionFor(agentId)
+    );
   }
 
   #consolidationDue(agentId: string): boolean {
@@ -658,7 +751,7 @@ export class AgentMemoryCoordinator {
     const mode: PassMode =
       force || this.#consolidationDue(agentId)
         ? "consolidate"
-        : runs >= this.#runsPerExtraction
+        : runs >= this.#runsPerExtractionFor(agentId)
           ? "extract"
           : "resume";
     const work = this.#advance(agentId, mode)

@@ -28,11 +28,14 @@ const (
 	localPiProviderPrefix  = "localmodels-lib-"
 	legacyLocalPiPrefix    = "localmodels-library/"
 	defaultDirectAPIKey    = "localmodels-direct"
-	defaultLocalContext    = uint64(65536)
-	defaultPiMaxTokens     = uint64(8192)
-	unknownCtxPiMaxTokens  = uint64(16384)
-	maxAutoPiMaxTokens     = uint64(32768)
-	legacyMinPiMaxTokens   = uint64(4096)
+	defaultLocalContext            = uint64(65536)
+	minByokReasoningDefaultContext = uint64(65536)
+	defaultPiMaxTokens             = uint64(8192)
+	unknownCtxPiMaxTokens          = uint64(16384)
+	maxAutoPiMaxTokens             = uint64(32768)
+	largeCtxPiMaxTokens            = uint64(65536)
+	largeCtxPiMaxTokensMin         = uint64(196608)
+	legacyMinPiMaxTokens           = uint64(4096)
 	maxPiModelsFileBytes   = 512 * 1024
 	maxLocalAPIKeyBytes    = 64 << 10
 	piFileLockRetries      = 40
@@ -300,13 +303,66 @@ func SpecSupportsThinkingDisable(spec DirectPiModelSpec) bool {
 	}
 }
 
+// ByokDefaultReasoningEffort chooses the default reasoning effort for a BYOK
+// model. Models that advertise multi-level reasoning efforts and have at least
+// a 64K context window default to "low" (or the lowest non-none level when
+// "low" is absent) so agent turns get reasoning without unnecessary overhead;
+// unprobed endpoints and <64K constrained models stay on "none".
+func ByokDefaultReasoningEffort(supported []string, contextWindow uint64) string {
+	sanitized := sanitizeByokEfforts(supported)
+	if len(sanitized) == 0 {
+		return "none"
+	}
+	if len(sanitized) == 1 {
+		return sanitized[0]
+	}
+	effectiveCtx := contextWindow
+	if effectiveCtx == 0 {
+		effectiveCtx = defaultByokContextWindow
+	}
+	hasNonNone := false
+	for _, effort := range sanitized {
+		if effort != "none" {
+			hasNonNone = true
+			break
+		}
+	}
+	if !hasNonNone {
+		return "none"
+	}
+	if effectiveCtx < minByokReasoningDefaultContext && slices.Contains(sanitized, "none") {
+		return "none"
+	}
+	for _, preferred := range []string{"low", "medium", "high", "xhigh", "minimal", "max"} {
+		if slices.Contains(sanitized, preferred) {
+			return preferred
+		}
+	}
+	return sanitized[0]
+}
+
+func byokPiDefaultThinkingLevel(creds ByokCredentials) string {
+	resolved := ByokDefaultReasoningEffort(creds.SupportedEfforts, creds.ContextWindow)
+	if resolved == "" || resolved == "none" {
+		return "off"
+	}
+	return resolved
+}
+
+func autoPiMaxTokensCap(contextWindow uint64) uint64 {
+	if contextWindow >= largeCtxPiMaxTokensMin {
+		return largeCtxPiMaxTokens
+	}
+	return maxAutoPiMaxTokens
+}
+
 func piMaxTokens(contextWindow uint64) uint64 {
 	if contextWindow == 0 {
 		return unknownCtxPiMaxTokens
 	}
 	tokens := max(contextWindow/4, defaultPiMaxTokens)
-	if tokens > maxAutoPiMaxTokens {
-		tokens = maxAutoPiMaxTokens
+	if capTokens := autoPiMaxTokensCap(contextWindow); tokens > capTokens {
+		tokens = capTokens
 	}
 	if half := contextWindow / 2; tokens > half {
 		tokens = max(half, 1)
@@ -329,6 +385,20 @@ func legacyAutoPiMaxTokens(contextWindow uint64) uint64 {
 }
 
 func byokPiMaxTokens(contextWindow uint64) uint64 {
+	if contextWindow == 0 {
+		return unknownCtxPiMaxTokens
+	}
+	tokens := max(contextWindow/4, legacyMinPiMaxTokens)
+	if capTokens := autoPiMaxTokensCap(contextWindow); tokens > capTokens {
+		tokens = capTokens
+	}
+	if half := max(contextWindow/2, 1); tokens > half {
+		tokens = half
+	}
+	return tokens
+}
+
+func legacyByokPiMaxTokens(contextWindow uint64) uint64 {
 	tokens := legacyAutoPiMaxTokens(contextWindow)
 	if contextWindow > 0 {
 		if half := max(contextWindow/2, 1); tokens > half {
@@ -366,7 +436,9 @@ func resolveManagedPiMaxTokens(contextWindow uint64, existing *piModelEntry) uin
 }
 
 func resolveByokPiMaxTokens(contextWindow uint64, existing *piModelEntry) uint64 {
-	if existing != nil && existing.MaxTokens > 0 && existing.MaxTokens != byokPiMaxTokens(existing.ContextWindow) {
+	if existing != nil && existing.MaxTokens > 0 &&
+		existing.MaxTokens != byokPiMaxTokens(existing.ContextWindow) &&
+		existing.MaxTokens != legacyByokPiMaxTokens(existing.ContextWindow) {
 		return clampManualPiMaxTokens(contextWindow, existing.MaxTokens)
 	}
 	return byokPiMaxTokens(contextWindow)
@@ -687,6 +759,28 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 		}
 		maps.Copy(mergedHeaders, entryHeaders)
 		out["headers"] = mergedHeaders
+	} else if sameEndpoint {
+		// Remove stale Connection: close written by older managed profiles while
+		// preserving any user-supplied headers on the same endpoint.
+		if prevHeaders, ok := out["headers"].(map[string]any); ok {
+			cleanedHeaders := maps.Clone(prevHeaders)
+			stripped := false
+			for key, rawVal := range cleanedHeaders {
+				if strings.EqualFold(key, "Connection") {
+					if strVal, ok := rawVal.(string); ok && strings.EqualFold(strings.TrimSpace(strVal), "close") {
+						delete(cleanedHeaders, key)
+						stripped = true
+					}
+				}
+			}
+			if stripped {
+				if len(cleanedHeaders) == 0 {
+					delete(out, "headers")
+				} else {
+					out["headers"] = cleanedHeaders
+				}
+			}
+		}
 	}
 	existingModelsByID := make(map[string]map[string]any)
 	if rawModels, ok := baseMap["models"].([]any); ok {
@@ -1017,7 +1111,7 @@ func writeByokPiProfile(stateDir string, creds ByokCredentials, piBaseURL, piAPI
 		settingsDoc := piSettingsFile{
 			DefaultProvider:      byokPiProviderID,
 			DefaultModel:         creds.ModelID,
-			DefaultThinkingLevel: "off",
+			DefaultThinkingLevel: byokPiDefaultThinkingLevel(creds),
 		}
 		if err := writeManagedPiSettings(piDir, settingsDoc); err != nil {
 			return "", "", &ModelSourceError{Code: CodeToolFailed, Message: "Could not write the managed Pi settings."}
@@ -1173,9 +1267,6 @@ func syncLocalPiProfileInternal(stateDir string, specs []DirectPiModelSpec, pref
 			BaseURL: baseURL,
 			API:     api,
 			APIKey:  escapePiConfigLiteral(readLocalAPIKey(spec.APIKeyFile)),
-			// Local llama-server closes idle keep-alive sockets after ~5s;
-			// Connection: close prevents stale-socket resets on Windows.
-			Headers: map[string]string{"Connection": "close"},
 			Models: []piModelEntry{
 				{
 					ID:               spec.Model,
@@ -1249,7 +1340,11 @@ func syncLocalPiProfileInternal(stateDir string, specs []DirectPiModelSpec, pref
 				settingsDoc.DefaultThinkingLevel = existingLevel
 			}
 		} else if existingSettings.DefaultProvider == byokPiProviderID && strings.TrimSpace(settingsDoc.DefaultThinkingLevel) == "" {
-			settingsDoc.DefaultThinkingLevel = "off"
+			defaultLevel := "off"
+			if creds, credErr := LoadByokCredentials(stateDir); credErr == nil && creds != nil {
+				defaultLevel = byokPiDefaultThinkingLevel(*creds)
+			}
+			settingsDoc.DefaultThinkingLevel = defaultLevel
 		}
 	case selected != nil:
 		defaultPiModel = selected.PiModel
@@ -1261,10 +1356,14 @@ func syncLocalPiProfileInternal(stateDir string, specs []DirectPiModelSpec, pref
 		}
 	case allowByokDefault && len(providers[byokPiProviderID].Models) > 0:
 		byokModel := providers[byokPiProviderID].Models[0].ID
+		defaultLevel := "off"
+		if creds, credErr := LoadByokCredentials(stateDir); credErr == nil && creds != nil {
+			defaultLevel = byokPiDefaultThinkingLevel(*creds)
+		}
 		settingsDoc = piSettingsFile{
 			DefaultProvider:      byokPiProviderID,
 			DefaultModel:         byokModel,
-			DefaultThinkingLevel: "off",
+			DefaultThinkingLevel: defaultLevel,
 			ModelThinkingLevels:  localLevels,
 		}
 	default:

@@ -1765,7 +1765,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			if i := slices.IndexFunc(diagnostic.Models, func(model provider.RuntimeModel) bool { return model.ID == source.RuntimeModel }); i >= 0 {
 				byokModel := diagnostic.Models[i]
 				byokModel.Label, byokModel.IsDefault = source.ModelLabel, true
-				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort)
+				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort, byokCreds, byokModel.ContextWindow)
 				byokModel.Concurrency = byokConcurrency
 				models := make([]provider.RuntimeModel, 0, len(diagnostic.Models))
 				models = append(models, byokModel)
@@ -1798,7 +1798,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
 				updated.Label = suffix
 			}
-			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated.AllowedReasoningEffort, updated.DefaultReasoningEffort)
+			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated.AllowedReasoningEffort, updated.DefaultReasoningEffort, byokCreds, updated.ContextWindow)
 			updated.Concurrency = byokConcurrency
 			models[idx] = updated
 		}
@@ -1813,13 +1813,33 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 	return shaped
 }
 
-// byokReasoningEfforts starts a BYOK model without reasoning. The Runtime
-// lists efforts for the gateway route whatever model sits behind it, and many
-// endpoints reject a request that carries a reasoning effort, so one is only
-// sent once the person picks a level.
-func byokReasoningEfforts(allowed []string, defaultEffort string) ([]string, string) {
+// byokReasoningEfforts chooses the default reasoning effort for a BYOK model.
+// When the BYOK endpoint explicitly advertised multi-level supported efforts
+// and provides at least a 64K context window, it defaults to the probed model's
+// snappy default ("low"). Unprobed gateways and <64K constrained models keep
+// reasoning off until explicitly selected so endpoints that reject
+// reasoning_effort never fail on Turn 0.
+func byokReasoningEfforts(allowed []string, defaultEffort string, byokCreds *localmodels.ByokCredentials, contextWindow int) ([]string, string) {
 	if len(allowed) == 0 {
 		return allowed, defaultEffort
+	}
+	if byokCreds != nil && len(byokCreds.SupportedEfforts) > 0 {
+		effectiveCtx := byokCreds.ContextWindow
+		if effectiveCtx == 0 && contextWindow > 0 {
+			effectiveCtx = uint64(contextWindow)
+		}
+		preferred := localmodels.ByokDefaultReasoningEffort(byokCreds.SupportedEfforts, effectiveCtx)
+		if preferred != "" {
+			if idx := slices.IndexFunc(allowed, func(effort string) bool {
+				normalized := strings.ToLower(strings.TrimSpace(effort))
+				if preferred == "none" {
+					return normalized == "none" || normalized == "off"
+				}
+				return normalized == preferred
+			}); idx >= 0 {
+				return allowed, allowed[idx]
+			}
+		}
 	}
 	i := slices.IndexFunc(allowed, func(effort string) bool {
 		effort = strings.ToLower(strings.TrimSpace(effort))

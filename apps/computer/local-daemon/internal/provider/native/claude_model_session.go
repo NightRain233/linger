@@ -27,7 +27,6 @@ import (
 const (
 	claudeModelSessionIdle     = defaultModelSessionIdle
 	claudeModelSessionMaxInput = defaultModelSessionMaxInput
-	claudeModelSessionMaxProcs = defaultModelSessionMaxProcs
 
 	claudeModelSessionMaxLineBytes = 4 << 20
 	claudeModelSessionMaxBuffer    = modelSessionMaxBuffer

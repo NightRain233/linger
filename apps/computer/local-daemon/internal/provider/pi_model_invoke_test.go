@@ -77,7 +77,12 @@ data: [DONE]
 		Lookup: func(_ context.Context, runtime string) (ModelInvokeRuntime, bool, error) {
 			return ModelInvokeRuntime{
 				ExecutablePath: pi,
-				Environment:    map[string]string{"HOME": root, "PI_CODING_AGENT_DIR": root, "PATH": os.Getenv("PATH")},
+				Environment: map[string]string{
+					"HOME":                              root,
+					"PI_CODING_AGENT_DIR":               root,
+					"PATH":                              os.Getenv("PATH"),
+					"LINGER_DISABLE_DIRECT_LOCAL_INVOKE": "1",
+				},
 			}, runtime == "pi", nil
 		},
 	}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -91,6 +93,9 @@ func (p *piRuntime) checkModelAuthentication(ctx context.Context, plan piLaunchP
 	if plan.spec.DefaultModel != "" && model == plan.spec.DefaultModel {
 		return nil
 	}
+	if piManagedModelConfiguredInProfile(piAgentDirFromEnv(childEnvironment(p.profile.Env)), model) {
+		return nil
+	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, piAuthCheckTimeout)
 	defer cancel()
@@ -127,4 +132,51 @@ func (p *piRuntime) checkModelAuthentication(ctx context.Context, plan piLaunchP
 	}
 	p.profile.Logger.Warn("pi.auth_check_unavailable", "model", model, "status", verdict.Status, "reason", verdict.Reason, "error", runErr)
 	return nil
+}
+
+// piManagedModelConfiguredInProfile reports whether model (<provider>/<id>) is
+// already configured with a non-empty baseUrl and apiKey inside the Daemon's
+// managed Pi models.json, allowing pre-flight to skip spawning `pi auth check`.
+func piManagedModelConfiguredInProfile(agentDir, model string) bool {
+	agentDir = strings.TrimSpace(agentDir)
+	if agentDir == "" {
+		return false
+	}
+	providerID, modelID, ok := strings.Cut(strings.TrimSpace(model), "/")
+	providerID = strings.TrimSpace(providerID)
+	modelID = strings.TrimSpace(modelID)
+	if !ok || providerID == "" || modelID == "" || !IsManagedPiProvider(providerID) {
+		return false
+	}
+	file, err := os.Open(filepath.Join(agentDir, "models.json"))
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, piModelsConfigReadBudget+1))
+	if err != nil || len(raw) > piModelsConfigReadBudget {
+		return false
+	}
+	var doc struct {
+		Providers map[string]struct {
+			BaseURL string `json:"baseUrl"`
+			APIKey  string `json:"apiKey"`
+			Models  []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+		} `json:"providers"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	entry, exists := doc.Providers[providerID]
+	if !exists || strings.TrimSpace(entry.BaseURL) == "" || strings.TrimSpace(entry.APIKey) == "" {
+		return false
+	}
+	for _, m := range entry.Models {
+		if strings.TrimSpace(m.ID) == modelID {
+			return true
+		}
+	}
+	return false
 }

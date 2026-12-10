@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1301,11 +1302,11 @@ func TestStartupByokMetadataRefreshUpgradesStaleByokJSONAndModelsJSON(t *testing
 	}) {
 		t.Fatal("private LAN BYOK with empty SupportedEfforts should qualify for startup refresh")
 	}
-	if shouldRefreshByokMetadataOnStartup(ByokCredentials{
+	if !shouldRefreshByokMetadataOnStartup(ByokCredentials{
 		BaseURL:          "http://192.168.10.119:8080",
 		SupportedEfforts: []string{"none", "low", "high"},
 	}) {
-		t.Fatal("private LAN BYOK with populated SupportedEfforts should not re-probe on startup")
+		t.Fatal("private LAN BYOK with populated SupportedEfforts should still refresh /v1/status and /props on startup")
 	}
 }
 
@@ -1398,5 +1399,100 @@ func TestStartupByokMetadataRefreshSkipsRemoteURLsAndInactiveModes(t *testing.T)
 				t.Fatalf("mode=%s made %d HTTP calls on startup, want 0", mode, hits.Load())
 			}
 		})
+	}
+}
+
+func TestStartupByokMetadataRefreshUpdatesPolyStrataSlotsAndSchema(t *testing.T) {
+	var (
+		servingSlots atomic.Int32
+		statusHits   atomic.Int32
+	)
+	servingSlots.Store(8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen4-35B-A3B","context_window":262144,"supported_reasoning_efforts":["none","low","medium","high","xhigh"]}]}`)
+		case "/v1/status":
+			statusHits.Add(1)
+			_, _ = fmt.Fprintf(w, `{"service":"strata","loaded":true,"concurrency":{"serving":%d,"requested":%d},"structured_output":{"constrained_decoding":false,"stream_buffered":true}}`, servingSlots.Load(), servingSlots.Load())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	staleCreds := ByokCredentials{
+		Schema:           byokCredentialsSchema,
+		Protocol:         "openai-chat",
+		BaseURL:          srv.URL,
+		Path:             "/v1",
+		Endpoint:         "/chat/completions",
+		APIKey:           "sk-strata",
+		ModelID:          "Qwen4-35B-A3B",
+		ContextWindow:    262144,
+		SupportedEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+		ProbedSlots:      2,
+		NativeJSONSchema: piNativeJSONSchemaSupportedStreaming,
+		KeySaved:         true,
+	}
+	if err := SaveByokCredentials(stateDir, staleCreds); err != nil {
+		t.Fatal(err)
+	}
+	piDir, _, err := WriteByokPiProfile(stateDir, staleCreds, srv.URL+"/v1", "openai-completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+		"model_label":   "Qwen4-35B-A3B",
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": piDir},
+	})
+
+	updatedCh := make(chan struct{}, 1)
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     srv.Client(),
+	})
+	defer ms.Close()
+
+	ms.StartStartupByokMetadataRefresh(t.Context(), func() {
+		select {
+		case updatedCh <- struct{}{}:
+		default:
+		}
+	})
+	select {
+	case <-updatedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for startup PolyStrata status refresh")
+	}
+
+	if statusHits.Load() < 1 {
+		t.Fatalf("statusHits = %d, want >= 1", statusHits.Load())
+	}
+	reloaded, err := LoadByokCredentials(stateDir)
+	if err != nil || reloaded == nil {
+		t.Fatalf("LoadByokCredentials = %+v, %v", reloaded, err)
+	}
+	if reloaded.ProbedSlots != 8 {
+		t.Fatalf("refreshed ProbedSlots = %d, want 8", reloaded.ProbedSlots)
+	}
+	if reloaded.Engine != "polystrata" {
+		t.Fatalf("refreshed Engine = %q, want polystrata", reloaded.Engine)
+	}
+	if reloaded.NativeJSONSchema != piNativeJSONSchemaUnsupported {
+		t.Fatalf("refreshed NativeJSONSchema = %q, want %q", reloaded.NativeJSONSchema, piNativeJSONSchemaUnsupported)
+	}
+	if ms.ByokEngineForModel("localmodels-byok/Qwen4-35B-A3B") != "polystrata" {
+		t.Fatalf("ByokEngineForModel = %q, want polystrata", ms.ByokEngineForModel("localmodels-byok/Qwen4-35B-A3B"))
+	}
+	if got := readManagedPiSettings(piDir).DefaultThinkingLevel; got != "low" {
+		t.Fatalf("defaultThinkingLevel for 256K multi-level PolyStrata = %q, want low", got)
 	}
 }

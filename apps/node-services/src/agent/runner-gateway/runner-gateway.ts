@@ -630,4 +630,39 @@ export class RunnerGateway
   ): boolean {
     return this.#connections.supportsModelInvoke(computerId, runtimeType);
   }
+
+  /** Reports effective concurrency and constrained-hardware status for an
+   * Agent's model endpoint so background maintenance cadence scales cleanly. */
+  modelExtractionProfile(
+    computerId: string,
+    runtimeType: LocalRuntimeType,
+    model?: string,
+  ):
+    | {
+        readonly concurrency: number;
+        readonly constrainedHardware: boolean;
+      }
+    | undefined {
+    const connection = this.#connections.getConnection(computerId);
+    if (!connection?.connected) return undefined;
+    const models = this.runtimeModels(computerId, runtimeType);
+    const snapshot =
+      runtimeType === "pi" &&
+      this.#connections.supportsLocalModelsConcurrencyProbe(computerId)
+        ? connection.localModelsSnapshot
+        : undefined;
+    const range = endpointConcurrency(models, snapshot, model);
+    const constrainedHardware =
+      runtimeType === "pi" &&
+      Boolean(connection.localModelsSnapshot?.available) &&
+      endpointForegroundQuietWindowMs(
+        models,
+        connection.localModelsSnapshot,
+        model,
+      ) > 0;
+    return {
+      concurrency: range.initial,
+      constrainedHardware,
+    };
+  }
 }

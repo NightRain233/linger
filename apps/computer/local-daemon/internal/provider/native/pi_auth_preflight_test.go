@@ -331,3 +331,40 @@ func TestPiDefaultModelRunAndPrestartRejectAmbientProvider(t *testing.T) {
 		})
 	}
 }
+
+func TestPiModelAuthPreflightSkipsManagedModelsConfiguredInProfile(t *testing.T) {
+	agentDir := t.TempDir()
+	modelsJSON := `{
+		"providers": {
+			"localmodels-byok": {
+				"baseUrl": "http://127.0.0.1:8000/v1",
+				"api": "openai-completions",
+				"apiKey": "sk-managed",
+				"models": [{"id": "Qwen4-35B-A3B"}]
+			},
+			"localmodels-lib-qwen": {
+				"baseUrl": "http://127.0.0.1:18100/v1",
+				"api": "openai-completions",
+				"apiKey": "localmodels-direct",
+				"models": [{"id": "Qwen4"}]
+			}
+		}
+	}`
+	if err := os.WriteFile(agentDir+"/models.json", []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commands := t.TempDir() + "/auth-check"
+	h := piNewHarness(t, "finish", map[string]string{
+		"PI_CODING_AGENT_DIR": agentDir,
+		piFakeAuthEnv:         commands,
+		piFakeStatusEnv:       "not_ready",
+	})
+	for _, model := range []string{"localmodels-byok/Qwen4-35B-A3B", "localmodels-lib-qwen/Qwen4"} {
+		if _, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{Model: model})); outcome.Status != statusCompleted {
+			t.Fatalf("model %s outcome = %+v, want completed", model, outcome)
+		}
+	}
+	if _, err := os.Stat(commands); !os.IsNotExist(err) {
+		t.Fatalf("managed models configured in models.json unexpectedly ran pi auth check: %v", err)
+	}
+}

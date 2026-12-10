@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -581,7 +582,7 @@ func TestModelSourceByokPrefixWarmupLoopbackOnlySingleFlightAndDedup(t *testing.
 		if target.PiModel != "localmodels-byok/Qwen4-35B-A3B" ||
 			target.ContextTokens != 24576 ||
 			target.Effort != "none" ||
-			!target.MetaOnly ||
+			target.MetaOnly ||
 			target.Timeout <= 0 ||
 			target.Engine != "polystrata" {
 			t.Fatalf("unexpected BYOK warmup target = %+v", target)
@@ -816,6 +817,140 @@ func TestModelSourceByokPrefixWarmupNeverWarmsRemoteOrNonStrataEndpoints(t *test
 		case <-canceled:
 		default:
 			t.Fatal("Close returned before in-flight BYOK warmup unwound")
+		}
+	})
+}
+
+func TestModelSourceByokPrefixWarmupLargeContextEffortAndPrivateLANPolyStrata(t *testing.T) {
+	t.Run("64k_plus_polystrata_warms_both_prefixes_with_low_effort", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/health" {
+				_, _ = io.WriteString(w, `{"status":"ok","loaded":true,"service":"strata"}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		creds := ByokCredentials{
+			Schema:           byokCredentialsSchema,
+			Protocol:         "openai-chat",
+			BaseURL:          srv.URL,
+			Path:             "/v1",
+			Endpoint:         "/chat/completions",
+			ModelID:          "Qwen4-35B-A3B",
+			ContextWindow:    262144,
+			SupportedEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+			Engine:           "polystrata",
+		}
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+
+		gotTarget := make(chan PrefixWarmupTarget, 1)
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(_ context.Context, target PrefixWarmupTarget) (bool, error) {
+				gotTarget <- target
+				return true, nil
+			},
+		})
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		select {
+		case target := <-gotTarget:
+			if target.MetaOnly {
+				t.Fatalf("MetaOnly = true, want false so both linger-meta and linger-alter-ego warm")
+			}
+			if target.Effort != "low" {
+				t.Fatalf("Effort = %q, want low", target.Effort)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for large-context PolyStrata BYOK warmup")
+		}
+	})
+
+	t.Run("private_lan_polystrata_allowed_while_public_rejected", func(t *testing.T) {
+		if !isPrivateByokBaseURL("http://192.168.10.119:8000") {
+			t.Fatal("expected 192.168.10.119 to qualify as private BYOK URL")
+		}
+		if isPrivateByokBaseURL("https://api.openai.com") {
+			t.Fatal("public URL must never qualify as private BYOK URL")
+		}
+		if got := probePrivateStrataHealth(t.Context(), nil, "https://api.openai.com", "sk-paid"); got != loopbackNotStrata {
+			t.Fatalf("probePrivateStrataHealth(public) = %v, want loopbackNotStrata", got)
+		}
+
+		var requestedHost atomic.Value
+		lanClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requestedHost.Store(req.URL.Host + req.URL.Path)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"status":"ok","loaded":true,"service":"strata"}`)),
+				}, nil
+			}),
+		}
+		stateDir := t.TempDir()
+		creds := ByokCredentials{
+			Schema:           byokCredentialsSchema,
+			Protocol:         "openai-chat",
+			BaseURL:          "http://192.168.10.119:8000",
+			Path:             "/v1",
+			Endpoint:         "/chat/completions",
+			APIKey:           "sk-lan",
+			ModelID:          "Qwen4-35B-A3B",
+			ContextWindow:    262144,
+			SupportedEfforts: []string{"none", "low", "high", "xhigh"},
+			Engine:           "polystrata",
+		}
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+
+		warmed := make(chan PrefixWarmupTarget, 1)
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     lanClient,
+			WarmupPrefix: func(_ context.Context, target PrefixWarmupTarget) (bool, error) {
+				warmed <- target
+				return true, nil
+			},
+		})
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		select {
+		case target := <-warmed:
+			if target.EndpointBaseURL != "http://192.168.10.119:8000" || target.MetaOnly || target.Effort != "low" {
+				t.Fatalf("LAN PolyStrata warmup target = %+v", target)
+			}
+			if got := requestedHost.Load(); got != "192.168.10.119:8000/health" {
+				t.Fatalf("LAN health probe target = %v, want 192.168.10.119:8000/health", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for private LAN PolyStrata BYOK warmup")
 		}
 	})
 }

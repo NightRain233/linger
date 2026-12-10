@@ -4051,3 +4051,340 @@ describe("background model slots", () => {
     },
   );
 });
+
+describe("Pi tool execution model slot release", () => {
+  const piHello = () => ({
+    ...hello([], null),
+    runtimes: ["pi" as const],
+    runtime_diagnostics: runtimeDiagnostics({ link: "api", ready: ["pi"] }),
+  });
+
+  const piRunTarget = (room: string) => {
+    const base = runTarget();
+    return {
+      ...base,
+      ...readyContextScope(room),
+      request: { ...base.request, runtime: { type: "pi" as const } },
+    };
+  };
+
+  async function acceptPiRun(
+    connection: RunnerGatewayConnection,
+    peer: RecordingPeer,
+    operationId: string,
+  ): Promise<OperationStart> {
+    const start = peer.sent.find(
+      (command): command is OperationStart =>
+        command.type === "operation.start" &&
+        command.operation_id === operationId,
+    );
+    if (!start) throw new Error("Expected operation.start");
+    await connection.receive(
+      event(start, 1, {
+        type: "operation.accepted",
+        command_id: start.command_id,
+        runner_pid: 100,
+      }),
+    );
+    await connection.receive(
+      event(start, 2, {
+        type: "operation.event",
+        event: {
+          type: "run.started",
+          turn_id: operationId,
+          session: { threadId: operationId, canYield: true },
+        },
+      }),
+    );
+    return start;
+  }
+
+  it("lets Room B proceed on GPU immediately while Room A runs a Pi tool call and handles parallel tool refcounting", async () => {
+    const gateway = createTestRunnerGateway({ createId: sequenceIds() });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(gateway, peer, piHello(), {
+      ...defaultAgentPlacement(),
+      runtime: { type: "pi" },
+    });
+    try {
+      const roomA = await gateway.startOperation(piRunTarget("room-a"));
+      const startA = await acceptPiRun(connection, peer, roomA.operationId);
+
+      // Room B queues behind Room A while Room A is generating on the single GPU slot.
+      const roomBPromise = gateway.startOperation(piRunTarget("room-b"));
+      expect(await settlesWithin(roomBPromise, 15)).toBe(false);
+
+      // Room A enters parallel tool execution (call-1 and call-2) -> suspends its GPU lease immediately!
+      await connection.receive(
+        event(startA, 3, {
+          type: "operation.event",
+          event: {
+            type: "tool.called",
+            call_id: "call-1",
+            tool_name: "bash",
+            input: { command: "sleep 1" },
+          },
+        }),
+      );
+      // Duplicate seq replay of tool.called must be idempotent.
+      await connection.receive(
+        event(startA, 3, {
+          type: "operation.event",
+          event: {
+            type: "tool.called",
+            call_id: "call-1",
+            tool_name: "bash",
+            input: { command: "sleep 1" },
+          },
+        }),
+      );
+      await connection.receive(
+        event(startA, 4, {
+          type: "operation.event",
+          event: {
+            type: "tool.called",
+            call_id: "call-2",
+            tool_name: "read",
+            input: {},
+          },
+        }),
+      );
+
+      // Room B immediately receives the freed GPU slot while Room A runs tools!
+      const roomB = await roomBPromise;
+      const startB = await acceptPiRun(connection, peer, roomB.operationId);
+
+      // Finishing only call-1 keeps Room A suspended while call-2 is still active.
+      await connection.receive(
+        event(startA, 5, {
+          type: "operation.event",
+          event: {
+            type: "tool.returned",
+            call_id: "call-1",
+            tool_name: "bash",
+            output: "ok",
+            is_error: false,
+          },
+        }),
+      );
+
+      // Room B completes; Room C can STILL enter because call-2 has not finished yet!
+      await connection.receive(
+        event(startB, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "B done", session: {} },
+        }),
+      );
+      await expect(roomB.result).resolves.toMatchObject({
+        final_response: "B done",
+      });
+
+      const roomC = await gateway.startOperation(piRunTarget("room-c"));
+      const startC = await acceptPiRun(connection, peer, roomC.operationId);
+
+      // Once call-2 finishes, Room A requests resume and waits cleanly behind Room C.
+      await connection.receive(
+        event(startA, 6, {
+          type: "operation.event",
+          event: {
+            type: "tool.returned",
+            call_id: "call-2",
+            tool_name: "read",
+            output: "data",
+            is_error: false,
+          },
+        }),
+      );
+
+      // Complete Room C, then Room A finishes cleanly with zero slot leaks.
+      await connection.receive(
+        event(startC, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "C done", session: {} },
+        }),
+      );
+      await expect(roomC.result).resolves.toMatchObject({
+        final_response: "C done",
+      });
+      await connection.receive(
+        event(startA, 7, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "A done", session: {} },
+        }),
+      );
+      await expect(roomA.result).resolves.toMatchObject({
+        final_response: "A done",
+      });
+
+      // Slot is fully free for a fresh Room D.
+      const roomD = await gateway.startOperation(piRunTarget("room-d"));
+      const startD = await acceptPiRun(connection, peer, roomD.operationId);
+      await connection.receive(
+        event(startD, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "D done", session: {} },
+        }),
+      );
+      await expect(roomD.result).resolves.toMatchObject({
+        final_response: "D done",
+      });
+    } finally {
+      connection.disconnect();
+    }
+  });
+
+  it("releases a suspended Pi tool lease cleanly on cancellation with zero leaks", async () => {
+    const gateway = createTestRunnerGateway({ createId: sequenceIds() });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(gateway, peer, piHello(), {
+      ...defaultAgentPlacement(),
+      runtime: { type: "pi" },
+    });
+    try {
+      const roomA = await gateway.startOperation(piRunTarget("room-cancel"));
+      const startA = await acceptPiRun(connection, peer, roomA.operationId);
+      await connection.receive(
+        event(startA, 3, {
+          type: "operation.event",
+          event: {
+            type: "tool.called",
+            call_id: "call-cancel",
+            tool_name: "bash",
+            input: {},
+          },
+        }),
+      );
+      const cancelled = expect(roomA.result).rejects.toBeDefined();
+      await connection.receive(
+        event(startA, 4, {
+          type: "operation.cancelled",
+          reason: "user_cancelled",
+        }),
+      );
+      await cancelled;
+
+      // Single GPU slot must remain healthy and immediately available.
+      const next = await gateway.startOperation(
+        piRunTarget("room-after-cancel"),
+      );
+      const startNext = await acceptPiRun(connection, peer, next.operationId);
+      await connection.receive(
+        event(startNext, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "ok", session: {} },
+        }),
+      );
+      await expect(next.result).resolves.toMatchObject({
+        final_response: "ok",
+      });
+    } finally {
+      connection.disconnect();
+    }
+  });
+
+  it("does not borrow a suspended Pi tool lease when another Room holds the GPU slot", async () => {
+    const gateway = createTestRunnerGateway({ createId: sequenceIds() });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(gateway, peer, piHello(), {
+      ...defaultAgentPlacement(),
+      runtime: { type: "pi" },
+    });
+    try {
+      const roomA = await gateway.startOperation(piRunTarget("room-a-borrow"));
+      const startA = await acceptPiRun(connection, peer, roomA.operationId);
+      await connection.receive(
+        event(startA, 3, {
+          type: "operation.event",
+          event: {
+            type: "tool.called",
+            call_id: "call-approval",
+            tool_name: "bash",
+            input: {},
+          },
+        }),
+      );
+      // Room B takes the freed single GPU slot.
+      const roomB = await gateway.startOperation(piRunTarget("room-b-borrow"));
+      const startB = await acceptPiRun(connection, peer, roomB.operationId);
+
+      // Approval model call referencing suspended Room A must NOT bypass Room B.
+      const approval = gateway.invokeModel("runner-local", {
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        agentId: "agent-reviewer",
+        runtimeType: "pi",
+        mode: "text",
+        reasoningEffort: "low",
+        input: "approve?",
+        timeoutMs: 5_000,
+        queue: {
+          priority: 1,
+          kind: "approval",
+          key: "approval-check",
+          runOperationId: roomA.operationId,
+        },
+        signal: new AbortController().signal,
+      });
+      expect(await settlesWithin(approval, 15)).toBe(false);
+      expect(
+        peer.sent.some(
+          (frame) => frame.type === "execute" && frame.kind === "model_invoke",
+        ),
+      ).toBe(false);
+
+      // Completing Room B frees the slot so the approval model call dispatches immediately.
+      await connection.receive(
+        event(startB, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "B done", session: {} },
+        }),
+      );
+      await expect(roomB.result).resolves.toMatchObject({
+        final_response: "B done",
+      });
+      await vi.waitFor(() =>
+        expect(
+          peer.sent.some(
+            (frame) =>
+              frame.type === "execute" && frame.kind === "model_invoke",
+          ),
+        ).toBe(true),
+      );
+      const invokeFrame = peer.sent.find(
+        (frame) => frame.type === "execute" && frame.kind === "model_invoke",
+      );
+      if (
+        invokeFrame?.type !== "execute" ||
+        invokeFrame.kind !== "model_invoke"
+      ) {
+        throw new Error("Expected model_invoke");
+      }
+      await connection.receive({
+        type: "executed",
+        kind: "model_invoke",
+        command_id: invokeFrame.command_id,
+        runner_id: invokeFrame.runner_id,
+        invoke_id: invokeFrame.invoke_id,
+        outcome: "completed",
+        text: "approved",
+        duration_ms: 5,
+      });
+      await expect(approval).resolves.toMatchObject({
+        outcome: "completed",
+        text: "approved",
+      });
+
+      await connection.receive(
+        event(startA, 4, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "A done", session: {} },
+        }),
+      );
+      await expect(roomA.result).resolves.toMatchObject({
+        final_response: "A done",
+      });
+    } finally {
+      connection.disconnect();
+    }
+  });
+});

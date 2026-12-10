@@ -1225,10 +1225,12 @@ func TestPiCompactionThresholds(t *testing.T) {
 		{contextWindow: 8192, wantReserve: 4096, wantKeep: 1024},
 		{contextWindow: 16384, wantReserve: 6144, wantKeep: 2048},
 		{contextWindow: 32768, wantReserve: 8192, wantKeep: 4096},
-		{contextWindow: 65536, wantReserve: 16384, wantKeep: 8192},
-		{contextWindow: 131072, wantReserve: 16384, wantKeep: 16384},
-		{contextWindow: 200000, wantReserve: 16384, wantKeep: 20000},
-		{contextWindow: 1000000, wantReserve: 16384, wantKeep: 20000},
+		{contextWindow: 60000, wantReserve: 15000, wantKeep: 7500},
+		{contextWindow: 65536, wantReserve: 16384, wantKeep: 21845},
+		{contextWindow: 131072, wantReserve: 32768, wantKeep: 43690},
+		{contextWindow: 200000, wantReserve: 50000, wantKeep: 65536},
+		{contextWindow: 262144, wantReserve: 65536, wantKeep: 65536},
+		{contextWindow: 1000000, wantReserve: 65536, wantKeep: 65536},
 	}
 	for _, tc := range cases {
 		gotReserve, gotKeep := PiCompactionThresholds(tc.contextWindow)
@@ -1244,6 +1246,17 @@ func TestPiCompactionThresholds(t *testing.T) {
 				t.Fatalf("PiCompactionThresholds(%d) keepRecentTokens=%d exceeds half headroom", tc.contextWindow, gotKeep)
 			}
 		}
+	}
+
+	// Explicit maxTokens scales reserveTokens = max(16384, maxTokens) capped cleanly at contextWindow/4.
+	if reserve, keep := PiCompactionThresholdsWithMaxTokens(131072, 8192); reserve != 16384 || keep != 43690 {
+		t.Fatalf("PiCompactionThresholdsWithMaxTokens(131072, 8192) = (%d, %d), want (16384, 43690)", reserve, keep)
+	}
+	if reserve, keep := PiCompactionThresholdsWithMaxTokens(131072, 100000); reserve != 32768 || keep != 43690 {
+		t.Fatalf("PiCompactionThresholdsWithMaxTokens(131072, 100000) = (%d, %d), want (32768, 43690)", reserve, keep)
+	}
+	if reserve, keep := PiCompactionThresholdsWithMaxTokens(262144, 65536); reserve != 65536 || keep != 65536 {
+		t.Fatalf("PiCompactionThresholdsWithMaxTokens(262144, 65536) = (%d, %d), want (65536, 65536)", reserve, keep)
 	}
 }
 
@@ -1309,8 +1322,8 @@ func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
 			t.Fatalf("16K override = %+v, want reserve=6144 keep=2048", qwen)
 		}
 		sonnet := overrides["openrouter/anthropic/claude-sonnet"].(map[string]any)
-		if sonnet["reserveTokens"] != float64(16384) || sonnet["keepRecentTokens"] != float64(20000) {
-			t.Fatalf("200K override = %+v, want reserve=16384 keep=20000", sonnet)
+		if sonnet["reserveTokens"] != float64(50000) || sonnet["keepRecentTokens"] != float64(65536) {
+			t.Fatalf("200K override = %+v, want reserve=50000 keep=65536", sonnet)
 		}
 
 		// Verify pi_compact_check reads the synced override and falls back to 20000 for other models.
@@ -1355,8 +1368,8 @@ func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
 			t.Fatalf("SyncPiCompactionModelOverride(byok) error = %v", err)
 		}
 		loadedBYOK := piLoadCompactionSettings(byokAgentDir)
-		if got := piResolveKeepRecentTokens(loadedBYOK, "openai/gpt-4o"); got != 16384 {
-			t.Fatalf("piResolveKeepRecentTokens(byok 128K) = %d, want 16384", got)
+		if got := piResolveKeepRecentTokens(loadedBYOK, "openai/gpt-4o"); got != 43690 {
+			t.Fatalf("piResolveKeepRecentTokens(byok 128K) = %d, want 43690", got)
 		}
 	})
 

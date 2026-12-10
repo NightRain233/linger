@@ -312,6 +312,10 @@ type localModelEngineProvider interface {
 	EngineForModel(piModel string) string
 }
 
+type byokEngineProvider interface {
+	ByokEngineForModel(piModel string) string
+}
+
 type localModelPiSpecProvider interface {
 	PiSpecForModel(piModel string) (localmodels.DirectPiModelSpec, bool)
 }
@@ -432,11 +436,22 @@ func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string, streaming
 }
 
 func (d *Daemon) resolveLocalPiEngine(runtimeType, model string) string {
-	if runtimeType != "pi" || model == "" {
+	if runtimeType != "pi" {
+		return ""
+	}
+	if model == "" {
+		if d.modelSource != nil && d.modelSource.GatewayMode(runtimeType) == "byok" {
+			if byokProvider, ok := d.modelSource.(byokEngineProvider); ok {
+				return byokProvider.ByokEngineForModel("")
+			}
+		}
 		return ""
 	}
 	normalized := localmodels.NormalizeLocalPiModel(model)
 	if localmodels.IsByokRuntimeModel(normalized) {
+		if byokProvider, ok := d.modelSource.(byokEngineProvider); ok {
+			return byokProvider.ByokEngineForModel(normalized)
+		}
 		return ""
 	}
 	if engineProvider, ok := d.localModels.(localModelEngineProvider); ok {
@@ -498,7 +513,11 @@ type byokPrefixWarmupReconciler interface {
 // rewrites legacy Bifrost localmodels-library/ selectors to direct form, and
 // aligns omitted or unsupported thinking levels with the loaded model's spec.
 func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
-	if spec == nil || spec.Provider != "pi" || spec.Model == "" {
+	if spec == nil || spec.Provider != "pi" {
+		return
+	}
+	if spec.Model == "" {
+		spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, "")
 		return
 	}
 	piDir, normalized := d.managedPiDirForModel(spec.Provider, spec.Model)

@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
@@ -89,18 +88,30 @@ func isLoopbackByokBaseURL(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func byokWarmupEffort(supported []string) string {
-	sanitized := sanitizeByokEfforts(supported)
-	if len(sanitized) == 0 {
-		return "none"
+// isPrivateByokBaseURL reports whether raw is a direct HTTP(S) URL targeting
+// loopback or a private network host. Public hosts, userinfo, query strings,
+// and fragments are rejected so BYOK prefix warm-up never touches remote paid
+// endpoints.
+func isPrivateByokBaseURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
 	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	_, private, err := ValidateByokURL(trimmed)
+	return err == nil && private
+}
+
+func byokWarmupEffort(supported []string, contextWindow uint64) string {
+	sanitized := sanitizeByokEfforts(supported)
 	if len(sanitized) == 1 && sanitized[0] == "none" {
 		return ""
 	}
-	if slices.Contains(sanitized, "none") {
-		return "none"
-	}
-	return ResolveLocalDefaultEffort(sanitized, "")
+	return ByokDefaultReasoningEffort(sanitized, contextWindow)
 }
 
 type loopbackStrataHealth int
@@ -111,12 +122,13 @@ const (
 	loopbackNotStrata
 )
 
-// probeLoopbackStrataHealth verifies that a loopback BYOK baseURL is a loaded
-// PolyStrata/Strata server (GET <baseURL>/health returning {"service":"strata"})
-// before sending strata_pin prefill-only warm-up requests. Non-loopback URLs
-// are unconditionally refused without making any network call.
-func probeLoopbackStrataHealth(ctx context.Context, client *http.Client, baseURL string) loopbackStrataHealth {
-	if !isLoopbackByokBaseURL(baseURL) {
+// probePrivateStrataHealth verifies that a loopback or private LAN BYOK
+// baseURL is a loaded PolyStrata/Strata server (GET <baseURL>/health returning
+// {"service":"strata"}) before sending strata_pin prefill-only warm-up
+// requests. Public URLs are unconditionally refused without making any network
+// call.
+func probePrivateStrataHealth(ctx context.Context, client *http.Client, baseURL, apiKey string) loopbackStrataHealth {
+	if !isPrivateByokBaseURL(baseURL) {
 		return loopbackNotStrata
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, byokStrataHealthTimeout)
@@ -128,6 +140,9 @@ func probeLoopbackStrataHealth(ctx context.Context, client *http.Client, baseURL
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", byokUserAgent)
+	if trimmedKey := strings.TrimSpace(apiKey); trimmedKey != "" {
+		req.Header.Set("Authorization", "Bearer "+trimmedKey)
+	}
 	plainHTTP := strings.EqualFold(req.URL.Scheme, "http")
 	httpClient := byokHTTPClient(client, true, plainHTTP)
 	if client == nil {
@@ -155,7 +170,7 @@ func probeLoopbackStrataHealth(ctx context.Context, client *http.Client, baseURL
 	if json.Unmarshal(raw, &doc) != nil {
 		return loopbackNotStrata
 	}
-	if !strings.EqualFold(strings.TrimSpace(doc.Service), "strata") {
+	if !isPolyStrataEngine(strings.ToLower(strings.TrimSpace(doc.Service))) {
 		return loopbackNotStrata
 	}
 	if doc.Loaded != nil && !*doc.Loaded {
@@ -353,9 +368,16 @@ func (m *ModelSource) reconcileByokPrefixWarmup(forceReset bool) {
 		m.cancelByokPrefixWarmup()
 		return
 	}
-	// Strictly restrict BYOK prefix warm-up to loopback openai-chat endpoints
-	// checked against the real upstream BaseURL (never an in-process proxy).
-	if creds.Protocol != "openai-chat" || !isLoopbackByokBaseURL(creds.BaseURL) {
+	// Restrict BYOK prefix warm-up to loopback endpoints or private LAN
+	// endpoints explicitly identified as PolyStrata, always checked against the
+	// real upstream BaseURL (never an in-process proxy).
+	if creds.Protocol != "openai-chat" {
+		m.cancelByokPrefixWarmup()
+		return
+	}
+	loopback := isLoopbackByokBaseURL(creds.BaseURL)
+	privatePolyStrata := isPolyStrataEngine(creds.Engine) && isPrivateByokBaseURL(creds.BaseURL)
+	if !loopback && !privatePolyStrata {
 		m.cancelByokPrefixWarmup()
 		return
 	}
@@ -365,8 +387,8 @@ func (m *ModelSource) reconcileByokPrefixWarmup(forceReset bool) {
 		Engine:          "polystrata",
 		ContextTokens:   creds.ContextWindow,
 		EndpointBaseURL: creds.BaseURL,
-		Effort:          byokWarmupEffort(creds.SupportedEfforts),
-		MetaOnly:        true,
+		Effort:          byokWarmupEffort(creds.SupportedEfforts, creds.ContextWindow),
+		MetaOnly:        false,
 		Timeout:         byokPrefixWarmupTimeout,
 	}
 	fp := prefixWarmupFingerprintFor("byok", target)
@@ -401,19 +423,20 @@ func (m *ModelSource) reconcileByokPrefixWarmup(forceReset bool) {
 	m.byokWarmupActive = active
 	m.byokWarmupMu.Unlock()
 
-	go m.runByokPrefixWarmup(warmupCtx, active, target, fp)
+	go m.runByokPrefixWarmup(warmupCtx, active, target, creds.APIKey, fp)
 }
 
 func (m *ModelSource) runByokPrefixWarmup(
 	ctx context.Context,
 	active *activePrefixWarmup,
 	target PrefixWarmupTarget,
+	apiKey string,
 	fp prefixWarmupFingerprint,
 ) {
 	defer m.bgWG.Done()
 	defer active.cancel()
 
-	health := probeLoopbackStrataHealth(ctx, m.httpClient, target.EndpointBaseURL)
+	health := probePrivateStrataHealth(ctx, m.httpClient, target.EndpointBaseURL, apiKey)
 	if ctx.Err() != nil {
 		m.clearActiveByokWarmup(active, fp, false)
 		return

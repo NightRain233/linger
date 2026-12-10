@@ -316,6 +316,7 @@ export class RunnerOperationState {
   #turnId: string | undefined;
   #phase: RunnerOperationPhase = "running";
   #backgroundTools: readonly BackgroundWaitTool[] = [];
+  readonly #activeToolCalls = new Set<string>();
 
   // Called after the operation.start frame is written to the Computer peer.
   // Replays on reconnect are later writes of the same frame.
@@ -447,6 +448,12 @@ export class RunnerOperationState {
   /** Native background tools currently keeping the Run open while idle. */
   get backgroundTools(): readonly BackgroundWaitTool[] {
     return this.#backgroundTools;
+  }
+
+  /** Whether a Pi Run currently has one or more active tool executions running
+   * off-GPU, allowing its ModelQueue slot to be temporarily released. */
+  get inToolExecution(): boolean {
+    return this.#activeToolCalls.size > 0;
   }
 
   /** The usage the Daemon reported with the terminal, when it reported one. */
@@ -1016,6 +1023,30 @@ export class RunnerOperationState {
           this.#phase = "running";
           this.#backgroundTools = [];
         }
+        if (this.start.runtime_type === "pi") {
+          if (envelope.event.type === "tool.called") {
+            if (
+              typeof envelope.event.call_id === "string" &&
+              envelope.event.call_id.length > 0
+            ) {
+              this.#activeToolCalls.add(envelope.event.call_id);
+            }
+          } else if (envelope.event.type === "tool.returned") {
+            if (
+              typeof envelope.event.call_id === "string" &&
+              envelope.event.call_id.length > 0
+            ) {
+              this.#activeToolCalls.delete(envelope.event.call_id);
+            }
+          } else if (
+            envelope.event.type === "model.responded" ||
+            envelope.event.type === "message.delta" ||
+            (envelope.event.type === "status.changed" &&
+              envelope.event.status === "thinking")
+          ) {
+            this.#activeToolCalls.clear();
+          }
+        }
         // Pi emits status.changed: working only once model output starts
         // (leaving thinking or streaming a tool call), whereas Claude emits
         // EventStatus without a turn ID at session init before model work.
@@ -1299,6 +1330,7 @@ export class RunnerOperationState {
   #complete(settle: () => void, awaitInputReceipts = false): void {
     if (this.#terminal) return;
     this.#terminal = true;
+    this.#activeToolCalls.clear();
     clearTimeout(this.#yieldTimer);
     clearTimeout(this.#stopTimer);
     this.#yieldTimer = this.#stopTimer = undefined;

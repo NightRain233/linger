@@ -481,7 +481,7 @@ export const runnerGatewayEnvelopeSchema = {
             "Explicitly configured or statically probed maximum concurrent model requests (for example from BYOK settings or private llama.cpp /props); sent only after the Agent Service declares byok_concurrency.",
           type: "integer",
           minimum: 1,
-          maximum: 32,
+          maximum: 64,
         },
       },
     },
@@ -1978,7 +1978,7 @@ export const runnerGatewayEnvelopeSchema = {
             "Explicit maximum concurrent model requests; omitted uses automatic concurrency.",
           type: "integer",
           minimum: 1,
-          maximum: 32,
+          maximum: 64,
         },
         reuse_saved_key: {
           type: "boolean",
@@ -2022,7 +2022,7 @@ export const runnerGatewayEnvelopeSchema = {
             "Explicit maximum concurrent model requests; sent only to an Agent Service that declares byok_concurrency.",
           type: "integer",
           minimum: 1,
-          maximum: 32,
+          maximum: 64,
         },
         key_saved: {
           type: "boolean",

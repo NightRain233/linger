@@ -2,7 +2,11 @@ import type { ModelCall } from "../../../runtime-model-call.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { MemoryClient } from "./client.js";
-import { AgentMemoryCoordinator, type AgentMemoryHost } from "./coordinator.js";
+import {
+  AgentMemoryCoordinator,
+  type AgentMemoryExtractionProfile,
+  type AgentMemoryHost,
+} from "./coordinator.js";
 import type { AgentMemoryFeatureDeps } from "./feature.js";
 import { createMemoryProjection } from "./projection.js";
 
@@ -33,6 +37,11 @@ export interface AgentMemoryServicesOptions {
     computerId: string,
     runtimeType: "codex" | "claude" | "pi" | "antigravity",
   ) => boolean;
+  readonly extractionProfile?: (target: {
+    readonly computerId: string;
+    readonly runtimeType: "codex" | "claude" | "pi" | "antigravity";
+    readonly model?: string;
+  }) => AgentMemoryExtractionProfile | undefined;
   readonly now?: () => number;
 }
 
@@ -102,6 +111,9 @@ export const createAgentMemoryServices = (
         logger: options.logger,
         ...(options.canReadHistory
           ? { canReadHistory: options.canReadHistory }
+          : {}),
+        ...(options.extractionProfile
+          ? { extractionProfile: options.extractionProfile }
           : {}),
         ...(options.now ? { now: options.now } : {}),
       });

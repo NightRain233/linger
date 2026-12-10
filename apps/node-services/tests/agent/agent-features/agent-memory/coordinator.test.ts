@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   AgentMemoryCoordinator,
+  HIGH_CONCURRENCY_RUNS_PER_EXTRACTION,
   memoryBudget,
   resolveRunsPerExtraction,
   RUNS_PER_EXTRACTION,
+  type AgentMemoryExtractionProfile,
   type AgentMemoryHost,
 } from "../../../../src/agent/agent-features/agent-memory/coordinator.js";
 import type {
@@ -58,6 +60,11 @@ function fixture(
     contextWindow?: () => number | undefined;
     inputSequence?: string;
     runsPerExtraction?: number;
+    extractionProfile?: (target: {
+      readonly computerId: string;
+      readonly runtimeType: "codex" | "claude" | "pi" | "antigravity";
+      readonly model?: string;
+    }) => AgentMemoryExtractionProfile | undefined;
   } = {},
 ) {
   const clock = { now: 0 };
@@ -173,6 +180,9 @@ function fixture(
       : {}),
     ...(options.runsPerExtraction !== undefined
       ? { runsPerExtraction: options.runsPerExtraction }
+      : {}),
+    ...(options.extractionProfile
+      ? { extractionProfile: options.extractionProfile }
       : {}),
     memory,
     modelCall,
@@ -2340,6 +2350,79 @@ describe("Agent memory sized to the model's context window", () => {
       expect(f.documents.get("A")!.memory).toContain("lantern-482");
     } finally {
       await f.coordinator.close();
+    }
+  });
+
+  it("applies constrained memoryBudget at <=64K and full 3 bytes/token above 64K", () => {
+    expect(memoryBudget(65_536)).toEqual({
+      input: 49_152,
+      memory: 24_576,
+    });
+    expect(memoryBudget(131_072)).toEqual({
+      input: 196_608,
+      memory: 98_304,
+    });
+  });
+
+  it("scales runs-per-extraction by endpoint concurrency and hardware while honoring env override", async () => {
+    expect(resolveRunsPerExtraction({})).toBe(RUNS_PER_EXTRACTION);
+    expect(
+      resolveRunsPerExtraction(
+        {},
+        { concurrency: 2, constrainedHardware: false },
+      ),
+    ).toBe(RUNS_PER_EXTRACTION);
+    expect(
+      resolveRunsPerExtraction(
+        {},
+        { concurrency: 8, constrainedHardware: true },
+      ),
+    ).toBe(RUNS_PER_EXTRACTION);
+    expect(
+      resolveRunsPerExtraction(
+        {},
+        { concurrency: 4, constrainedHardware: false },
+      ),
+    ).toBe(HIGH_CONCURRENCY_RUNS_PER_EXTRACTION);
+    expect(
+      resolveRunsPerExtraction(
+        {},
+        { concurrency: 8, constrainedHardware: false },
+      ),
+    ).toBe(HIGH_CONCURRENCY_RUNS_PER_EXTRACTION);
+    expect(
+      resolveRunsPerExtraction(
+        { LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION: "12" },
+        { concurrency: 8, constrainedHardware: false },
+      ),
+    ).toBe(12);
+
+    // High-concurrency unconstrained endpoint triggers extraction on run 8.
+    const fast = fixture({
+      extractionProfile: () => ({ concurrency: 8, constrainedHardware: false }),
+    });
+    try {
+      for (let i = 0; i < HIGH_CONCURRENCY_RUNS_PER_EXTRACTION - 1; i += 1) {
+        await fast.coordinator.recordRun("A");
+      }
+      expect(fast.stages()).toEqual([]);
+      await fast.coordinator.recordRun("A");
+      expect(fast.stages()).toEqual(["extract"]);
+    } finally {
+      await fast.coordinator.close();
+    }
+
+    // Constrained <=16 GiB hardware stays on the 50-run cadence.
+    const constrained = fixture({
+      extractionProfile: () => ({ concurrency: 8, constrainedHardware: true }),
+    });
+    try {
+      for (let i = 0; i < HIGH_CONCURRENCY_RUNS_PER_EXTRACTION; i += 1) {
+        await constrained.coordinator.recordRun("A");
+      }
+      expect(constrained.stages()).toEqual([]);
+    } finally {
+      await constrained.coordinator.close();
     }
   });
 });

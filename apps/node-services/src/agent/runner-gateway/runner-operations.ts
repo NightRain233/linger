@@ -278,6 +278,7 @@ export class RunnerOperations {
         runtime_type: operation.start.runtime_type,
         priority: operation.priority,
         phase: operation.phase,
+        ...(operation.inToolExecution ? { in_tool_execution: true } : {}),
         ...(operation.phase === "waiting_background"
           ? {
               background_tools: operation.backgroundTools.map((tool) => ({
@@ -310,8 +311,10 @@ export class RunnerOperations {
     if (
       operation &&
       sameModelEndpoint(this.#operationEndpoint(operation), endpoint)
-    )
-      return this.#leases.get(operationId)?.borrow();
+    ) {
+      const lease = this.#leases.get(operationId);
+      if (lease && !lease.suspended) return lease.borrow();
+    }
     return undefined;
   }
 
@@ -559,7 +562,8 @@ export class RunnerOperations {
       (a, b) => a.priority - b.priority,
     );
     for (const operation of active) {
-      if (operation.phase === "running") void this.#resumeModelLease(operation);
+      if (!this.#shouldSuspendModelLease(operation))
+        void this.#resumeModelLease(operation);
     }
     await this.context.computerRegistry?.touch(connection.runnerId, {
       status: "online",
@@ -661,6 +665,12 @@ export class RunnerOperations {
     this.#leaseEndpoints.delete(operationId);
   }
 
+  #shouldSuspendModelLease(operation: RunnerOperationState): boolean {
+    return (
+      operation.phase === "waiting_background" || operation.inToolExecution
+    );
+  }
+
   async #resumeModelLease(operation: RunnerOperationState): Promise<void> {
     const operationId = operation.start.operation_id;
     try {
@@ -735,11 +745,12 @@ export class RunnerOperations {
       return;
     }
     const wasYieldable = operation.yieldBlocker === undefined;
-    const previousPhase = operation.phase;
+    const wasSuspended = this.#shouldSuspendModelLease(operation);
     const acknowledgement = await operation.receive(envelope);
-    if (!operation.terminal && operation.phase !== previousPhase) {
+    const shouldSuspend = this.#shouldSuspendModelLease(operation);
+    if (!operation.terminal && shouldSuspend !== wasSuspended) {
       const lease = this.#leases.get(operation.start.operation_id);
-      if (operation.phase === "waiting_background") {
+      if (shouldSuspend) {
         lease?.suspend();
       } else {
         // The terminal event can free a place while the lease is waiting.

@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -280,6 +281,9 @@ type ModelInvoker struct {
 	// RuntimeHomeRoot holds the Context homes whose models cache a call's
 	// Codex home reuses; empty reuses only the source and session homes.
 	RuntimeHomeRoot string
+	// DirectHTTPClient optionally overrides the pooled keep-alive client used
+	// by the direct local/BYOK Pi HTTP fast-path (for tests).
+	DirectHTTPClient *http.Client
 }
 
 // CodexSessions is the resident Codex process of session calls, with its own
@@ -379,6 +383,9 @@ func (m ModelInvoker) invoke(ctx context.Context, request ModelInvokeRequest, in
 			Reason:          "Resident model session is no longer active",
 			SessionMismatch: true,
 		}
+	}
+	if result, handled := m.tryDirectLocalPiInvoke(ctx, request, installed); handled {
+		return result
 	}
 	root, retainTemp, cleanup, err := m.prepareTemp()
 	if err != nil {

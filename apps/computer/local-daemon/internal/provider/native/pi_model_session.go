@@ -23,7 +23,6 @@ import (
 const (
 	piModelSessionIdle     = defaultModelSessionIdle
 	piModelSessionMaxInput = defaultModelSessionMaxInput
-	piModelSessionMaxProcs = defaultModelSessionMaxProcs
 
 	piModelSessionMaxBuffer    = modelSessionMaxBuffer
 	piModelSessionPartialBytes = modelSessionPartialBytes

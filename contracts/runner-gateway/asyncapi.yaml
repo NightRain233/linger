@@ -142,7 +142,7 @@ info:
     service sends a BYOK input only to a Computer release that decodes it.
     The Computer's BYOK summary carries path and endpoint only after a
     runner.welcome whose service_features names byok_endpoint. An explicit BYOK
-    concurrency limit (1 to 32) on a BYOK input goes only to Computer 0.77.0
+    concurrency limit (1 to 64) on a BYOK input goes only to Computer 0.77.0
     and later; the Computer reports BYOK concurrency on ByokSummary and
     RuntimeModel and the executed model_invoke rate_limited outcome only after
     a runner.welcome whose service_features names byok_concurrency

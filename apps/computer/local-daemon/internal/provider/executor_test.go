@@ -833,8 +833,8 @@ func TestExecutorPiSyncsManagedCompactionBeforeDigestAndLeavesPersonalUntouched(
 		t.Fatal(err)
 	}
 	override = doc["compaction"].(map[string]any)["modelOverrides"].(map[string]any)["local-llama/qwen"].(map[string]any)
-	if override["reserveTokens"] != float64(16384) || override["keepRecentTokens"] != float64(8192) {
-		t.Fatalf("unblocked sync override = %+v, want (16384, 8192)", override)
+	if override["reserveTokens"] != float64(16384) || override["keepRecentTokens"] != float64(21845) {
+		t.Fatalf("unblocked sync override = %+v, want (16384, 21845)", override)
 	}
 }
 

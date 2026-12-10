@@ -271,6 +271,16 @@ export interface AgentManagerApplicationOptions {
       computerId: string,
       runtimeType: "codex" | "claude" | "pi" | "antigravity",
     ) => boolean;
+    readonly modelExtractionProfile?: (
+      computerId: string,
+      runtimeType: "codex" | "claude" | "pi" | "antigravity",
+      model?: string,
+    ) =>
+      | {
+          readonly concurrency: number;
+          readonly constrainedHardware: boolean;
+        }
+      | undefined;
     readonly supportsSessionCompaction?: (
       computerId: string,
       runtimeType: "codex" | "claude" | "pi" | "antigravity",
@@ -549,6 +559,16 @@ export const createAgentManagerApplication = (
                   options.runnerGateway!.canReadDetachedHistory!(
                     computerId,
                     runtimeType,
+                  ),
+              }
+            : {}),
+          ...(options.runnerGateway?.modelExtractionProfile
+            ? {
+                extractionProfile: ({ computerId, runtimeType, model }) =>
+                  options.runnerGateway!.modelExtractionProfile!(
+                    computerId,
+                    runtimeType,
+                    model,
                   ),
               }
             : {}),

@@ -686,7 +686,7 @@ const MaxRuntimeModelContextWindow = maxModelContextWindow
 // MaxRuntimeModelConcurrency is the largest explicit or statically probed
 // concurrency limit a catalog model reports, as the Runner Gateway schema
 // bounds it.
-const MaxRuntimeModelConcurrency = 32
+const MaxRuntimeModelConcurrency = 64
 
 // ValidRuntimeModel reports whether model has the shape normalizeRuntimeModels
 // gives every catalog entry, which the Runner Gateway schema accepts: an ID

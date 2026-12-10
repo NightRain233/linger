@@ -18,7 +18,8 @@ import (
 const (
 	defaultModelSessionIdle     = 10 * time.Minute
 	defaultModelSessionMaxInput = int64(150_000)
-	defaultModelSessionMaxProcs = 4
+	lowRAMModelSessionMaxProcs  = 4
+	highRAMModelSessionMaxProcs = 12
 
 	// ModelSessionMaxBuffer matches provider.ModelInvokeMaxTextBytes (1 MiB) so
 	// replies exceeding the wire text bound trigger output-limit retirement
@@ -29,6 +30,15 @@ const (
 	modelSessionPartialBytes = 256 << 10
 	modelSessionBlankRun     = 2048
 )
+
+func defaultModelSessionMaxProcsForRAM(totalRAMBytes uint64) int {
+	if totalRAMBytes >= highRAMHostThresholdBytes {
+		return highRAMModelSessionMaxProcs
+	}
+	return lowRAMModelSessionMaxProcs
+}
+
+var defaultModelSessionMaxProcs = defaultModelSessionMaxProcsForRAM(hostTotalMemoryBytes())
 
 // ErrModelSessionMismatch reports that a call required a specific live
 // resident session instance via ExpectedSessionInstanceID, but that instance is

@@ -9,9 +9,23 @@ import (
 	"time"
 )
 
+const (
+	highRAMHostThresholdBytes = uint64(48) << 30
+	lowRAMResidentCap         = 8
+	highRAMResidentCap        = 24
+)
+
+func defaultResidentCapForRAM(totalRAMBytes uint64) int {
+	if totalRAMBytes >= highRAMHostThresholdBytes {
+		return highRAMResidentCap
+	}
+	return lowRAMResidentCap
+}
+
 // DefaultResidentCap is how many parked processes each provider keeps in
-// one Computer process. A cap of 0 turns residency off for a provider.
-const DefaultResidentCap = 8
+// one Computer process. It scales by host RAM (8 below 48 GiB, 24 at 48 GiB
+// and above). A cap of 0 turns residency off for a provider.
+var DefaultResidentCap = defaultResidentCapForRAM(hostTotalMemoryBytes())
 
 // DefaultPrestartIdle is how long a process a prepare parked waits for a Run
 // before it is reclaimed. A process a Run parked has no idle limit: it stays

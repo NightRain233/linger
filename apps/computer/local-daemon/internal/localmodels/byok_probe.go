@@ -31,12 +31,13 @@ const (
 	byokCredentialsV1Schema = "localmodels.byok-credentials/v1"
 	byokCredentialsFileName = "byok.json"
 
-	defaultByokContextWindow   = uint64(131072)
-	maxByokContextWindow       = uint64(2147483647)
-	minByokConcurrency         = uint64(1)
-	maxByokConcurrency         = uint64(32)
-	byokPropsProbeTimeout      = 2 * time.Second
-	byokStartupMetadataTimeout = 5 * time.Second
+	defaultByokContextWindow    = uint64(131072)
+	maxByokContextWindow        = uint64(2147483647)
+	minByokConcurrency          = uint64(1)
+	maxByokConcurrency          = uint64(64)
+	byokPropsProbeTimeout       = 2 * time.Second
+	byokStartupMetadataTimeout  = 5 * time.Second
+	byokPolyStrataStatusTimeout = 1500 * time.Millisecond
 	maxByokURLBytes            = 2048
 	maxByokURLPathBytes        = 256
 	maxByokAPIKeyBytes         = 4096
@@ -104,6 +105,7 @@ type ByokCredentials struct {
 	SupportedEfforts             []string `json:"supported_efforts,omitempty"`
 	Concurrency                  uint64   `json:"concurrency,omitempty"`
 	ProbedSlots                  uint64   `json:"probed_slots,omitempty"`
+	Engine                       string   `json:"engine,omitempty"`
 	ThinkingControl              string   `json:"thinking_control,omitempty"`
 	NativeJSONSchema             string   `json:"native_json_schema,omitempty"`
 	NativeJSONSchemaProbeVersion int      `json:"native_json_schema_probe_version,omitempty"`
@@ -271,6 +273,123 @@ func needsByokNativeJSONSchemaReprobe(creds ByokCredentials) bool {
 	}
 	return creds.NativeJSONSchema == piNativeJSONSchemaSupportedBuffered &&
 		creds.NativeJSONSchemaProbeVersion < byokNativeJSONSchemaProbeVersion
+}
+
+func normalizeByokEngine(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "polystrata", "strata", "strata-poly":
+		return "polystrata"
+	case "mlx", "mlx-lm":
+		return "mlx"
+	case "llama.cpp", "llamacpp", "llama-cpp", "llama":
+		return "llama.cpp"
+	default:
+		return ""
+	}
+}
+
+func polyStrataStatusURL(rawBaseURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	p := strings.TrimRight(parsed.Path, "/")
+	p = strings.TrimSuffix(p, "/v1")
+	parsed.Path = p + "/v1/status"
+	parsed.RawPath = ""
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
+type polyStrataStatusInfo struct {
+	Engine              string
+	ServingSlots        uint64
+	HasStructuredOutput bool
+	ConstrainedDecoding *bool
+	StreamBuffered      *bool
+}
+
+func (s polyStrataStatusInfo) disablesNativeJSONSchema() bool {
+	if !s.HasStructuredOutput {
+		return false
+	}
+	if s.StreamBuffered != nil && *s.StreamBuffered {
+		return true
+	}
+	if s.ConstrainedDecoding != nil && !*s.ConstrainedDecoding {
+		return true
+	}
+	return false
+}
+
+// fetchPolyStrataStatus performs a short, fail-open GET against a private
+// endpoint's /v1/status route to discover PolyStrata engine identity, live
+// serving concurrency slots, and whether structured_output uses constrained
+// decoding or buffers streamed responses. Public endpoints and builtin
+// OpenAI/OpenRouter hosts never receive a request.
+func fetchPolyStrataStatus(ctx context.Context, client *http.Client, baseURL, apiKey string, private bool) (polyStrataStatusInfo, bool) {
+	if !private || piHostUsesBuiltinDeveloperRoleCompat(baseURL) {
+		return polyStrataStatusInfo{}, false
+	}
+	statusURL := polyStrataStatusURL(baseURL)
+	if statusURL == "" {
+		return polyStrataStatusInfo{}, false
+	}
+	probeCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > byokPolyStrataStatusTimeout {
+		probeCtx, cancel = context.WithTimeout(ctx, byokPolyStrataStatusTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, statusURL, nil)
+	if err != nil {
+		return polyStrataStatusInfo{}, false
+	}
+	setByokHeaders(req, "openai-chat", apiKey)
+	plainHTTP := strings.EqualFold(req.URL.Scheme, "http")
+	httpClient := byokHTTPClient(client, private, plainHTTP)
+	if client == nil {
+		defer httpClient.CloseIdleConnections()
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return polyStrataStatusInfo{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return polyStrataStatusInfo{}, false
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxByokProbeBytes+1))
+	if readErr != nil || len(raw) > maxByokProbeBytes {
+		return polyStrataStatusInfo{}, false
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return polyStrataStatusInfo{}, false
+	}
+	var info polyStrataStatusInfo
+	if service, ok := doc["service"].(string); ok {
+		info.Engine = normalizeByokEngine(service)
+	}
+	if conc, ok := doc["concurrency"].(map[string]any); ok {
+		if slots, valid := parsePositiveUint64(conc["serving"], maxByokConcurrency); valid {
+			info.ServingSlots = slots
+		}
+	}
+	if so, ok := doc["structured_output"].(map[string]any); ok {
+		info.HasStructuredOutput = true
+		if cd, ok := so["constrained_decoding"].(bool); ok {
+			info.ConstrainedDecoding = &cd
+		}
+		if sb, ok := so["stream_buffered"].(bool); ok {
+			info.StreamBuffered = &sb
+		}
+	}
+	if info.Engine == "" && info.ServingSlots == 0 && !info.HasStructuredOutput {
+		return polyStrataStatusInfo{}, false
+	}
+	return info, true
 }
 
 func llamaPropsURL(rawBaseURL string) string {
@@ -669,6 +788,7 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 		SupportedEfforts             any    `json:"supported_efforts"`
 		Concurrency                  uint64 `json:"concurrency"`
 		ProbedSlots                  uint64 `json:"probed_slots"`
+		Engine                       string `json:"engine"`
 		ThinkingControl              string `json:"thinking_control"`
 		NativeJSONSchema             string `json:"native_json_schema"`
 		NativeJSONSchemaProbeVersion int    `json:"native_json_schema_probe_version"`
@@ -728,6 +848,7 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 		SupportedEfforts:             sanitizeByokEfforts(doc.SupportedEfforts),
 		Concurrency:                  concurrency,
 		ProbedSlots:                  probedSlots,
+		Engine:                       normalizeByokEngine(doc.Engine),
 		ThinkingControl:              normalizePiThinkingControl(doc.ThinkingControl),
 		NativeJSONSchema:             normalizePiNativeJSONSchema(doc.NativeJSONSchema),
 		NativeJSONSchemaProbeVersion: max(0, doc.NativeJSONSchemaProbeVersion),
@@ -755,6 +876,7 @@ func SaveByokCredentials(stateDir string, creds ByokCredentials) error {
 	}
 	creds.Schema = byokCredentialsSchema
 	creds.SupportedEfforts = sanitizeByokEfforts(creds.SupportedEfforts)
+	creds.Engine = normalizeByokEngine(creds.Engine)
 	creds.KeySaved = creds.APIKey != ""
 	path := filepath.Join(stateDir, byokCredentialsFileName)
 	err := writePrivateJSON(path, creds)
@@ -865,7 +987,7 @@ func ResolveByokEndpoint(stateDir string, input *wire.ByokConfigInput, requireIn
 	var concurrency uint64
 	if input.Concurrency != nil {
 		if *input.Concurrency < minByokConcurrency || *input.Concurrency > maxByokConcurrency {
-			return ByokEndpoint{}, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Concurrency must be an integer between 1 and 32."}
+			return ByokEndpoint{}, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Concurrency must be an integer between 1 and 64."}
 		}
 		concurrency = *input.Concurrency
 	}
@@ -1199,12 +1321,37 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 	}
 
 	var probedSlots uint64
+	engine := ""
 	thinkingControl := ""
 	nativeJSONSchema := ""
 	if probeCapabilities {
 		wantSlots := endpoint.Private && endpoint.Concurrency < minByokConcurrency
 		wantThinking := endpoint.Protocol == "openai-chat"
-		if endpoint.Private && (wantSlots || wantThinking) {
+		if endpoint.Private {
+			statusBudget := byokPolyStrataStatusTimeout
+			if deadline, ok := ctx.Deadline(); ok {
+				if remaining := time.Until(deadline); remaining < statusBudget {
+					statusBudget = remaining
+				}
+			}
+			if statusBudget >= 200*time.Millisecond {
+				statusCtx, cancel := context.WithTimeout(ctx, statusBudget)
+				statusInfo, ok := fetchPolyStrataStatus(statusCtx, client, endpoint.BaseURL+endpoint.Path, endpoint.APIKey, endpoint.Private)
+				cancel()
+				if ok {
+					if statusInfo.Engine != "" {
+						engine = statusInfo.Engine
+					}
+					if wantSlots && statusInfo.ServingSlots > 0 {
+						probedSlots = statusInfo.ServingSlots
+					}
+					if endpoint.Protocol == "openai-chat" && statusInfo.disablesNativeJSONSchema() {
+						nativeJSONSchema = piNativeJSONSchemaUnsupported
+					}
+				}
+			}
+		}
+		if endpoint.Private && ((wantSlots && probedSlots == 0) || wantThinking) {
 			propsBudget := byokLlamaPropsTimeout
 			if deadline, ok := ctx.Deadline(); ok {
 				remaining := time.Until(deadline)
@@ -1217,7 +1364,7 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 				doc, definitiveNonLlama := fetchLlamaPropsDoc(propsCtx, client, endpoint.BaseURL+endpoint.Path, endpoint.APIKey, endpoint.Private)
 				cancel()
 				if doc != nil {
-					if wantSlots {
+					if wantSlots && probedSlots == 0 {
 						probedSlots = extractLlamaPropsSlots(doc, maxByokConcurrency)
 					}
 					if wantThinking {
@@ -1235,7 +1382,7 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 			// Never send GET /props with Bearer auth to public third-party endpoints.
 			thinkingControl = piThinkingControlNone
 		}
-		if endpoint.Protocol == "openai-chat" {
+		if endpoint.Protocol == "openai-chat" && nativeJSONSchema == "" {
 			schemaBudget := byokNativeSchemaProbeTimeout
 			if deadline, ok := ctx.Deadline(); ok {
 				remaining := time.Until(deadline)
@@ -1272,6 +1419,7 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 		SupportedEfforts:             supportedEfforts,
 		Concurrency:                  endpoint.Concurrency,
 		ProbedSlots:                  probedSlots,
+		Engine:                       engine,
 		ThinkingControl:              thinkingControl,
 		NativeJSONSchema:             nativeJSONSchema,
 		NativeJSONSchemaProbeVersion: probeVersion,
