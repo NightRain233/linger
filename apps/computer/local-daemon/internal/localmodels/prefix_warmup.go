@@ -143,8 +143,9 @@ func probePrivateStrataHealth(ctx context.Context, client *http.Client, baseURL,
 	if trimmedKey := strings.TrimSpace(apiKey); trimmedKey != "" {
 		req.Header.Set("Authorization", "Bearer "+trimmedKey)
 	}
-	plainHTTP := strings.EqualFold(req.URL.Scheme, "http")
-	httpClient := byokHTTPClient(client, true, plainHTTP)
+	// Private-only probe carrying Authorization: always enforce connect-time
+	// private IP validation even over HTTPS to prevent DNS rebinding leaks.
+	httpClient := byokHTTPClient(client, true, true)
 	if client == nil {
 		defer httpClient.CloseIdleConnections()
 	}
@@ -388,8 +389,11 @@ func (m *ModelSource) reconcileByokPrefixWarmup(forceReset bool) {
 		ContextTokens:   creds.ContextWindow,
 		EndpointBaseURL: creds.BaseURL,
 		Effort:          byokWarmupEffort(creds.SupportedEfforts, creds.ContextWindow),
-		MetaOnly:        false,
-		Timeout:         byokPrefixWarmupTimeout,
+		// Warm both linger-meta and linger-alter-ego only when effective
+		// concurrency is >= 2; single-slot endpoints keep MetaOnly=true so the
+		// two prefixes do not evict each other's sole KV slot on 16 GiB Macs.
+		MetaOnly: creds.EffectiveConcurrency() < 2,
+		Timeout:  byokPrefixWarmupTimeout,
 	}
 	fp := prefixWarmupFingerprintFor("byok", target)
 

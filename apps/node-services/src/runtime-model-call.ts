@@ -1,7 +1,10 @@
 import type { ModelLease } from "./model-tasks.js";
 import { Ajv, type ValidateFunction } from "ajv";
 import { isRecord, sleep } from "@linger/service-kit";
-import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
+import {
+  findRuntimeModelMatch,
+  managedPiModelSource,
+} from "@linger/service-kit/local-pi-model";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
   ModelInvoke,
@@ -307,6 +310,9 @@ export class ModelCallError extends Error {
   /** The Daemon stopped the call because its connection closed, it began
    * shutting down, or the caller cancelled it; the Runtime did not fail. */
   readonly canceled?: boolean;
+  /** True when the Runtime reported a rate_limited outcome so retries keep
+   * the full backoff pause even on local/private targets. */
+  readonly rateLimited?: boolean;
 
   constructor(
     readonly kind: ModelCallErrorKind,
@@ -318,6 +324,7 @@ export class ModelCallError extends Error {
       readonly sessionInstanceId?: string;
       readonly runtimeOutcome?: ModelCallRuntimeOutcome;
       readonly canceled?: boolean;
+      readonly rateLimited?: boolean;
     },
   ) {
     super(message, options);
@@ -327,6 +334,7 @@ export class ModelCallError extends Error {
     this.sessionInstanceId = options?.sessionInstanceId;
     this.runtimeOutcome = options?.runtimeOutcome;
     if (options?.canceled) this.canceled = true;
+    if (options?.rateLimited) this.rateLimited = true;
   }
 }
 
@@ -362,6 +370,9 @@ export interface RuntimeModelInfo {
   /** How the Runtime reaches the model: through a configured gateway (api)
    * or the signed-in account (subscription). */
   readonly link?: "api" | "subscription";
+  /** True when the model is explicitly known to target a local or private
+   * inference endpoint rather than a public API-key gateway. */
+  readonly localEndpoint?: boolean;
 }
 
 /** The model invocation of the agent role, with its failures already mapped
@@ -504,6 +515,20 @@ const LOCAL_RETRY_DELAY_MS = 300;
 const BACKGROUND_BREAKER_THRESHOLD = 2;
 const BACKGROUND_BREAKER_BASE_MS = 30_000;
 const BACKGROUND_BREAKER_MAX_MS = 30 * 60_000;
+
+function isLocalRetryTarget(
+  runtimeType: LocalRuntimeType,
+  targetModel: RuntimeModelInfo | undefined,
+  wireModel: string | undefined,
+): boolean {
+  if (runtimeType !== "pi" || targetModel?.link === "subscription") {
+    return false;
+  }
+  if (targetModel?.localEndpoint === true) {
+    return true;
+  }
+  return managedPiModelSource(targetModel?.id ?? wireModel) === "local";
+}
 
 function defaultRuntimeModel(
   models: readonly RuntimeModelInfo[] | undefined,
@@ -1108,8 +1133,7 @@ async function invokeAttempt(
     claimedProbe = admission.claimedProbe;
   }
   entry.placement = placement;
-  entry.localTarget =
-    runtimeType === "pi" && targetModel?.link !== "subscription";
+  entry.localTarget = isLocalRetryTarget(runtimeType, targetModel, wireModel);
   const startedAt = state.now();
   const callLog = state.options.callLog;
   callLog?.started({
@@ -1378,10 +1402,11 @@ async function executeCall(
       if (error.kind === "yielded") continue;
       if (!retryableKinds.has(error.kind) || attempt >= attempts) throw error;
       attempt += 1;
-      await sleep(
-        entry.localTarget ? LOCAL_RETRY_DELAY_MS : RETRY_DELAY_MS,
-        signal,
-      );
+      const retryDelayMs =
+        entry.localTarget && !error.rateLimited
+          ? LOCAL_RETRY_DELAY_MS
+          : RETRY_DELAY_MS;
+      await sleep(retryDelayMs, signal);
     }
   }
 }
@@ -1826,6 +1851,7 @@ function outcomeFailure(
       return new ModelCallError(
         "failed",
         `Model invocation rate limited${reason}`,
+        { rateLimited: true },
       );
     case "failed":
       if (outcome.session_mismatch === true) {

@@ -170,7 +170,7 @@ func piManagedModelConfiguredInProfile(agentDir, model string) bool {
 		return false
 	}
 	entry, exists := doc.Providers[providerID]
-	if !exists || strings.TrimSpace(entry.BaseURL) == "" || strings.TrimSpace(entry.APIKey) == "" {
+	if !exists || strings.TrimSpace(entry.BaseURL) == "" || !isValidPiConfigLiteral(entry.APIKey) {
 		return false
 	}
 	for _, m := range entry.Models {
@@ -179,4 +179,35 @@ func piManagedModelConfiguredInProfile(agentDir, model string) bool {
 		}
 	}
 	return false
+}
+
+// isValidPiConfigLiteral reports whether raw is a non-empty literal Pi config
+// value rather than a shell command ("!cmd") or environment variable reference
+// ("$ENV_VAR") that must be resolved by `pi auth check`.
+func isValidPiConfigLiteral(raw string) bool {
+	if raw == "" || strings.HasPrefix(raw, "!") {
+		return false
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '$' {
+			out.WriteByte(raw[i])
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		switch {
+		case raw[i+1] == '$':
+			out.WriteByte('$')
+			i++
+		case raw[i+1] == '!' && i == 0:
+			out.WriteByte('!')
+			i++
+		default:
+			return false
+		}
+	}
+	return strings.TrimSpace(out.String()) != ""
 }

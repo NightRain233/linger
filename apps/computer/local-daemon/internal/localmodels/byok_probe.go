@@ -347,8 +347,9 @@ func fetchPolyStrataStatus(ctx context.Context, client *http.Client, baseURL, ap
 		return polyStrataStatusInfo{}, false
 	}
 	setByokHeaders(req, "openai-chat", apiKey)
-	plainHTTP := strings.EqualFold(req.URL.Scheme, "http")
-	httpClient := byokHTTPClient(client, private, plainHTTP)
+	// Private-only probe carrying Authorization: always pin connect-time dial
+	// validation to private IPs even over HTTPS to prevent DNS rebinding leaks.
+	httpClient := byokHTTPClient(client, true, true)
 	if client == nil {
 		defer httpClient.CloseIdleConnections()
 	}
@@ -448,8 +449,9 @@ func fetchLlamaPropsDoc(ctx context.Context, client *http.Client, baseURL, apiKe
 		return nil, false
 	}
 	setByokHeaders(req, "openai-chat", apiKey)
-	plainHTTP := strings.EqualFold(req.URL.Scheme, "http")
-	httpClient := byokHTTPClient(client, private, plainHTTP)
+	// Private-only /props probe carrying Authorization: always pin connect-time
+	// dial validation to private IPs even over HTTPS to prevent DNS rebinding.
+	httpClient := byokHTTPClient(client, true, true)
 	if client == nil {
 		defer httpClient.CloseIdleConnections()
 	}
@@ -1073,7 +1075,11 @@ func byokDialContext(requirePrivate bool) func(ctx context.Context, network, add
 	}
 }
 
-func byokHTTPClient(base *http.Client, private, plainHTTP bool) *http.Client {
+// byokHTTPClient builds an HTTP client for BYOK probes. When private is true,
+// system proxies are bypassed; when requirePrivate is true, connect-time DNS
+// validation rejects any resolved public IP (required for plain HTTP and for
+// private-only probes that send Authorization headers over HTTPS).
+func byokHTTPClient(base *http.Client, private, requirePrivate bool) *http.Client {
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -1088,7 +1094,7 @@ func byokHTTPClient(base *http.Client, private, plainHTTP bool) *http.Client {
 	if private {
 		transport.Proxy = nil
 	}
-	transport.DialContext = byokDialContext(plainHTTP)
+	transport.DialContext = byokDialContext(requirePrivate)
 	client.Transport = transport
 	return client
 }

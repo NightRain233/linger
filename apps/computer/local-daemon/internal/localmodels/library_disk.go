@@ -725,6 +725,9 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		if spec.APIKeyFile == "" {
 			spec.APIKeyFile = rec.APIKeyFile
 		}
+		if strings.TrimSpace(spec.Engine) == "" {
+			spec.Engine = rec.Engine
+		}
 		return spec, true
 	}
 
@@ -769,6 +772,7 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		Efforts:       efforts,
 		DefaultEffort: ResolveLocalDefaultEffort(efforts, ""),
 		APIKeyFile:    rec.APIKeyFile,
+		Engine:        rec.Engine,
 	}, true
 }
 

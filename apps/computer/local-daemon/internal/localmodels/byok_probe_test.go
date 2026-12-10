@@ -2063,4 +2063,15 @@ func TestProbeByokUpstreamPolyStrataStatus(t *testing.T) {
 	if nonJSONCreds.Engine != "" || nonJSONCreds.ProbedSlots != 2 {
 		t.Fatalf("non-json fallback = (engine=%q, slots=%d), want (\"\", 2)", nonJSONCreds.Engine, nonJSONCreds.ProbedSlots)
 	}
+
+	// 4. Private-only HTTP client enforces requirePrivate=true even over port 443 (blocks public IPs).
+	privateClient := byokHTTPClient(nil, true, true)
+	defer privateClient.CloseIdleConnections()
+	tr, ok := privateClient.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatal("byokHTTPClient(nil, true, true) missing DialContext")
+	}
+	if _, dialErr := tr.DialContext(t.Context(), "tcp", "93.184.216.34:443"); dialErr == nil {
+		t.Fatal("byokHTTPClient(nil, true, true) dialed a public IP on port 443; requirePrivate=true must block it")
+	}
 }

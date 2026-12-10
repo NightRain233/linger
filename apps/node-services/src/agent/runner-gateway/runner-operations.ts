@@ -666,9 +666,11 @@ export class RunnerOperations {
   }
 
   #shouldSuspendModelLease(operation: RunnerOperationState): boolean {
-    return (
-      operation.phase === "waiting_background" || operation.inToolExecution
-    );
+    if (operation.phase === "waiting_background") return true;
+    if (!operation.inToolExecution) return false;
+    return this.owners
+      .queue()
+      .allowsToolExecutionSuspend(this.#operationEndpoint(operation));
   }
 
   async #resumeModelLease(operation: RunnerOperationState): Promise<void> {

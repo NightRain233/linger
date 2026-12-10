@@ -609,8 +609,8 @@ describe("ModelQueue", () => {
     const occupancy = vi.spyOn(Occupancy.prototype, "record");
     try {
       const first = await queue.acquire(codex, run("first"), signal);
-      const borrower = first.borrow();
       first.suspend();
+      const borrower = first.borrow();
       const holder = await queue.acquire(codex, run("holder"), signal);
       const controller = new AbortController();
       const resuming = first.resume(controller.signal);
@@ -3917,6 +3917,99 @@ describe("ModelQueue BYOK scheduling", () => {
         { computerId: "runner-1", runtimeType: "codex" },
       ),
     ).toBe(true);
+  });
+
+  it("defers suspend while a borrowed GPU call is active and cancels deferred suspend on resume", async () => {
+    const endpoint: ModelEndpoint = {
+      computerId: "runner-local",
+      runtimeType: "pi",
+      model: "localmodels-byok/qwen4",
+    };
+    const queue = new ModelQueue(() => ({ initial: 1, max: 1, fixed: true }));
+    const signal = new AbortController().signal;
+
+    // Case 1: borrow() -> suspend() -> borrower.release()
+    // Active count must stay at 1 while borrower runs; waiter B admits ONLY after borrower releases.
+    const leaseA = await queue.acquire(endpoint, run("room-a"), signal);
+    const borrower1 = leaseA.borrow();
+    const waiterB = track(queue.acquire(endpoint, run("room-b"), signal));
+    await flush();
+    expect(waiterB.value).toBeUndefined();
+
+    leaseA.suspend();
+    expect(leaseA.suspended).toBe(true);
+    await flush();
+    // Waiter B MUST NOT be admitted while borrower1 still holds the GPU slot.
+    expect(waiterB.value).toBeUndefined();
+
+    // Once borrower1 releases, the deferred suspension applies and waiter B admits immediately.
+    borrower1.release(done);
+    await flush();
+    expect(waiterB.value).toBeDefined();
+
+    // Complete waiter B and resume + release lease A cleanly.
+    waiterB.value!.release(done);
+    await leaseA.resume();
+    leaseA.release(done);
+    await flush();
+
+    // Case 2: borrow() -> suspend() -> resume() -> borrower.release()
+    // resume() cancels the deferred suspension so waiter C stays blocked until lease C releases.
+    const leaseC = await queue.acquire(endpoint, run("room-c"), signal);
+    const borrower2 = leaseC.borrow();
+    const waiterD = track(queue.acquire(endpoint, run("room-d"), signal));
+    await flush();
+
+    leaseC.suspend();
+    expect(leaseC.suspended).toBe(true);
+    await leaseC.resume();
+    expect(leaseC.suspended).toBe(false);
+    borrower2.release(done);
+    await flush();
+    // Deferred suspension was cancelled, so lease C still owns the single slot.
+    expect(waiterD.value).toBeUndefined();
+
+    leaseC.release(done);
+    await flush();
+    expect(waiterD.value).toBeDefined();
+    waiterD.value!.release(done);
+  });
+
+  it("gates allowsToolExecutionSuspend to non-constrained multi-slot endpoints", () => {
+    const ep: ModelEndpoint = {
+      computerId: "runner-local",
+      runtimeType: "pi",
+      model: "localmodels-byok/qwen4",
+    };
+    const singleSlot = new ModelQueue(
+      () => ({ initial: 1, max: 1, fixed: true }),
+      Date.now,
+      undefined,
+      undefined,
+      undefined,
+      () => 0,
+    );
+    expect(singleSlot.allowsToolExecutionSuspend(ep)).toBe(false);
+
+    const constrainedMultiSlot = new ModelQueue(
+      () => ({ initial: 2, max: 2, pinned: true }),
+      Date.now,
+      undefined,
+      undefined,
+      undefined,
+      () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+    );
+    expect(constrainedMultiSlot.allowsToolExecutionSuspend(ep)).toBe(false);
+
+    const unconstrainedMultiSlot = new ModelQueue(
+      () => ({ initial: 2, max: 2, fixed: true }),
+      Date.now,
+      undefined,
+      undefined,
+      undefined,
+      () => 0,
+    );
+    expect(unconstrainedMultiSlot.allowsToolExecutionSuspend(ep)).toBe(true);
   });
 });
 

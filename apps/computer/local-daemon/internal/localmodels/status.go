@@ -273,7 +273,11 @@ func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot
 				PiSpec *DirectPiModelSpec `json:"pi_spec"`
 			}
 			if json.Unmarshal(rawModel, &extra) == nil && extra.PiSpec != nil {
-				specs = append(specs, *extra.PiSpec)
+				spec := *extra.PiSpec
+				if strings.TrimSpace(spec.Engine) == "" {
+					spec.Engine = model.Engine
+				}
+				specs = append(specs, spec)
 			}
 		}
 		// concurrency_probing is owned by the Daemon's post-load probe and

@@ -319,6 +319,7 @@ interface LocalRunExecution {
   upstreamCanceled: boolean;
   providerSucceeded: boolean;
   hasYielded: boolean;
+  yieldCount: number;
   readonly observedMessages: Message[];
   readonly stopHook: { replyConfirmed: boolean; blocked: boolean };
 }
@@ -1201,6 +1202,7 @@ export class RunLoop {
       upstreamCanceled: false,
       providerSucceeded: false,
       hasYielded: false,
+      yieldCount: 0,
       observedMessages: [...messages],
       stopHook: { replyConfirmed: false, blocked: false },
     };
@@ -1303,6 +1305,7 @@ export class RunLoop {
         if (!(error instanceof ProviderRunYieldedError)) throw error;
         execution.run = null;
         execution.hasYielded = true;
+        execution.yieldCount += 1;
         resumeStartRetries = 0;
         const active = this.#activeExecution;
         if (active?.runId === runId) {
@@ -1317,7 +1320,10 @@ export class RunLoop {
           this.#state.setRuntimeSession(this.#runtimeSession),
         );
         input = { type: "text", text: "Continue on this task." };
-        this.#logger.log("info", "local_run.yielded", { runId });
+        this.#logger.log("info", "local_run.yielded", {
+          runId,
+          yieldCount: execution.yieldCount,
+        });
       }
     }
   }
@@ -1379,7 +1385,11 @@ export class RunLoop {
     this.#firstSessionRun = false;
     this.#previousSession = undefined;
 
-    const readyStatus = this.#readyRuntimeStatus(execution, openStatusPromise);
+    const readyStatus = this.#readyRuntimeStatus(
+      execution,
+      openStatusPromise,
+      latestQueueAhead !== undefined,
+    );
 
     execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
       runId,
@@ -1400,6 +1410,7 @@ export class RunLoop {
       executionAttemptCount: attemptCount,
       observedAtUnixMs: Date.now(),
       providerDurationMs: providerCompletedAt - providerReadyAt,
+      ...(execution.yieldCount > 0 ? { yieldCount: execution.yieldCount } : {}),
     });
     active.acceptingSteers = false;
     await this.#settleProviderSteers(active);
@@ -1416,6 +1427,7 @@ export class RunLoop {
   async #readyRuntimeStatus(
     execution: LocalRunExecution,
     openStatusPromise: Promise<RuntimeStatusSession | null>,
+    queueAheadPublished: boolean,
   ): Promise<RuntimeStatusSession | null> {
     const { runId } = execution;
     execution.runtimeStatus ??= await openStatusPromise;
@@ -1444,7 +1456,10 @@ export class RunLoop {
           error,
         });
       }
-    } else if (hadPreStartStatus && execution.runtimeStatus) {
+    } else if (
+      (hadPreStartStatus || queueAheadPublished) &&
+      execution.runtimeStatus
+    ) {
       try {
         await execution.runtimeStatus.publish([
           { type: "status.changed", status: "working" },

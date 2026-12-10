@@ -974,6 +974,7 @@ func sameDirectPiSpecConfig(a, b DirectPiModelSpec) bool {
 		strings.TrimSpace(a.APIKeyFile) == strings.TrimSpace(b.APIKeyFile) &&
 		strings.TrimSpace(a.DefaultEffort) == strings.TrimSpace(b.DefaultEffort) &&
 		normalizePiThinkingControl(a.ThinkingControl) == normalizePiThinkingControl(b.ThinkingControl) &&
+		strings.EqualFold(strings.TrimSpace(a.Engine), strings.TrimSpace(b.Engine)) &&
 		slices.Equal(a.Efforts, b.Efforts)
 }
 

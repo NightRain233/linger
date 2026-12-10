@@ -367,4 +367,44 @@ func TestPiModelAuthPreflightSkipsManagedModelsConfiguredInProfile(t *testing.T)
 	if _, err := os.Stat(commands); !os.IsNotExist(err) {
 		t.Fatalf("managed models configured in models.json unexpectedly ran pi auth check: %v", err)
 	}
+
+	// Dynamic $ENV_VAR or !cmd API keys in models.json MUST still run pi auth check.
+	for _, tc := range []struct {
+		name   string
+		apiKey string
+	}{
+		{name: "env_var", apiKey: "$OPENAI_API_KEY"},
+		{name: "shell_cmd", apiKey: "!op read op://vault/key"},
+		{name: "embedded_env_var", apiKey: "sk-$TOKEN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dynDir := t.TempDir()
+			dynJSON := fmt.Sprintf(`{
+				"providers": {
+					"localmodels-byok": {
+						"baseUrl": "http://127.0.0.1:8000/v1",
+						"api": "openai-completions",
+						"apiKey": %q,
+						"models": [{"id": "Qwen4-35B-A3B"}]
+					}
+				}
+			}`, tc.apiKey)
+			if err := os.WriteFile(dynDir+"/models.json", []byte(dynJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dynCommands := t.TempDir() + "/auth-check"
+			dh := piNewHarness(t, "finish", map[string]string{
+				"PI_CODING_AGENT_DIR": dynDir,
+				piFakeAuthEnv:         dynCommands,
+				piFakeStatusEnv:       "not_ready",
+			})
+			_, authErr := dh.runtime.Start(t.Context(), "go", RunSpec{Model: "localmodels-byok/Qwen4-35B-A3B", Dir: dh.dir})
+			if !errors.Is(authErr, ErrPiModelAuthenticationRequired) {
+				t.Fatalf("apiKey=%q start err = %v, want ErrPiModelAuthenticationRequired via pi auth check", tc.apiKey, authErr)
+			}
+			if _, err := os.Stat(dynCommands); err != nil {
+				t.Fatalf("apiKey=%q failed to run pi auth check: %v", tc.apiKey, err)
+			}
+		})
+	}
 }

@@ -1653,4 +1653,24 @@ func TestByokDefaultReasoningEffortAndLargeContextMaxTokensUpgrade(t *testing.T)
 	if got := resolveByokPiMaxTokens(262144, &piModelEntry{ContextWindow: 262144, MaxTokens: 20000}); got != 20000 {
 		t.Fatalf("resolveByokPiMaxTokens(manual 20000) = %d, want 20000", got)
 	}
+
+	// Connection: close stays active only for Windows non-PolyStrata (llama.cpp) servers.
+	for _, tc := range []struct {
+		goos      string
+		engine    string
+		wantClose bool
+	}{
+		{goos: "windows", engine: "llama.cpp", wantClose: true},
+		{goos: "windows", engine: "", wantClose: true},
+		{goos: "windows", engine: "polystrata", wantClose: false},
+		{goos: "windows", engine: "strata", wantClose: false},
+		{goos: "darwin", engine: "llama.cpp", wantClose: false},
+		{goos: "linux", engine: "llama.cpp", wantClose: false},
+	} {
+		hdrs := localPiProviderHeaders(tc.goos, tc.engine)
+		gotClose := hdrs["Connection"] == "close"
+		if gotClose != tc.wantClose {
+			t.Fatalf("localPiProviderHeaders(%q, %q) = %+v, wantClose=%v", tc.goos, tc.engine, hdrs, tc.wantClose)
+		}
+	}
 }

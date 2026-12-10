@@ -4053,18 +4053,47 @@ describe("background model slots", () => {
 });
 
 describe("Pi tool execution model slot release", () => {
-  const piHello = () => ({
+  const piSingleSlotHello = () => ({
     ...hello([], null),
     runtimes: ["pi" as const],
     runtime_diagnostics: runtimeDiagnostics({ link: "api", ready: ["pi"] }),
   });
 
-  const piRunTarget = (room: string) => {
+  const piMultiSlotHello = (concurrency = 2) => {
+    const diagnostics = runtimeDiagnostics({ link: "api", ready: ["pi"] });
+    const withSlots = diagnostics.map((diag) =>
+      diag.type === "pi"
+        ? {
+            ...diag,
+            models: [
+              {
+                id: "localmodels-byok/qwen4",
+                label: "Qwen4",
+                allowed_reasoning_effort: ["none", "low", "high"],
+                is_default: true,
+                link: "api" as const,
+                concurrency,
+              },
+            ],
+          }
+        : diag,
+    ) as typeof diagnostics;
+    return {
+      ...hello([], null),
+      runtimes: ["pi" as const],
+      runtime_diagnostics: withSlots,
+    };
+  };
+
+  const piRunTarget = (room: string, model?: string) => {
     const base = runTarget();
     return {
       ...base,
       ...readyContextScope(room),
-      request: { ...base.request, runtime: { type: "pi" as const } },
+      request: {
+        ...base.request,
+        runtime: { type: "pi" as const, ...(model ? { model } : {}) },
+      },
     };
   };
 
@@ -4099,22 +4128,89 @@ describe("Pi tool execution model slot release", () => {
     return start;
   }
 
-  it("lets Room B proceed on GPU immediately while Room A runs a Pi tool call and handles parallel tool refcounting", async () => {
+  it("does NOT suspend Pi tool leases on single-slot endpoints (16 GiB overshoot guard)", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, piHello(), {
-      ...defaultAgentPlacement(),
-      runtime: { type: "pi" },
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piSingleSlotHello(),
+      {
+        ...defaultAgentPlacement(),
+        runtime: { type: "pi" },
+      },
+    );
     try {
-      const roomA = await gateway.startOperation(piRunTarget("room-a"));
+      const roomA = await gateway.startOperation(piRunTarget("room-single-a"));
       const startA = await acceptPiRun(connection, peer, roomA.operationId);
 
-      // Room B queues behind Room A while Room A is generating on the single GPU slot.
-      const roomBPromise = gateway.startOperation(piRunTarget("room-b"));
+      const roomBPromise = gateway.startOperation(piRunTarget("room-single-b"));
       expect(await settlesWithin(roomBPromise, 15)).toBe(false);
 
-      // Room A enters parallel tool execution (call-1 and call-2) -> suspends its GPU lease immediately!
+      // Single-slot endpoint must NOT release GPU during short tool execution.
+      await connection.receive(
+        event(startA, 3, {
+          type: "operation.event",
+          event: {
+            type: "tool.called",
+            call_id: "call-single",
+            tool_name: "bash",
+            input: {},
+          },
+        }),
+      );
+      expect(await settlesWithin(roomBPromise, 20)).toBe(false);
+
+      await connection.receive(
+        event(startA, 4, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "A done", session: {} },
+        }),
+      );
+      await expect(roomA.result).resolves.toMatchObject({
+        final_response: "A done",
+      });
+      const roomB = await roomBPromise;
+      const startB = await acceptPiRun(connection, peer, roomB.operationId);
+      await connection.receive(
+        event(startB, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "B done", session: {} },
+        }),
+      );
+      await expect(roomB.result).resolves.toMatchObject({
+        final_response: "B done",
+      });
+    } finally {
+      connection.disconnect();
+    }
+  });
+
+  it("lets waiting Room C proceed immediately on a multi-slot Pi endpoint while Room A runs parallel tools", async () => {
+    const gateway = createTestRunnerGateway({ createId: sequenceIds() });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piMultiSlotHello(2),
+      {
+        ...defaultAgentPlacement(),
+        runtime: { type: "pi", model: "localmodels-byok/qwen4" },
+      },
+    );
+    const model = "localmodels-byok/qwen4";
+    try {
+      // Fill both GPU slots with Room A and Room B.
+      const roomA = await gateway.startOperation(piRunTarget("room-a", model));
+      const startA = await acceptPiRun(connection, peer, roomA.operationId);
+      const roomB = await gateway.startOperation(piRunTarget("room-b", model));
+      const startB = await acceptPiRun(connection, peer, roomB.operationId);
+
+      // Room C queues behind the 2 active GPU runs.
+      const roomCPromise = gateway.startOperation(piRunTarget("room-c", model));
+      expect(await settlesWithin(roomCPromise, 15)).toBe(false);
+
+      // Room A enters parallel tool execution (call-1 and call-2) -> suspends its GPU slot immediately!
       await connection.receive(
         event(startA, 3, {
           type: "operation.event",
@@ -4150,9 +4246,9 @@ describe("Pi tool execution model slot release", () => {
         }),
       );
 
-      // Room B immediately receives the freed GPU slot while Room A runs tools!
-      const roomB = await roomBPromise;
-      const startB = await acceptPiRun(connection, peer, roomB.operationId);
+      // Room C immediately receives the freed GPU slot while Room A runs tools!
+      const roomC = await roomCPromise;
+      const startC = await acceptPiRun(connection, peer, roomC.operationId);
 
       // Finishing only call-1 keeps Room A suspended while call-2 is still active.
       await connection.receive(
@@ -4168,21 +4264,21 @@ describe("Pi tool execution model slot release", () => {
         }),
       );
 
-      // Room B completes; Room C can STILL enter because call-2 has not finished yet!
+      // Room C completes; Room D can STILL enter because call-2 has not finished yet!
       await connection.receive(
-        event(startB, 3, {
+        event(startC, 3, {
           type: "operation.completed",
-          result: { type: "run", final_response: "B done", session: {} },
+          result: { type: "run", final_response: "C done", session: {} },
         }),
       );
-      await expect(roomB.result).resolves.toMatchObject({
-        final_response: "B done",
+      await expect(roomC.result).resolves.toMatchObject({
+        final_response: "C done",
       });
 
-      const roomC = await gateway.startOperation(piRunTarget("room-c"));
-      const startC = await acceptPiRun(connection, peer, roomC.operationId);
+      const roomD = await gateway.startOperation(piRunTarget("room-d", model));
+      const startD = await acceptPiRun(connection, peer, roomD.operationId);
 
-      // Once call-2 finishes, Room A requests resume and waits cleanly behind Room C.
+      // Once call-2 finishes (or status.changed: working arrives), Room A requests resume.
       await connection.receive(
         event(startA, 6, {
           type: "operation.event",
@@ -4196,15 +4292,15 @@ describe("Pi tool execution model slot release", () => {
         }),
       );
 
-      // Complete Room C, then Room A finishes cleanly with zero slot leaks.
+      // Complete Room D, Room B, and Room A cleanly with zero slot leaks.
       await connection.receive(
-        event(startC, 3, {
+        event(startD, 3, {
           type: "operation.completed",
-          result: { type: "run", final_response: "C done", session: {} },
+          result: { type: "run", final_response: "D done", session: {} },
         }),
       );
-      await expect(roomC.result).resolves.toMatchObject({
-        final_response: "C done",
+      await expect(roomD.result).resolves.toMatchObject({
+        final_response: "D done",
       });
       await connection.receive(
         event(startA, 7, {
@@ -4215,36 +4311,99 @@ describe("Pi tool execution model slot release", () => {
       await expect(roomA.result).resolves.toMatchObject({
         final_response: "A done",
       });
-
-      // Slot is fully free for a fresh Room D.
-      const roomD = await gateway.startOperation(piRunTarget("room-d"));
-      const startD = await acceptPiRun(connection, peer, roomD.operationId);
       await connection.receive(
-        event(startD, 3, {
+        event(startB, 3, {
           type: "operation.completed",
-          result: { type: "run", final_response: "D done", session: {} },
+          result: { type: "run", final_response: "B done", session: {} },
         }),
       );
-      await expect(roomD.result).resolves.toMatchObject({
-        final_response: "D done",
+      await expect(roomB.result).resolves.toMatchObject({
+        final_response: "B done",
+      });
+
+      // Both slots remain healthy for fresh Rooms E and F.
+      const [roomE, roomF] = await Promise.all([
+        gateway.startOperation(piRunTarget("room-e", model)),
+        gateway.startOperation(piRunTarget("room-f", model)),
+      ]);
+      const startE = await acceptPiRun(connection, peer, roomE.operationId);
+      const startF = await acceptPiRun(connection, peer, roomF.operationId);
+      await connection.receive(
+        event(startE, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "E done", session: {} },
+        }),
+      );
+      await connection.receive(
+        event(startF, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "F done", session: {} },
+        }),
+      );
+      await expect(roomE.result).resolves.toMatchObject({
+        final_response: "E done",
+      });
+      await expect(roomF.result).resolves.toMatchObject({
+        final_response: "F done",
       });
     } finally {
       connection.disconnect();
     }
   });
 
-  it("releases a suspended Pi tool lease cleanly on cancellation with zero leaks", async () => {
+  it("clears stuck active tool state on status.changed: working and releases suspended leases cleanly on cancel", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, piHello(), {
-      ...defaultAgentPlacement(),
-      runtime: { type: "pi" },
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piMultiSlotHello(2),
+      {
+        ...defaultAgentPlacement(),
+        runtime: { type: "pi", model: "localmodels-byok/qwen4" },
+      },
+    );
+    const model = "localmodels-byok/qwen4";
     try {
-      const roomA = await gateway.startOperation(piRunTarget("room-cancel"));
+      const roomA = await gateway.startOperation(
+        piRunTarget("room-working-a", model),
+      );
       const startA = await acceptPiRun(connection, peer, roomA.operationId);
+      const roomB = await gateway.startOperation(
+        piRunTarget("room-working-b", model),
+      );
+      const startB = await acceptPiRun(connection, peer, roomB.operationId);
+
+      // Room A enters tool execution (suspends), then emits status.changed: working without tool.returned.
       await connection.receive(
         event(startA, 3, {
+          type: "operation.event",
+          event: {
+            type: "tool.called",
+            call_id: "call-dropped-end",
+            tool_name: "bash",
+            input: {},
+          },
+        }),
+      );
+      await connection.receive(
+        event(startA, 4, {
+          type: "operation.event",
+          event: {
+            type: "status.changed",
+            status: "working",
+          },
+        }),
+      );
+      // Room A resumed its slot on status.changed: working, so both slots are held and Room C queues.
+      const roomCPromise = gateway.startOperation(
+        piRunTarget("room-working-c", model),
+      );
+      expect(await settlesWithin(roomCPromise, 15)).toBe(false);
+
+      // Re-suspend Room A and cancel while suspended: slot frees immediately for Room C.
+      await connection.receive(
+        event(startA, 5, {
           type: "operation.event",
           event: {
             type: "tool.called",
@@ -4254,44 +4413,57 @@ describe("Pi tool execution model slot release", () => {
           },
         }),
       );
+      const roomC = await roomCPromise;
+      const startC = await acceptPiRun(connection, peer, roomC.operationId);
       const cancelled = expect(roomA.result).rejects.toBeDefined();
       await connection.receive(
-        event(startA, 4, {
+        event(startA, 6, {
           type: "operation.cancelled",
           reason: "user_cancelled",
         }),
       );
       await cancelled;
 
-      // Single GPU slot must remain healthy and immediately available.
-      const next = await gateway.startOperation(
-        piRunTarget("room-after-cancel"),
-      );
-      const startNext = await acceptPiRun(connection, peer, next.operationId);
       await connection.receive(
-        event(startNext, 3, {
+        event(startB, 3, {
           type: "operation.completed",
-          result: { type: "run", final_response: "ok", session: {} },
+          result: { type: "run", final_response: "B ok", session: {} },
         }),
       );
-      await expect(next.result).resolves.toMatchObject({
-        final_response: "ok",
-      });
+      await connection.receive(
+        event(startC, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "C ok", session: {} },
+        }),
+      );
+      await Promise.all([roomB.result, roomC.result]);
     } finally {
       connection.disconnect();
     }
   });
 
-  it("does not borrow a suspended Pi tool lease when another Room holds the GPU slot", async () => {
+  it("does not borrow a suspended Pi tool lease when other Rooms hold every GPU slot", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, piHello(), {
-      ...defaultAgentPlacement(),
-      runtime: { type: "pi" },
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piMultiSlotHello(2),
+      {
+        ...defaultAgentPlacement(),
+        runtime: { type: "pi", model: "localmodels-byok/qwen4" },
+      },
+    );
+    const model = "localmodels-byok/qwen4";
     try {
-      const roomA = await gateway.startOperation(piRunTarget("room-a-borrow"));
+      const roomA = await gateway.startOperation(
+        piRunTarget("room-a-borrow", model),
+      );
       const startA = await acceptPiRun(connection, peer, roomA.operationId);
+      const roomB = await gateway.startOperation(
+        piRunTarget("room-b-borrow", model),
+      );
+      const startB = await acceptPiRun(connection, peer, roomB.operationId);
       await connection.receive(
         event(startA, 3, {
           type: "operation.event",
@@ -4303,16 +4475,19 @@ describe("Pi tool execution model slot release", () => {
           },
         }),
       );
-      // Room B takes the freed single GPU slot.
-      const roomB = await gateway.startOperation(piRunTarget("room-b-borrow"));
-      const startB = await acceptPiRun(connection, peer, roomB.operationId);
+      // Room C takes the GPU slot freed by Room A (both 2 slots are now held by B and C).
+      const roomC = await gateway.startOperation(
+        piRunTarget("room-c-borrow", model),
+      );
+      const startC = await acceptPiRun(connection, peer, roomC.operationId);
 
-      // Approval model call referencing suspended Room A must NOT bypass Room B.
+      // Approval model call referencing suspended Room A must NOT bypass B & C.
       const approval = gateway.invokeModel("runner-local", {
         tenantId: "tenant-acme",
         ownerActorId: "actor-alice",
         agentId: "agent-reviewer",
         runtimeType: "pi",
+        model,
         mode: "text",
         reasoningEffort: "low",
         input: "approve?",
@@ -4332,15 +4507,15 @@ describe("Pi tool execution model slot release", () => {
         ),
       ).toBe(false);
 
-      // Completing Room B frees the slot so the approval model call dispatches immediately.
+      // Completing Room C frees a slot so the approval model call dispatches immediately.
       await connection.receive(
-        event(startB, 3, {
+        event(startC, 3, {
           type: "operation.completed",
-          result: { type: "run", final_response: "B done", session: {} },
+          result: { type: "run", final_response: "C done", session: {} },
         }),
       );
-      await expect(roomB.result).resolves.toMatchObject({
-        final_response: "B done",
+      await expect(roomC.result).resolves.toMatchObject({
+        final_response: "C done",
       });
       await vi.waitFor(() =>
         expect(
@@ -4375,14 +4550,18 @@ describe("Pi tool execution model slot release", () => {
       });
 
       await connection.receive(
+        event(startB, 3, {
+          type: "operation.completed",
+          result: { type: "run", final_response: "B done", session: {} },
+        }),
+      );
+      await connection.receive(
         event(startA, 4, {
           type: "operation.completed",
           result: { type: "run", final_response: "A done", session: {} },
         }),
       );
-      await expect(roomA.result).resolves.toMatchObject({
-        final_response: "A done",
-      });
+      await Promise.all([roomB.result, roomA.result]);
     } finally {
       connection.disconnect();
     }

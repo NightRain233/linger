@@ -737,6 +737,15 @@ export class ModelQueue {
     }
   }
 
+  /** Whether tool-execution lease suspension is safe on this endpoint: it
+   * needs non-constrained hardware and an effective concurrency of at least 2,
+   * so a single-slot or constrained local endpoint never overlaps a returning
+   * tool call with another model call mid-prefill. */
+  allowsToolExecutionSuspend(endpoint: ModelEndpoint): boolean {
+    if (this.#locality(endpoint).foregroundHoldMs > 0) return false;
+    return this.#limit(endpointKey(endpoint), endpoint).value >= 2;
+  }
+
   #locality(endpoint: ModelEndpoint): EndpointLocality {
     const locality = this.localityForEndpoint(endpoint);
     return typeof locality === "number"
@@ -819,9 +828,31 @@ export class ModelQueue {
     let warmUntil: number | undefined;
     let borrowers = 0;
     let suspended = false;
+    let suspendPending = false;
     let pendingResume:
       | { promise: Promise<void>; cancel: () => void }
       | undefined;
+    const applySuspend = () => {
+      if (result || suspended) return;
+      suspendPending = false;
+      suspended = true;
+      state.places.finish(leaseId);
+      state.activeBatchLeases.delete(leaseId);
+      state.suspended += 1;
+      if (nonBackground) state.activeNonBackground -= 1;
+      const gate = this.#gates.get(state.key);
+      if (gate?.halfOpenLeaseId === leaseId) {
+        gate.halfOpenLeaseId = undefined;
+      }
+      if (state.batchCohort?.leases.has(leaseId)) {
+        const limit = this.#limits.get(state.key);
+        if (limit) this.#abortBatchCohort(state, limit);
+        else state.batchCohort = undefined;
+      }
+      this.#releaseProbeWaveLease(state, leaseId);
+      state.occupancy.record(this.now(), state.active);
+      this.#drain(state);
+    };
     const finish = () => {
       if (!result || borrowers > 0) return;
       if (suspended) {
@@ -854,7 +885,7 @@ export class ModelQueue {
     };
     return {
       get suspended() {
-        return suspended;
+        return suspended || suspendPending;
       },
       borrow() {
         if (result) throw new Error("The model lease was released");
@@ -865,6 +896,10 @@ export class ModelQueue {
             if (!held) return;
             held = false;
             borrowers--;
+            if (borrowers === 0 && suspendPending) {
+              if (result) suspendPending = false;
+              else applySuspend();
+            }
             finish();
           },
         };
@@ -878,26 +913,21 @@ export class ModelQueue {
           }
           return;
         }
-        suspended = true;
-        state.places.finish(leaseId);
-        state.activeBatchLeases.delete(leaseId);
-        state.suspended += 1;
-        if (nonBackground) state.activeNonBackground -= 1;
-        const gate = this.#gates.get(state.key);
-        if (gate?.halfOpenLeaseId === leaseId) {
-          gate.halfOpenLeaseId = undefined;
+        // A borrowed call still runs on this place; freeing it now would let
+        // another call start on the same model while that call is in flight.
+        if (borrowers > 0) {
+          suspendPending = true;
+          return;
         }
-        if (state.batchCohort?.leases.has(leaseId)) {
-          const limit = this.#limits.get(state.key);
-          if (limit) this.#abortBatchCohort(state, limit);
-          else state.batchCohort = undefined;
-        }
-        this.#releaseProbeWaveLease(state, leaseId);
-        state.occupancy.record(this.now(), state.active);
-        this.#drain(state);
+        applySuspend();
       },
       resume: (signal) => {
-        if (result || !suspended) return Promise.resolve();
+        if (result) return Promise.resolve();
+        if (suspendPending) {
+          suspendPending = false;
+          return Promise.resolve();
+        }
+        if (!suspended) return Promise.resolve();
         if (pendingResume) return pendingResume.promise;
         const waitSignal =
           work.chain && signal

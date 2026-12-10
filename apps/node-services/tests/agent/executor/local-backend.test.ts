@@ -403,12 +403,13 @@ describe("Local Context Runtime backend", () => {
     ["localmodels/qwen4", 32_768, "minimal"],
     ["localmodels-library/qwen3-4b", 65_536, "minimal"],
     ["localmodels-library/qwen3-4b", 131_072, "compact"],
-    ["claude-sonnet-4", 24_576, "compact"],
+    ["claude-sonnet-4", 24_576, "minimal"],
+    ["claude-sonnet-4", 65_536, "compact"],
     ["claude-sonnet-4", 200_000, "full"],
     ["anthropic/claude-sonnet-4", 200_000, "full"],
     ["openai/gpt-5", 1_000_000, "full"],
   ] as const)(
-    "selects minimal tier up to 64K for local/BYOK models while leaving cloud models unchanged (%s @ %s -> %s)",
+    "selects minimal tier up to 64K for local/BYOK models and up to 32K for cloud models (%s @ %s -> %s)",
     async (modelId, contextWindow, instructionTier) => {
       const { backend } = backendFixture(
         viewContent(FIRST).content,

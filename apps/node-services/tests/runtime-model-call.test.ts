@@ -2744,15 +2744,87 @@ describe("unfence and local endpoint retry delay", () => {
     expect(invokeModel).toHaveBeenCalledTimes(1);
   });
 
-  it("uses 300ms retry delay for local/private Pi endpoints instead of 5000ms", async () => {
+  it("uses 300ms retry delay only for local/private Pi endpoints and always keeps 5000ms for public BYOK and rate_limited", async () => {
     vi.useFakeTimers();
-    const piPlacement: ModelPlacement = {
+
+    // 1. Managed local library model retries transient timeout in 300ms.
+    const localPlacement: ModelPlacement = {
+      ...alice,
+      runtimeType: "pi",
+      model: "localmodels-lib-qwen4/Qwen4-35B-A3B",
+    };
+    const local = setup({
+      placements: [localPlacement],
+      runtimeModels: (_computerId, runtimeType) =>
+        runtimeType === "pi"
+          ? [
+              {
+                id: "localmodels-lib-qwen4/Qwen4-35B-A3B",
+                runtimeModel: "localmodels-lib-qwen4/Qwen4-35B-A3B",
+                isDefault: true,
+                link: "api",
+              },
+            ]
+          : undefined,
+      outcomes: [
+        { outcome: "timed_out", duration_ms: 0 },
+        completed("recovered-local"),
+      ],
+    });
+    const localCall = local.modelCall.text({ ...work, input: "ping-local" });
+    await vi.advanceTimersByTimeAsync(299);
+    expect(local.invokeModel).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(localCall).resolves.toMatchObject({
+      output: "recovered-local",
+    });
+    expect(local.invokeModel).toHaveBeenCalledTimes(2);
+
+    // 2. Public API-key BYOK provider (without localEndpoint) keeps 5000ms retry delay.
+    const publicByokPlacement: ModelPlacement = {
+      ...alice,
+      runtimeType: "pi",
+      model: "localmodels-byok/openai/gpt-5",
+    };
+    const publicByok = setup({
+      placements: [publicByokPlacement],
+      runtimeModels: (_computerId, runtimeType) =>
+        runtimeType === "pi"
+          ? [
+              {
+                id: "localmodels-byok/openai/gpt-5",
+                runtimeModel: "localmodels-byok/openai/gpt-5",
+                isDefault: true,
+                link: "api",
+              },
+            ]
+          : undefined,
+      outcomes: [
+        { outcome: "timed_out", duration_ms: 0 },
+        completed("recovered-public"),
+      ],
+    });
+    const publicCall = publicByok.modelCall.text({
+      ...work,
+      key: "public-byok",
+      input: "ping-public",
+    });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(publicByok.invokeModel).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(publicCall).resolves.toMatchObject({
+      output: "recovered-public",
+    });
+    expect(publicByok.invokeModel).toHaveBeenCalledTimes(2);
+
+    // 3. Explicit private/local BYOK retries in 300ms, EXCEPT rate_limited always waits 5000ms!
+    const privateByokPlacement: ModelPlacement = {
       ...alice,
       runtimeType: "pi",
       model: "localmodels-byok/Qwen4-35B-A3B",
     };
-    const { modelCall, invokeModel } = setup({
-      placements: [piPlacement],
+    const rateLimitedLocal = setup({
+      placements: [privateByokPlacement],
       runtimeModels: (_computerId, runtimeType) =>
         runtimeType === "pi"
           ? [
@@ -2761,19 +2833,33 @@ describe("unfence and local endpoint retry delay", () => {
                 runtimeModel: "localmodels-byok/Qwen4-35B-A3B",
                 isDefault: true,
                 link: "api",
+                localEndpoint: true,
               },
             ]
           : undefined,
       outcomes: [
+        { outcome: "rate_limited", duration_ms: 0 },
         { outcome: "timed_out", duration_ms: 0 },
-        completed("recovered-fast"),
+        completed("recovered-after-rate-limit"),
       ],
     });
-    const call = modelCall.text({ ...work, input: "ping" });
-    await vi.advanceTimersByTimeAsync(299);
-    expect(invokeModel).toHaveBeenCalledTimes(1);
+    const rlCall = rateLimitedLocal.modelCall.text({
+      ...work,
+      key: "rate-limited-local",
+      input: "ping-rl",
+    });
+    // rate_limited must wait full 5000ms even on localEndpoint: true.
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(rateLimitedLocal.invokeModel).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
-    await expect(call).resolves.toMatchObject({ output: "recovered-fast" });
-    expect(invokeModel).toHaveBeenCalledTimes(2);
+    expect(rateLimitedLocal.invokeModel).toHaveBeenCalledTimes(2);
+    // Subsequent non-rate_limited timeout retries in 300ms.
+    await vi.advanceTimersByTimeAsync(299);
+    expect(rateLimitedLocal.invokeModel).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(rlCall).resolves.toMatchObject({
+      output: "recovered-after-rate-limit",
+    });
+    expect(rateLimitedLocal.invokeModel).toHaveBeenCalledTimes(3);
   });
 });

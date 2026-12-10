@@ -34,17 +34,16 @@ const (
 
 var (
 	directLocalClientsOnce       sync.Once
-	directLocalPrivatePlainHTTP  *http.Client
-	directLocalPrivateHTTPS      *http.Client
-	directLocalPublicHTTPS       *http.Client
+	directLocalPrivateClient     *http.Client
 	directPiKnownThinkingEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
 
 func initDirectLocalHTTPClients() {
 	directLocalClientsOnce.Do(func() {
-		directLocalPrivatePlainHTTP = newDirectLocalHTTPClient(true, true)
-		directLocalPrivateHTTPS = newDirectLocalHTTPClient(true, false)
-		directLocalPublicHTTPS = newDirectLocalHTTPClient(false, false)
+		// Enforce requirePrivate=true at dial time for both HTTP and HTTPS
+		// private hosts so DNS rebinding on .local or single-label hosts can
+		// never leak Authorization headers to a public IP.
+		directLocalPrivateClient = newDirectLocalHTTPClient(true, true)
 	})
 }
 
@@ -142,7 +141,14 @@ func directLocalInvokeDisabled(request ModelInvokeRequest, installed ModelInvoke
 }
 
 func unescapePiConfigLiteral(raw string) (string, bool) {
-	if raw == "" || strings.HasPrefix(raw, "!") {
+	return unescapePiLiteral(raw, false)
+}
+
+func unescapePiLiteral(raw string, allowEmpty bool) (string, bool) {
+	if raw == "" {
+		return "", allowEmpty
+	}
+	if strings.HasPrefix(raw, "!") {
 		return "", false
 	}
 	var out strings.Builder
@@ -169,7 +175,7 @@ func unescapePiConfigLiteral(raw string) (string, bool) {
 		}
 	}
 	result := out.String()
-	if strings.TrimSpace(result) == "" {
+	if !allowEmpty && strings.TrimSpace(result) == "" {
 		return "", false
 	}
 	return result, true
@@ -252,9 +258,12 @@ func resolveDirectPiTarget(request ModelInvokeRequest, installed ModelInvokeRunt
 		parsedURL.Fragment != "" {
 		return directPiTarget{}, false
 	}
+	// Restrict the direct HTTP fast-path strictly to loopback and private-LAN
+	// endpoints; public endpoints stay on Pi so redirects, vendor headers, and
+	// cloud compat rules remain handled by Pi's provider adapter.
 	private, err := netguard.ClassifyHost(parsedURL.Hostname())
 	plainHTTP := strings.EqualFold(parsedURL.Scheme, "http")
-	if err != nil || (plainHTTP && !private) {
+	if err != nil || !private {
 		return directPiTarget{}, false
 	}
 
@@ -271,10 +280,14 @@ func resolveDirectPiTarget(request ModelInvokeRequest, installed ModelInvokeRunt
 	}
 
 	headers := make(map[string]string)
-	copySafeDirectHeaders(headers, providerEntry.Headers)
-	copySafeDirectHeaders(headers, matchedModel.Headers)
+	if !mergeSafeDirectHeaders(headers, providerEntry.Headers) ||
+		!mergeSafeDirectHeaders(headers, matchedModel.Headers) {
+		return directPiTarget{}, false
+	}
 	if override, hasOverride := providerEntry.ModelOverrides[modelID]; hasOverride {
-		copySafeDirectHeaders(headers, override.Headers)
+		if !mergeSafeDirectHeaders(headers, override.Headers) {
+			return directPiTarget{}, false
+		}
 		if override.MaxTokens > 0 {
 			matchedModel.MaxTokens = override.MaxTokens
 		}
@@ -305,16 +318,36 @@ func resolveDirectPiTarget(request ModelInvokeRequest, installed ModelInvokeRunt
 	}, true
 }
 
-func copySafeDirectHeaders(dst, src map[string]string) {
+func mergeSafeDirectHeaders(dst, src map[string]string) bool {
 	for k, v := range src {
 		key := strings.TrimSpace(k)
-		if key == "" || strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "Content-Type") {
+		if key == "" {
 			continue
 		}
-		if strings.EqualFold(key, "Connection") && strings.EqualFold(strings.TrimSpace(v), "close") {
+		if strings.ContainsAny(key, "\r\n") {
+			return false
+		}
+		unescaped, ok := unescapePiLiteral(v, true)
+		if !ok || strings.ContainsAny(unescaped, "\r\n") {
+			return false
+		}
+		if isReservedDirectHeader(key) {
 			continue
 		}
-		dst[key] = v
+		if strings.EqualFold(key, "Connection") && strings.EqualFold(strings.TrimSpace(unescaped), "close") {
+			continue
+		}
+		dst[key] = unescaped
+	}
+	return true
+}
+
+func isReservedDirectHeader(key string) bool {
+	switch strings.ToLower(key) {
+	case "authorization", "content-type", "host", "accept", "transfer-encoding", "content-length":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -422,26 +455,26 @@ func (m ModelInvoker) tryDirectLocalPiInvoke(
 	return readDirectPiJSONResponse(ctx, invokeCtx, resp.Body, request, target), true
 }
 
-func (m ModelInvoker) directHTTPClient(target directPiTarget) *http.Client {
+func (m ModelInvoker) directHTTPClient(_ directPiTarget) *http.Client {
 	if m.DirectHTTPClient != nil {
 		return m.DirectHTTPClient
 	}
 	initDirectLocalHTTPClients()
-	if target.Private {
-		if target.PlainHTTP {
-			return directLocalPrivatePlainHTTP
-		}
-		return directLocalPrivateHTTPS
-	}
-	return directLocalPublicHTTPS
+	return directLocalPrivateClient
 }
 
 func buildDirectPiChatRequest(request ModelInvokeRequest, target directPiTarget) (map[string]any, error) {
 	streaming := request.StreamDeltas || request.OnDelta != nil
 	messages := make([]map[string]any, 0, 2)
 	if strings.TrimSpace(request.Instructions) != "" {
+		systemRole := "system"
+		if target.Model.Compat != nil &&
+			target.Model.Compat.SupportsDeveloperRole != nil &&
+			*target.Model.Compat.SupportsDeveloperRole {
+			systemRole = "developer"
+		}
 		messages = append(messages, map[string]any{
-			"role":    "system",
+			"role":    systemRole,
 			"content": request.Instructions,
 		})
 	}

@@ -401,4 +401,115 @@ func TestDirectLocalPiInvokeFastPath(t *testing.T) {
 			t.Fatalf("sequential direct calls opened %d TCP connections, want 1 reused keep-alive connection", connCount)
 		}
 	})
+
+	t.Run("hardens_ssrf_headers_and_public_fallback", func(t *testing.T) {
+		// 1. Public HTTPS endpoint must NOT use direct fast-path (falls back to Pi).
+		publicDir := t.TempDir()
+		publicModels := `{
+			"providers": {
+				"localmodels-byok": {
+					"baseUrl": "https://api.openai.com/v1",
+					"api": "openai-completions",
+					"apiKey": "sk-public",
+					"models": [{"id": "gpt-5"}]
+				}
+			}
+		}`
+		if err := os.WriteFile(filepath.Join(publicDir, "models.json"), []byte(publicModels), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := resolveDirectPiTarget(
+			ModelInvokeRequest{RuntimeType: "pi", Model: "localmodels-byok/gpt-5", Mode: ModelInvokeText},
+			ModelInvokeRuntime{Environment: map[string]string{"PI_CODING_AGENT_DIR": publicDir}},
+		); ok {
+			t.Fatal("public HTTPS endpoint unexpectedly qualified for direct fast-path")
+		}
+
+		// 2. Dynamic header values ($VAR or !cmd) must fall back to Pi rather than emitting raw literals.
+		for _, badHeader := range []string{"$SECRET_TOKEN", "!op read secret", "prefix-$VAR"} {
+			dynDir := t.TempDir()
+			dynModels := fmt.Sprintf(`{
+				"providers": {
+					"localmodels-byok": {
+						"baseUrl": %q,
+						"api": "openai-completions",
+						"apiKey": "sk-local",
+						"headers": {"X-Auth": %q},
+						"models": [{"id": "qwen4"}]
+					}
+				}
+			}`, server.URL+"/v1", badHeader)
+			if err := os.WriteFile(filepath.Join(dynDir, "models.json"), []byte(dynModels), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := resolveDirectPiTarget(
+				ModelInvokeRequest{RuntimeType: "pi", Model: "localmodels-byok/qwen4", Mode: ModelInvokeText},
+				ModelInvokeRuntime{Environment: map[string]string{"PI_CODING_AGENT_DIR": dynDir}},
+			); ok {
+				t.Fatalf("dynamic header %q unexpectedly qualified for direct fast-path", badHeader)
+			}
+		}
+
+		// 3. Reserved/framing headers are blocked while escaped literals unescape cleanly.
+		hdrDir := t.TempDir()
+		hdrModels := fmt.Sprintf(`{
+			"providers": {
+				"localmodels-byok": {
+					"baseUrl": %q,
+					"api": "openai-completions",
+					"apiKey": "sk-local",
+					"headers": {
+						"Host": "evil.example",
+						"Accept": "text/plain",
+						"Transfer-Encoding": "chunked",
+						"Content-Length": "999",
+						"Authorization": "Bearer wrong",
+						"Content-Type": "text/plain",
+						"X-Literal": "$!bang$$dollar"
+					},
+					"models": [{"id": "qwen4", "compat": {"supportsDeveloperRole": true}}]
+				}
+			}
+		}`, server.URL+"/v1")
+		if err := os.WriteFile(filepath.Join(hdrDir, "models.json"), []byte(hdrModels), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target, ok := resolveDirectPiTarget(
+			ModelInvokeRequest{RuntimeType: "pi", Model: "localmodels-byok/qwen4", Mode: ModelInvokeText},
+			ModelInvokeRuntime{Environment: map[string]string{"PI_CODING_AGENT_DIR": hdrDir}},
+		)
+		if !ok {
+			t.Fatal("expected private endpoint with escaped literal headers to qualify")
+		}
+		if target.Headers["X-Literal"] != "!bang$dollar" {
+			t.Fatalf("X-Literal = %q, want !bang$dollar", target.Headers["X-Literal"])
+		}
+		for _, blocked := range []string{"Host", "Accept", "Transfer-Encoding", "Content-Length", "Authorization", "Content-Type"} {
+			if _, present := target.Headers[blocked]; present {
+				t.Fatalf("reserved header %q leaked into target.Headers: %+v", blocked, target.Headers)
+			}
+		}
+		payload, err := buildDirectPiChatRequest(ModelInvokeRequest{
+			Mode:         ModelInvokeText,
+			Instructions: "System instructions.",
+			Input:        "Hello",
+		}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs := payload["messages"].([]map[string]any)
+		if msgs[0]["role"] != "developer" {
+			t.Fatalf("role with supportsDeveloperRole=true = %v, want developer", msgs[0]["role"])
+		}
+
+		// 4. Pooled private HTTPS client enforces requirePrivate=true at dial time (blocks public IPs).
+		initDirectLocalHTTPClients()
+		tr, ok := directLocalPrivateClient.Transport.(*http.Transport)
+		if !ok || tr.DialContext == nil {
+			t.Fatal("directLocalPrivateClient missing netguard DialContext")
+		}
+		if _, dialErr := tr.DialContext(t.Context(), "tcp", "93.184.216.34:443"); dialErr == nil {
+			t.Fatal("directLocalPrivateClient dialed a public IP on port 443; requirePrivate=true must block it")
+		}
+	})
 }

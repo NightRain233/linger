@@ -1042,7 +1042,8 @@ export class RunnerOperationState {
             envelope.event.type === "model.responded" ||
             envelope.event.type === "message.delta" ||
             (envelope.event.type === "status.changed" &&
-              envelope.event.status === "thinking")
+              (envelope.event.status === "thinking" ||
+                envelope.event.status === "working"))
           ) {
             this.#activeToolCalls.clear();
           }

@@ -83,6 +83,7 @@ type DirectPiModelSpec struct {
 	DefaultEffort   string   `json:"default_effort"`
 	APIKeyFile      string   `json:"api_key_file"`
 	ThinkingControl string   `json:"thinking_control,omitempty"`
+	Engine          string   `json:"engine,omitempty"`
 }
 
 // ManagedPiDir returns the unified isolated Pi agent configuration directory
@@ -1120,6 +1121,15 @@ func writeByokPiProfile(stateDir string, creds ByokCredentials, piBaseURL, piAPI
 	return piDir, byokPiProviderID + "/" + creds.ModelID, nil
 }
 
+func localPiProviderHeaders(goos, engine string) map[string]string {
+	if goos == "windows" && !isPolyStrataEngine(strings.ToLower(strings.TrimSpace(engine))) {
+		// Local Windows llama-server closes idle keep-alive sockets after ~5s;
+		// Connection: close prevents stale-socket resets on Windows.
+		return map[string]string{"Connection": "close"}
+	}
+	return nil
+}
+
 func readLocalAPIKey(path string) string {
 	trimmedPath := strings.TrimSpace(path)
 	if trimmedPath == "" || !filepath.IsAbs(trimmedPath) {
@@ -1267,6 +1277,7 @@ func syncLocalPiProfileInternal(stateDir string, specs []DirectPiModelSpec, pref
 			BaseURL: baseURL,
 			API:     api,
 			APIKey:  escapePiConfigLiteral(readLocalAPIKey(spec.APIKeyFile)),
+			Headers: localPiProviderHeaders(runtime.GOOS, spec.Engine),
 			Models: []piModelEntry{
 				{
 					ID:               spec.Model,
@@ -1510,6 +1521,7 @@ func specsFromSnapshot(stateDir string, snapshot wire.LocalModelsSnapshot, parse
 			Efforts:       []string{"low", "medium", "high"},
 			DefaultEffort: "medium",
 			APIKeyFile:    keyFile,
+			Engine:        row.Engine,
 		})
 	}
 	return specs

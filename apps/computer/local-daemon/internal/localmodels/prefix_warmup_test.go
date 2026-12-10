@@ -582,7 +582,7 @@ func TestModelSourceByokPrefixWarmupLoopbackOnlySingleFlightAndDedup(t *testing.
 		if target.PiModel != "localmodels-byok/Qwen4-35B-A3B" ||
 			target.ContextTokens != 24576 ||
 			target.Effort != "none" ||
-			target.MetaOnly ||
+			!target.MetaOnly ||
 			target.Timeout <= 0 ||
 			target.Engine != "polystrata" {
 			t.Fatalf("unexpected BYOK warmup target = %+v", target)
@@ -843,6 +843,7 @@ func TestModelSourceByokPrefixWarmupLargeContextEffortAndPrivateLANPolyStrata(t 
 			ModelID:          "Qwen4-35B-A3B",
 			ContextWindow:    262144,
 			SupportedEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+			ProbedSlots:      8,
 			Engine:           "polystrata",
 		}
 		if err := SaveByokCredentials(stateDir, creds); err != nil {
@@ -915,6 +916,7 @@ func TestModelSourceByokPrefixWarmupLargeContextEffortAndPrivateLANPolyStrata(t 
 			ModelID:          "Qwen4-35B-A3B",
 			ContextWindow:    262144,
 			SupportedEfforts: []string{"none", "low", "high", "xhigh"},
+			ProbedSlots:      4,
 			Engine:           "polystrata",
 		}
 		if err := SaveByokCredentials(stateDir, creds); err != nil {
@@ -951,6 +953,75 @@ func TestModelSourceByokPrefixWarmupLargeContextEffortAndPrivateLANPolyStrata(t 
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for private LAN PolyStrata BYOK warmup")
+		}
+	})
+
+	t.Run("single_slot_polystrata_keeps_meta_only_true", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/health" {
+				_, _ = io.WriteString(w, `{"status":"ok","loaded":true,"service":"strata"}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name         string
+			concurrency  uint64
+			probedSlots  uint64
+			wantMetaOnly bool
+		}{
+			{name: "probed_1_keeps_meta_only", probedSlots: 1, wantMetaOnly: true},
+			{name: "manual_1_overrides_probed_8", concurrency: 1, probedSlots: 8, wantMetaOnly: true},
+			{name: "probed_2_warms_both", probedSlots: 2, wantMetaOnly: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stateDir := t.TempDir()
+				if err := SaveByokCredentials(stateDir, ByokCredentials{
+					Schema:           byokCredentialsSchema,
+					Protocol:         "openai-chat",
+					BaseURL:          srv.URL,
+					Path:             "/v1",
+					Endpoint:         "/chat/completions",
+					ModelID:          "Qwen4-35B-A3B",
+					ContextWindow:    262144,
+					SupportedEfforts: []string{"none", "low", "high"},
+					Concurrency:      tc.concurrency,
+					ProbedSlots:      tc.probedSlots,
+					Engine:           "polystrata",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				writeModelSourceJSON(t, stateDir, map[string]any{
+					"schema":        modelSourceSchema,
+					"mode":          "byok",
+					"runtime":       "pi",
+					"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+					"gateway_url":   nil,
+					"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+				})
+				gotTarget := make(chan PrefixWarmupTarget, 1)
+				ms := NewModelSource(ModelSourceOptions{
+					StateDirectory: stateDir,
+					HTTPClient:     srv.Client(),
+					WarmupPrefix: func(_ context.Context, target PrefixWarmupTarget) (bool, error) {
+						gotTarget <- target
+						return true, nil
+					},
+				})
+				defer ms.Close()
+				ms.ReconcileByokPrefixWarmup()
+				select {
+				case target := <-gotTarget:
+					if target.MetaOnly != tc.wantMetaOnly {
+						t.Fatalf("%s: MetaOnly = %v, want %v", tc.name, target.MetaOnly, tc.wantMetaOnly)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s: timed out waiting for warmup", tc.name)
+				}
+			})
 		}
 	})
 }
