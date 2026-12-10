@@ -290,6 +290,12 @@ func run(args []string) (resultErr error) {
 			}
 			return nil
 		},
+		WarmupPrefix: func(warmupCtx context.Context, target localmodels.PrefixWarmupTarget) (bool, error) {
+			if warmupPrefixFn == nil {
+				return false, nil
+			}
+			return warmupPrefixFn(warmupCtx, target)
+		},
 	})
 	defer modelSource.Close()
 	activeModelSource.Store(modelSource)
@@ -560,7 +566,7 @@ func run(args []string) (resultErr error) {
 		env := currentProviderEnvironment()
 		roots := managedPiRoots.Refresh(env)
 		syncManagedPiCompactionThresholds(env, piDiscoveredContextWindows(next), roots, withPiSettingsSync)
-		return applyRuntimeDiscovery(
+		err := applyRuntimeDiscovery(
 			publishCtx,
 			next,
 			env,
@@ -569,6 +575,8 @@ func run(args []string) (resultErr error) {
 			controller,
 			inventory,
 		)
+		modelSource.ReconcileByokPrefixWarmup()
+		return err
 	}
 	onModelSourceApplied = func(applyCtx context.Context) map[string][]localmodels.RuntimeModelOption {
 		localModels.RefreshAsync()
@@ -788,6 +796,12 @@ func run(args []string) (resultErr error) {
 	}
 	inventory.start(ctx, localDaemon)
 	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
+	modelSource.StartStartupByokMetadataRefresh(ctx, func() {
+		select {
+		case runtimeRefresh <- struct{}{}:
+		default:
+		}
+	})
 	kitUpdater.Start(ctx)
 	monitorDone := make(chan error, 1)
 	go func() {

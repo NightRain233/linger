@@ -1449,3 +1449,146 @@ func TestSyncLocalPiProfileThinkingControlAndPreservation(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteByokPiProfileNoneOnlyDisablesReasoningAndOmitsThinkingLevelMap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		efforts []string
+	}{
+		{"none only", []string{"none"}},
+		{"off alias only", []string{"off"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			piDir, _, err := WriteByokPiProfile(stateDir, ByokCredentials{
+				Protocol:         "openai-chat",
+				BaseURL:          "http://127.0.0.1:8000",
+				Path:             "/v1",
+				Endpoint:         "/chat/completions",
+				ModelID:          "non-reasoning-model",
+				ContextWindow:    65536,
+				SupportedEfforts: tc.efforts,
+			}, "http://127.0.0.1:8000/v1", "openai-completions")
+			if err != nil {
+				t.Fatalf("WriteByokPiProfile: %v", err)
+			}
+			model := readRawPiModelJSON(t, piDir, byokPiProviderID)
+			if reasoning, ok := model["reasoning"].(bool); !ok || reasoning {
+				t.Fatalf("models.json reasoning = %#v, want false", model["reasoning"])
+			}
+			if rawMap, hasMap := model["thinkingLevelMap"]; hasMap {
+				t.Fatalf("models.json thinkingLevelMap = %#v, want omitted", rawMap)
+			}
+		})
+	}
+}
+
+func TestEnsureGatewayRewritesStaleByokThinkingLevelMap(t *testing.T) {
+	stateDir := t.TempDir()
+	creds := ByokCredentials{
+		Schema:           byokCredentialsSchema,
+		Protocol:         "openai-chat",
+		BaseURL:          "http://127.0.0.1:8000",
+		Path:             "/v1",
+		Endpoint:         "/chat/completions",
+		ModelID:          "qwen4",
+		ContextWindow:    131072,
+		SupportedEfforts: []string{"none", "low", "high", "xhigh"},
+	}
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	piDir := ManagedPiDir(stateDir)
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": "localmodels-byok/qwen4",
+		"model_label":   "qwen4",
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": piDir},
+	})
+	// Simulate a pre-discovery models.json built without SupportedEfforts.
+	legacyCreds := creds
+	legacyCreds.SupportedEfforts = nil
+	staleEntry := buildByokProviderEntry(legacyCreds, "http://127.0.0.1:8000/v1", "openai-completions")
+	if err := writePrivateJSON(filepath.Join(piDir, "models.json"), piModelsFile{
+		Providers: map[string]piProviderEntry{byokPiProviderID: staleEntry},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if managedPiMatchesByok(stateDir, creds, "http://127.0.0.1:8000/v1", "openai-completions") {
+		t.Fatal("managedPiMatchesByok = true for stale models.json missing supported efforts, want false")
+	}
+
+	ms := NewModelSource(ModelSourceOptions{StateDirectory: stateDir})
+	defer ms.Close()
+	if err := ms.EnsureGateway(t.Context(), "pi"); err != nil {
+		t.Fatalf("EnsureGateway: %v", err)
+	}
+
+	model := readRawPiModelJSON(t, piDir, byokPiProviderID)
+	levelMap, ok := model["thinkingLevelMap"].(map[string]any)
+	if !ok || levelMap["off"] != "none" || levelMap["medium"] != nil || levelMap["xhigh"] != "xhigh" {
+		t.Fatalf("rewritten thinkingLevelMap = %#v, want off=none, medium=nil, xhigh=xhigh", model["thinkingLevelMap"])
+	}
+	if !managedPiMatchesByok(stateDir, creds, "http://127.0.0.1:8000/v1", "openai-completions") {
+		t.Fatal("managedPiMatchesByok = false after EnsureGateway rewrite, want true")
+	}
+}
+
+func TestBuildByokProviderEntrySupportedEffortsAndThinkingControlInterplay(t *testing.T) {
+	// PolyStrata advertises ["none","low","high"] on /v1/models while returning
+	// 404 on /props (ThinkingControl="none"): thinkingLevelMap must still emit
+	// "off":"none" so reasoning_effort="none" is sent on the wire.
+	polyEntry := buildByokProviderEntry(ByokCredentials{
+		ModelID:          "Qwen4-35B-A3B",
+		ContextWindow:    24576,
+		SupportedEfforts: []string{"none", "low", "high"},
+		ThinkingControl:  piThinkingControlNone,
+	}, "http://127.0.0.1:8000/v1", "openai-completions")
+	if got := polyEntry.Models[0].ThinkingLevelMap["off"]; got == nil || *got != "none" {
+		t.Fatalf("PolyStrata thinkingLevelMap[off] = %#v, want \"none\"", got)
+	}
+
+	// llama.cpp /props qwen_chat_template defers thinking-off to
+	// chat_template_kwargs even when SupportedEfforts includes "none".
+	llamaEntry := buildByokProviderEntry(ByokCredentials{
+		ModelID:          "Qwen4-35B-A3B",
+		ContextWindow:    24576,
+		SupportedEfforts: []string{"none", "low", "high"},
+		ThinkingControl:  piThinkingControlQwenChatTemplate,
+	}, "http://127.0.0.1:8000/v1", "openai-completions")
+	if _, hasOff := llamaEntry.Models[0].ThinkingLevelMap["off"]; hasOff {
+		t.Fatalf("llama.cpp qwen_chat_template thinkingLevelMap[off] present = %#v, want omitted", llamaEntry.Models[0].ThinkingLevelMap["off"])
+	}
+	if llamaEntry.Models[0].Compat == nil || llamaEntry.Models[0].Compat.ThinkingFormat != "qwen-chat-template" {
+		t.Fatalf("llama.cpp compat = %+v, want ThinkingFormat=qwen-chat-template", llamaEntry.Models[0].Compat)
+	}
+
+	// Cached LoadByokCredentials must clone SupportedEfforts so mutating a
+	// returned slice cannot corrupt subsequent cached reads.
+	stateDir := t.TempDir()
+	if err := SaveByokCredentials(stateDir, ByokCredentials{
+		Schema:           byokCredentialsSchema,
+		Protocol:         "openai-chat",
+		BaseURL:          "http://127.0.0.1:8000",
+		Path:             "/v1",
+		Endpoint:         "/chat/completions",
+		ModelID:          "Qwen4-35B-A3B",
+		ContextWindow:    24576,
+		SupportedEfforts: []string{"none", "low", "high"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := LoadByokCredentials(stateDir)
+	if err != nil || first == nil || len(first.SupportedEfforts) != 3 {
+		t.Fatalf("first LoadByokCredentials = %+v, %v", first, err)
+	}
+	first.SupportedEfforts[0] = "mutated"
+	second, err := LoadByokCredentials(stateDir)
+	if err != nil || second == nil || len(second.SupportedEfforts) != 3 || second.SupportedEfforts[0] != "none" {
+		t.Fatalf("second LoadByokCredentials corrupted by caller mutation: %+v, %v", second, err)
+	}
+}

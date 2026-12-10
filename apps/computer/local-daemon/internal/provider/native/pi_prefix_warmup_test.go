@@ -257,3 +257,41 @@ func TestWarmupPiPrefixStopReasonHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestWarmupPiPrefixWithEffortPassesThinkingFlag(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extPath := filepath.Join(temp, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "meta.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argvPath := filepath.Join(temp, "argv.txt")
+	profile := Profile{
+		Program:             program,
+		ManagedMCPExtension: extPath,
+		Env: map[string]string{
+			piFakeEnv:     "prefix-warmup",
+			piFakeArgvEnv: argvPath,
+		},
+	}
+	pin := StrataPinSpec{Name: "linger-meta", PrefillOnly: true, Resident: "ram"}
+	if err := WarmupPiPrefixWithEffort(t.Context(), profile, temp, instructionsPath, "localmodels-byok/Qwen4-35B-A3B", "none", pin, nil); err != nil {
+		t.Fatalf("WarmupPiPrefixWithEffort: %v", err)
+	}
+	rawArgv, err := os.ReadFile(argvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := strings.Split(strings.TrimSpace(string(rawArgv)), "\n")
+	idx := slices.Index(argv, "--thinking")
+	if idx < 0 || idx+1 >= len(argv) || argv[idx+1] != "off" {
+		t.Fatalf("argv = %q, want --thinking off", argv)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1168,4 +1169,234 @@ func TestByokBackfillSingleflightTransientRetryAndPublicGuard(t *testing.T) {
 				propsBeforeStale, newKeyPropsCalls.Load(), schemaBeforeStale, newKeySchemaCalls.Load())
 		}
 	})
+}
+
+func TestStartupByokMetadataRefreshUpgradesStaleByokJSONAndModelsJSON(t *testing.T) {
+	var modelsHits atomic.Int32
+	var chatHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			modelsHits.Add(1)
+			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen4-35B-A3B","max_model_len":24576,"supported_reasoning_efforts":["none","low","high","xhigh"]}]}`)
+		case "/v1/chat/completions":
+			chatHits.Add(1)
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	// Simulate pre-upgrade stale byok.json missing supported_efforts with default 128K window.
+	staleCreds := ByokCredentials{
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       srv.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		ModelID:       "Qwen4-35B-A3B",
+		ContextWindow: defaultByokContextWindow,
+	}
+	if err := SaveByokCredentials(stateDir, staleCreds); err != nil {
+		t.Fatal(err)
+	}
+	piDir, _, err := WriteByokPiProfile(stateDir, staleCreds, srv.URL+"/v1", "openai-completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+		"model_label":   "Qwen4-35B-A3B",
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": piDir},
+	})
+
+	updatedCh := make(chan struct{}, 1)
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     srv.Client(),
+	})
+	defer ms.Close()
+
+	ms.StartStartupByokMetadataRefresh(t.Context(), func() {
+		select {
+		case updatedCh <- struct{}{}:
+		default:
+		}
+	})
+	select {
+	case <-updatedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for startup BYOK metadata refresh")
+	}
+
+	if chatHits.Load() != 0 {
+		t.Fatalf("startup metadata refresh must use read-only GET /models, got %d chat hits", chatHits.Load())
+	}
+	if modelsHits.Load() != 1 {
+		t.Fatalf("modelsHits = %d, want 1", modelsHits.Load())
+	}
+	reloaded, err := LoadByokCredentials(stateDir)
+	if err != nil || reloaded == nil {
+		t.Fatalf("LoadByokCredentials = %+v, %v", reloaded, err)
+	}
+	if reloaded.ContextWindow != 24576 {
+		t.Fatalf("refreshed ContextWindow = %d, want 24576", reloaded.ContextWindow)
+	}
+	if !slices.Equal(reloaded.SupportedEfforts, []string{"none", "low", "high", "xhigh"}) {
+		t.Fatalf("refreshed SupportedEfforts = %v, want [none low high xhigh]", reloaded.SupportedEfforts)
+	}
+	model := readRawPiModelJSON(t, piDir, byokPiProviderID)
+	levelMap, ok := model["thinkingLevelMap"].(map[string]any)
+	if !ok || levelMap["off"] != "none" || levelMap["medium"] != nil {
+		t.Fatalf("refreshed models.json thinkingLevelMap = %#v, want off=none and medium=nil", model["thinkingLevelMap"])
+	}
+	if got := readManagedPiSettings(piDir).DefaultThinkingLevel; got != "off" {
+		t.Fatalf("defaultThinkingLevel = %q, want off", got)
+	}
+
+	// ExplicitContextWindow is preserved on subsequent refreshes while SupportedEfforts still updates.
+	explicitCreds := *reloaded
+	explicitCreds.ContextWindow = 16384
+	explicitCreds.ExplicitContextWindow = true
+	explicitCreds.SupportedEfforts = nil
+	if err := SaveByokCredentials(stateDir, explicitCreds); err != nil {
+		t.Fatal(err)
+	}
+	if !ms.RefreshByokMetadata(t.Context()) {
+		t.Fatal("expected RefreshByokMetadata to refresh missing SupportedEfforts")
+	}
+	reloadedExplicit, err := LoadByokCredentials(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedExplicit.ContextWindow != 16384 {
+		t.Fatalf("explicit ContextWindow overwritten to %d, want 16384", reloadedExplicit.ContextWindow)
+	}
+	if !slices.Equal(reloadedExplicit.SupportedEfforts, []string{"none", "low", "high", "xhigh"}) {
+		t.Fatalf("SupportedEfforts = %v, want [none low high xhigh]", reloadedExplicit.SupportedEfforts)
+	}
+
+	// Public/remote BYOK never re-probes on startup even with empty SupportedEfforts;
+	// private LAN re-probes only when SupportedEfforts is empty; loopback always qualifies.
+	if shouldRefreshByokMetadataOnStartup(ByokCredentials{
+		BaseURL: "https://api.openai.com",
+	}) {
+		t.Fatal("public remote BYOK with empty SupportedEfforts must not re-probe on startup")
+	}
+	if shouldRefreshByokMetadataOnStartup(ByokCredentials{
+		BaseURL:          "https://api.openai.com",
+		SupportedEfforts: []string{"low", "medium", "high"},
+	}) {
+		t.Fatal("public remote BYOK with populated SupportedEfforts must not re-probe on startup")
+	}
+	if !shouldRefreshByokMetadataOnStartup(ByokCredentials{
+		BaseURL: "http://192.168.10.119:8080",
+	}) {
+		t.Fatal("private LAN BYOK with empty SupportedEfforts should qualify for startup refresh")
+	}
+	if shouldRefreshByokMetadataOnStartup(ByokCredentials{
+		BaseURL:          "http://192.168.10.119:8080",
+		SupportedEfforts: []string{"none", "low", "high"},
+	}) {
+		t.Fatal("private LAN BYOK with populated SupportedEfforts should not re-probe on startup")
+	}
+}
+
+func TestStartupByokMetadataRefreshSkipsRemoteURLsAndInactiveModes(t *testing.T) {
+	t.Run("public_remote_url_with_empty_efforts_makes_zero_http_calls", func(t *testing.T) {
+		stateDir := t.TempDir()
+		remoteCreds := ByokCredentials{
+			Schema:        byokCredentialsSchema,
+			Protocol:      "openai-chat",
+			BaseURL:       "https://api.openai.com",
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			APIKey:        "sk-remote-secret",
+			ModelID:       "gpt-4o",
+			ContextWindow: defaultByokContextWindow,
+		}
+		if err := SaveByokCredentials(stateDir, remoteCreds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/gpt-4o",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+		var httpCalls atomic.Int32
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				httpCalls.Add(1)
+				return nil, errors.New("unexpected outbound request")
+			})},
+		})
+		ms.StartStartupByokMetadataRefresh(t.Context(), func() {
+			t.Error("unexpected onUpdated callback for public remote BYOK")
+		})
+		ms.Close()
+		if httpCalls.Load() != 0 {
+			t.Fatalf("public remote BYOK made %d HTTP calls on startup, want 0", httpCalls.Load())
+		}
+	})
+
+	for _, mode := range []string{"subscription", "local", "absent"} {
+		t.Run("inactive_mode_"+mode+"_makes_zero_http_calls", func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"data":[{"id":"Qwen4-35B-A3B","max_model_len":24576,"supported_reasoning_efforts":["none","low","high"]}]}`)
+			}))
+			defer srv.Close()
+
+			stateDir := t.TempDir()
+			if err := SaveByokCredentials(stateDir, ByokCredentials{
+				Schema:        byokCredentialsSchema,
+				Protocol:      "openai-chat",
+				BaseURL:       srv.URL,
+				Path:          "/v1",
+				Endpoint:      "/chat/completions",
+				ModelID:       "Qwen4-35B-A3B",
+				ContextWindow: defaultByokContextWindow,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "absent" {
+				rt := "claude"
+				if mode == "local" {
+					rt = "pi"
+				}
+				writeModelSourceJSON(t, stateDir, map[string]any{
+					"schema":        modelSourceSchema,
+					"mode":          mode,
+					"runtime":       rt,
+					"runtime_model": "",
+					"gateway_url":   nil,
+					"environment":   map[string]string{},
+				})
+			}
+			ms := NewModelSource(ModelSourceOptions{
+				StateDirectory: stateDir,
+				HTTPClient:     srv.Client(),
+			})
+			ms.StartStartupByokMetadataRefresh(t.Context(), func() {
+				t.Errorf("unexpected onUpdated callback when mode=%s", mode)
+			})
+			ms.Close()
+			if hits.Load() != 0 {
+				t.Fatalf("mode=%s made %d HTTP calls on startup, want 0", mode, hits.Load())
+			}
+		})
+	}
 }

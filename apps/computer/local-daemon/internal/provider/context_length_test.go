@@ -440,3 +440,23 @@ func TestGatewayContextWindowsBlocksRedirectsAndDisallowedEndpoints(t *testing.T
 		}
 	}
 }
+
+func TestGatewayContextWindowsReadsMaxModelLenFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"Qwen4-35B-A3B","max_model_len":24576}]}`))
+	}))
+	defer srv.Close()
+
+	windows, err := gatewayContextWindows(t.Context(), gatewayEndpoint{baseURL: srv.URL + "/v1"})
+	if err != nil {
+		t.Fatalf("gatewayContextWindows: %v", err)
+	}
+	if windows["Qwen4-35B-A3B"] != 24576 {
+		t.Fatalf("windows[Qwen4-35B-A3B] = %d, want 24576", windows["Qwen4-35B-A3B"])
+	}
+}

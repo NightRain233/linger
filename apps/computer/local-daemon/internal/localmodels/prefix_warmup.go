@@ -2,13 +2,27 @@ package localmodels
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-// PrefixWarmupTarget identifies a loaded local model eligible for post-load
-// static system-prompt prefix warm-up and KV pinning.
+const (
+	byokPrefixWarmupTimeout = 90 * time.Second
+	byokStrataHealthTimeout = 2 * time.Second
+	maxByokHealthBytes      = 64 << 10
+)
+
+// PrefixWarmupTarget identifies a loaded local model or loopback BYOK endpoint
+// eligible for static system-prompt prefix warm-up and KV pinning.
 type PrefixWarmupTarget struct {
 	ModelID         string
 	PiModel         string
@@ -17,6 +31,15 @@ type PrefixWarmupTarget struct {
 	Pool            string
 	ContextTokens   uint64
 	EndpointBaseURL string
+	// Effort optionally pins Pi's --thinking level (for example "none" ->
+	// --thinking off) so warmed prefixes match real Pi runs regardless of
+	// settings.json defaults.
+	Effort string
+	// MetaOnly warms only the linger-meta static prefix (skipping
+	// linger-alter-ego) for lightweight loopback BYOK warm-ups.
+	MetaOnly bool
+	// Timeout optionally bounds this warm-up tighter than the runner default.
+	Timeout time.Duration
 }
 
 type prefixWarmupFingerprint struct {
@@ -27,6 +50,8 @@ type prefixWarmupFingerprint struct {
 	Pool            string
 	ContextTokens   uint64
 	EndpointBaseURL string
+	Effort          string
+	MetaOnly        bool
 	ToolVersion     string
 }
 
@@ -39,6 +64,106 @@ func isPolyStrataEngine(engine string) bool {
 	return engine == "polystrata" || engine == "strata"
 }
 
+// isLoopbackByokBaseURL reports whether raw is a direct HTTP(S) URL whose host
+// is strictly a loopback address (localhost, 127.0.0.0/8, or ::1). Non-loopback
+// LAN/public hosts, userinfo, query strings, and fragments are always rejected
+// so BYOK prefix warm-up never touches remote paid endpoints.
+func isLoopbackByokBaseURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func byokWarmupEffort(supported []string) string {
+	sanitized := sanitizeByokEfforts(supported)
+	if len(sanitized) == 0 {
+		return "none"
+	}
+	if len(sanitized) == 1 && sanitized[0] == "none" {
+		return ""
+	}
+	if slices.Contains(sanitized, "none") {
+		return "none"
+	}
+	return ResolveLocalDefaultEffort(sanitized, "")
+}
+
+type loopbackStrataHealth int
+
+const (
+	loopbackStrataNotReady loopbackStrataHealth = iota
+	loopbackStrataReady
+	loopbackNotStrata
+)
+
+// probeLoopbackStrataHealth verifies that a loopback BYOK baseURL is a loaded
+// PolyStrata/Strata server (GET <baseURL>/health returning {"service":"strata"})
+// before sending strata_pin prefill-only warm-up requests. Non-loopback URLs
+// are unconditionally refused without making any network call.
+func probeLoopbackStrataHealth(ctx context.Context, client *http.Client, baseURL string) loopbackStrataHealth {
+	if !isLoopbackByokBaseURL(baseURL) {
+		return loopbackNotStrata
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, byokStrataHealthTimeout)
+	defer cancel()
+	healthURL := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/health"
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return loopbackNotStrata
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", byokUserAgent)
+	plainHTTP := strings.EqualFold(req.URL.Scheme, "http")
+	httpClient := byokHTTPClient(client, true, plainHTTP)
+	if client == nil {
+		defer httpClient.CloseIdleConnections()
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return loopbackStrataNotReady
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return loopbackNotStrata
+	}
+	if resp.StatusCode != http.StatusOK {
+		return loopbackStrataNotReady
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxByokHealthBytes+1))
+	if err != nil || len(raw) > maxByokHealthBytes {
+		return loopbackNotStrata
+	}
+	var doc struct {
+		Service string `json:"service"`
+		Loaded  *bool  `json:"loaded"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return loopbackNotStrata
+	}
+	if !strings.EqualFold(strings.TrimSpace(doc.Service), "strata") {
+		return loopbackNotStrata
+	}
+	if doc.Loaded != nil && !*doc.Loaded {
+		return loopbackStrataNotReady
+	}
+	return loopbackStrataReady
+}
+
 func prefixWarmupFingerprintFor(toolVersion string, target PrefixWarmupTarget) prefixWarmupFingerprint {
 	return prefixWarmupFingerprint{
 		ModelID:         target.ModelID,
@@ -48,6 +173,8 @@ func prefixWarmupFingerprintFor(toolVersion string, target PrefixWarmupTarget) p
 		Pool:            target.Pool,
 		ContextTokens:   target.ContextTokens,
 		EndpointBaseURL: target.EndpointBaseURL,
+		Effort:          target.Effort,
+		MetaOnly:        target.MetaOnly,
 		ToolVersion:     toolVersion,
 	}
 }
@@ -185,4 +312,145 @@ func (l *Library) cancelAllPrefixWarmupsLocked() {
 		delete(l.prefixWarmups, id)
 	}
 	clear(l.prefixWarmed)
+}
+
+// ReconcileByokPrefixWarmup schedules a non-blocking, single-flight,
+// cancellable prefix warm-up when the Computer's active model source is a
+// loopback PolyStrata BYOK openai-chat endpoint on Pi. Remote and non-loopback
+// URLs are never probed or warmed.
+func (m *ModelSource) ReconcileByokPrefixWarmup() {
+	m.reconcileByokPrefixWarmup(false)
+}
+
+func (m *ModelSource) resetAndReconcileByokPrefixWarmup() {
+	m.reconcileByokPrefixWarmup(true)
+}
+
+func (m *ModelSource) cancelByokPrefixWarmup() {
+	if m == nil {
+		return
+	}
+	m.byokWarmupMu.Lock()
+	if m.byokWarmupActive != nil {
+		m.byokWarmupActive.cancel()
+		m.byokWarmupActive = nil
+	}
+	m.byokWarmedFP = nil
+	m.byokWarmupMu.Unlock()
+}
+
+func (m *ModelSource) reconcileByokPrefixWarmup(forceReset bool) {
+	if m == nil || m.warmupPrefix == nil || m.stateDir == "" || m.oneShot {
+		return
+	}
+	overlay := ReadOverlay(m.stateDir)
+	if overlay == nil || overlay.Mode != "byok" || overlay.Runtime != "pi" {
+		m.cancelByokPrefixWarmup()
+		return
+	}
+	creds, err := LoadByokCredentials(m.stateDir)
+	if err != nil || creds == nil {
+		m.cancelByokPrefixWarmup()
+		return
+	}
+	// Strictly restrict BYOK prefix warm-up to loopback openai-chat endpoints
+	// checked against the real upstream BaseURL (never an in-process proxy).
+	if creds.Protocol != "openai-chat" || !isLoopbackByokBaseURL(creds.BaseURL) {
+		m.cancelByokPrefixWarmup()
+		return
+	}
+	target := PrefixWarmupTarget{
+		ModelID:         byokPiProviderID + ":" + creds.ModelID,
+		PiModel:         byokPiProviderID + "/" + creds.ModelID,
+		Engine:          "polystrata",
+		ContextTokens:   creds.ContextWindow,
+		EndpointBaseURL: creds.BaseURL,
+		Effort:          byokWarmupEffort(creds.SupportedEfforts),
+		MetaOnly:        true,
+		Timeout:         byokPrefixWarmupTimeout,
+	}
+	fp := prefixWarmupFingerprintFor("byok", target)
+
+	m.byokWarmupMu.Lock()
+	if m.byokWarmupClosed || m.bgCtx == nil || m.bgCtx.Err() != nil {
+		m.byokWarmupMu.Unlock()
+		return
+	}
+	if forceReset {
+		m.byokWarmedFP = nil
+		if m.byokWarmupActive != nil {
+			m.byokWarmupActive.cancel()
+			m.byokWarmupActive = nil
+		}
+	}
+	if m.byokWarmedFP != nil && *m.byokWarmedFP == fp {
+		m.byokWarmupMu.Unlock()
+		return
+	}
+	if m.byokWarmupActive != nil {
+		if m.byokWarmupActive.fp == fp {
+			m.byokWarmupMu.Unlock()
+			return
+		}
+		m.byokWarmupActive.cancel()
+		m.byokWarmupActive = nil
+	}
+	m.bgWG.Add(1)
+	warmupCtx, warmupCancel := context.WithCancel(m.bgCtx)
+	active := &activePrefixWarmup{fp: fp, cancel: warmupCancel}
+	m.byokWarmupActive = active
+	m.byokWarmupMu.Unlock()
+
+	go m.runByokPrefixWarmup(warmupCtx, active, target, fp)
+}
+
+func (m *ModelSource) runByokPrefixWarmup(
+	ctx context.Context,
+	active *activePrefixWarmup,
+	target PrefixWarmupTarget,
+	fp prefixWarmupFingerprint,
+) {
+	defer m.bgWG.Done()
+	defer active.cancel()
+
+	health := probeLoopbackStrataHealth(ctx, m.httpClient, target.EndpointBaseURL)
+	if ctx.Err() != nil {
+		m.clearActiveByokWarmup(active, fp, false)
+		return
+	}
+	switch health {
+	case loopbackNotStrata:
+		m.clearActiveByokWarmup(active, fp, true)
+		return
+	case loopbackStrataNotReady:
+		m.clearActiveByokWarmup(active, fp, false)
+		return
+	}
+
+	done, err := m.warmupPrefix(ctx, target)
+	markDone := ctx.Err() == nil && (done || err != nil)
+	m.clearActiveByokWarmup(active, fp, markDone)
+
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		slog.Warn("local_models.byok_prefix_warmup_failed", "pi_model", target.PiModel, "error", err)
+		return
+	}
+	if done {
+		slog.Info("local_models.byok_prefix_warmed", "pi_model", target.PiModel, "context_tokens", target.ContextTokens, "effort", target.Effort)
+	}
+}
+
+func (m *ModelSource) clearActiveByokWarmup(active *activePrefixWarmup, fp prefixWarmupFingerprint, markDone bool) {
+	m.byokWarmupMu.Lock()
+	if m.byokWarmupActive == active {
+		m.byokWarmupActive = nil
+		if markDone && !m.byokWarmupClosed {
+			fpCopy := fp
+			m.byokWarmedFP = &fpCopy
+		}
+	}
+	m.byokWarmupMu.Unlock()
 }

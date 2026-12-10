@@ -31,19 +31,20 @@ const (
 	byokCredentialsV1Schema = "localmodels.byok-credentials/v1"
 	byokCredentialsFileName = "byok.json"
 
-	defaultByokContextWindow = uint64(131072)
-	maxByokContextWindow     = uint64(2147483647)
-	minByokConcurrency       = uint64(1)
-	maxByokConcurrency       = uint64(32)
-	byokPropsProbeTimeout    = 2 * time.Second
-	maxByokURLBytes          = 2048
-	maxByokURLPathBytes      = 256
-	maxByokAPIKeyBytes       = 4096
-	maxByokProbeBytes        = 8 << 20
-	maxByokErrorBytes        = 64 << 10
-	maxByokListedModels      = 1000
-	byokAnthropicAPIVersion  = "2023-06-01"
-	byokUserAgent            = "linger-computer-daemon"
+	defaultByokContextWindow   = uint64(131072)
+	maxByokContextWindow       = uint64(2147483647)
+	minByokConcurrency         = uint64(1)
+	maxByokConcurrency         = uint64(32)
+	byokPropsProbeTimeout      = 2 * time.Second
+	byokStartupMetadataTimeout = 5 * time.Second
+	maxByokURLBytes            = 2048
+	maxByokURLPathBytes        = 256
+	maxByokAPIKeyBytes         = 4096
+	maxByokProbeBytes          = 8 << 20
+	maxByokErrorBytes          = 64 << 10
+	maxByokListedModels        = 1000
+	byokAnthropicAPIVersion    = "2023-06-01"
+	byokUserAgent              = "linger-computer-daemon"
 
 	// Pi thinking-control modes detected from llama.cpp-compatible /props
 	// chat_template metadata for OpenAI-compatible Chat Completions endpoints.
@@ -85,25 +86,28 @@ var (
 		"openai-responses": "output",
 		"anthropic":        "content",
 	}
+	allowedByokEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
 
 // ByokCredentials holds validated BYOK endpoint settings persisted in
 // <state_dir>/byok.json with owner-only permissions.
 type ByokCredentials struct {
-	Schema                       string `json:"schema"`
-	Protocol                     string `json:"protocol"`
-	BaseURL                      string `json:"base_url"`
-	Path                         string `json:"path"`
-	Endpoint                     string `json:"endpoint"`
-	APIKey                       string `json:"api_key"`
-	ModelID                      string `json:"model_id"`
-	ContextWindow                uint64 `json:"context_window"`
-	Concurrency                  uint64 `json:"concurrency,omitempty"`
-	ProbedSlots                  uint64 `json:"probed_slots,omitempty"`
-	ThinkingControl              string `json:"thinking_control,omitempty"`
-	NativeJSONSchema             string `json:"native_json_schema,omitempty"`
-	NativeJSONSchemaProbeVersion int    `json:"native_json_schema_probe_version,omitempty"`
-	KeySaved                     bool   `json:"key_saved"`
+	Schema                       string   `json:"schema"`
+	Protocol                     string   `json:"protocol"`
+	BaseURL                      string   `json:"base_url"`
+	Path                         string   `json:"path"`
+	Endpoint                     string   `json:"endpoint"`
+	APIKey                       string   `json:"api_key"`
+	ModelID                      string   `json:"model_id"`
+	ContextWindow                uint64   `json:"context_window"`
+	ExplicitContextWindow        bool     `json:"explicit_context_window,omitempty"`
+	SupportedEfforts             []string `json:"supported_efforts,omitempty"`
+	Concurrency                  uint64   `json:"concurrency,omitempty"`
+	ProbedSlots                  uint64   `json:"probed_slots,omitempty"`
+	ThinkingControl              string   `json:"thinking_control,omitempty"`
+	NativeJSONSchema             string   `json:"native_json_schema,omitempty"`
+	NativeJSONSchemaProbeVersion int      `json:"native_json_schema_probe_version,omitempty"`
+	KeySaved                     bool     `json:"key_saved"`
 }
 
 // EffectiveConcurrency returns the operator-configured BYOK concurrency when
@@ -133,6 +137,7 @@ type ByokEndpoint struct {
 	ModelID               string
 	ContextWindow         uint64
 	ExplicitContextWindow bool
+	SupportedEfforts      []string
 	Concurrency           uint64
 	Private               bool
 }
@@ -627,6 +632,7 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 		if runtime.GOOS != "windows" {
 			if cached, ok := byokCredentialsCache.get(path, info); ok {
 				copied := cached
+				copied.SupportedEfforts = slices.Clone(cached.SupportedEfforts)
 				return &copied, nil
 			}
 		}
@@ -659,6 +665,8 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 		APIKey                       string `json:"api_key"`
 		ModelID                      string `json:"model_id"`
 		ContextWindow                uint64 `json:"context_window"`
+		ExplicitContextWindow        bool   `json:"explicit_context_window"`
+		SupportedEfforts             any    `json:"supported_efforts"`
 		Concurrency                  uint64 `json:"concurrency"`
 		ProbedSlots                  uint64 `json:"probed_slots"`
 		ThinkingControl              string `json:"thinking_control"`
@@ -716,6 +724,8 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 		APIKey:                       doc.APIKey,
 		ModelID:                      modelID,
 		ContextWindow:                window,
+		ExplicitContextWindow:        doc.ExplicitContextWindow,
+		SupportedEfforts:             sanitizeByokEfforts(doc.SupportedEfforts),
 		Concurrency:                  concurrency,
 		ProbedSlots:                  probedSlots,
 		ThinkingControl:              normalizePiThinkingControl(doc.ThinkingControl),
@@ -729,7 +739,9 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 	}
 	if runtime.GOOS != "windows" && preReadErr == nil && preReadInfo.Mode().IsRegular() {
 		if postReadInfo, postErr := os.Lstat(path); postErr == nil && postReadInfo.Mode().IsRegular() && sameStatInfo(preReadInfo, postReadInfo) {
-			byokCredentialsCache.setIfGen(path, postReadInfo, *creds, cacheGen)
+			cached := *creds
+			cached.SupportedEfforts = slices.Clone(creds.SupportedEfforts)
+			byokCredentialsCache.setIfGen(path, postReadInfo, cached, cacheGen)
 		}
 	}
 	return creds, nil
@@ -742,6 +754,7 @@ func SaveByokCredentials(stateDir string, creds ByokCredentials) error {
 		return &ModelSourceError{Code: CodeToolFailed, Message: "Model source state directory is not configured."}
 	}
 	creds.Schema = byokCredentialsSchema
+	creds.SupportedEfforts = sanitizeByokEfforts(creds.SupportedEfforts)
 	creds.KeySaved = creds.APIKey != ""
 	path := filepath.Join(stateDir, byokCredentialsFileName)
 	err := writePrivateJSON(path, creds)
@@ -796,15 +809,17 @@ func ResolveByokEndpoint(stateDir string, input *wire.ByokConfigInput, requireIn
 			return ByokEndpoint{}, urlErr
 		}
 		return ByokEndpoint{
-			BaseURL:       saved.BaseURL,
-			Path:          saved.Path,
-			Endpoint:      saved.Endpoint,
-			Protocol:      saved.Protocol,
-			APIKey:        saved.APIKey,
-			ModelID:       saved.ModelID,
-			ContextWindow: saved.ContextWindow,
-			Concurrency:   saved.Concurrency,
-			Private:       private,
+			BaseURL:               saved.BaseURL,
+			Path:                  saved.Path,
+			Endpoint:              saved.Endpoint,
+			Protocol:              saved.Protocol,
+			APIKey:                saved.APIKey,
+			ModelID:               saved.ModelID,
+			ContextWindow:         saved.ContextWindow,
+			ExplicitContextWindow: saved.ExplicitContextWindow,
+			SupportedEfforts:      slices.Clone(saved.SupportedEfforts),
+			Concurrency:           saved.Concurrency,
+			Private:               private,
 		}, nil
 	}
 	baseURL, private, err := ValidateByokURL(input.BaseURL)
@@ -831,8 +846,12 @@ func ResolveByokEndpoint(stateDir string, input *wire.ByokConfigInput, requireIn
 	}
 	window := defaultByokContextWindow
 	explicitWindow := false
-	if saved != nil && saved.ContextWindow > 0 && sameByokOrigin(saved.BaseURL, baseURL) && saved.ModelID == modelID {
-		window = saved.ContextWindow
+	var supportedEfforts []string
+	if saved != nil && sameByokOrigin(saved.BaseURL, baseURL) && saved.ModelID == modelID {
+		if saved.ContextWindow > 0 {
+			window = saved.ContextWindow
+		}
+		supportedEfforts = slices.Clone(saved.SupportedEfforts)
 	}
 	if input.ContextWindow != nil {
 		if *input.ContextWindow < 1 || *input.ContextWindow > maxByokContextWindow {
@@ -863,6 +882,7 @@ func ResolveByokEndpoint(stateDir string, input *wire.ByokConfigInput, requireIn
 		ModelID:               modelID,
 		ContextWindow:         window,
 		ExplicitContextWindow: explicitWindow,
+		SupportedEfforts:      supportedEfforts,
 		Concurrency:           concurrency,
 		Private:               private,
 	}, nil
@@ -1099,17 +1119,54 @@ func ProbeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 }
 
 func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEndpoint, probeCapabilities bool) (ByokCredentials, error) {
+	if !validByokProtocol(endpoint.Protocol) {
+		return ByokCredentials{}, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Wire format is invalid."}
+	}
+
+	window := endpoint.ContextWindow
+	if window == 0 {
+		window = defaultByokContextWindow
+	}
+	var supportedEfforts []string
+	modelsListed := false
+	listBudget := 5 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if half := remaining / 2; half < listBudget {
+			listBudget = half
+		}
+	}
+	if listBudget > 250*time.Millisecond {
+		listCtx, cancel := context.WithTimeout(ctx, listBudget)
+		_, listed, listErr := fetchByokListedModels(listCtx, client, endpoint)
+		cancel()
+		if listErr == nil {
+			modelsListed = true
+			foundWindow, foundEfforts := byokListedModelMetadata(listed, endpoint.ModelID)
+			if !endpoint.ExplicitContextWindow && foundWindow > 0 {
+				window = foundWindow
+			}
+			supportedEfforts = foundEfforts
+		}
+	}
+
 	body := map[string]any{"model": endpoint.ModelID}
 	switch endpoint.Protocol {
 	case "openai-responses":
 		body["input"] = "Reply with OK."
 		body["stream"] = false
+		if modelsListed && slices.Contains(supportedEfforts, "none") {
+			body["reasoning"] = map[string]string{"effort": "none"}
+		}
 	case "openai-chat":
 		// Output token limits are optional on Chat Completions; newer OpenAI
 		// models reject max_tokens while older compatible gateways reject
 		// max_completion_tokens, so omit both on the minimal probe.
 		body["messages"] = []map[string]string{{"role": "user", "content": "Reply with OK."}}
 		body["stream"] = false
+		if modelsListed && slices.Contains(supportedEfforts, "none") {
+			body["reasoning_effort"] = "none"
+		}
 	case "anthropic":
 		// Anthropic Messages requires max_tokens on every request.
 		body["messages"] = []map[string]string{{"role": "user", "content": "Reply with OK."}}
@@ -1137,28 +1194,8 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 		}
 	}
 
-	window := endpoint.ContextWindow
-	if window == 0 {
-		window = defaultByokContextWindow
-	}
-	if !endpoint.ExplicitContextWindow {
-		listBudget := 8 * time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			remaining := time.Until(deadline)
-			if remaining < listBudget {
-				listBudget = remaining
-			}
-		}
-		if listBudget > time.Second {
-			listCtx, cancel := context.WithTimeout(ctx, listBudget)
-			listed, listErr := ListByokModels(listCtx, client, endpoint)
-			cancel()
-			if listErr == nil {
-				if found := byokListedContextWindow(listed.Models, endpoint.ModelID); found > 0 {
-					window = found
-				}
-			}
-		}
+	if !modelsListed {
+		supportedEfforts = sanitizeByokEfforts(endpoint.SupportedEfforts)
 	}
 
 	var probedSlots uint64
@@ -1207,8 +1244,12 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 				}
 			}
 			if schemaBudget > 0 {
+				schemaThinking := thinkingControl
+				if schemaThinking != piThinkingControlQwenChatTemplate && slices.Contains(supportedEfforts, "none") {
+					schemaThinking = piThinkingControlReasoningEffortNone
+				}
 				schemaCtx, cancel := context.WithTimeout(ctx, schemaBudget)
-				nativeJSONSchema = probeByokNativeJSONSchema(schemaCtx, client, endpoint, thinkingControl)
+				nativeJSONSchema = probeByokNativeJSONSchema(schemaCtx, client, endpoint, schemaThinking)
 				cancel()
 			}
 		}
@@ -1227,6 +1268,8 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 		APIKey:                       endpoint.APIKey,
 		ModelID:                      endpoint.ModelID,
 		ContextWindow:                window,
+		ExplicitContextWindow:        endpoint.ExplicitContextWindow,
+		SupportedEfforts:             supportedEfforts,
 		Concurrency:                  endpoint.Concurrency,
 		ProbedSlots:                  probedSlots,
 		ThinkingControl:              thinkingControl,
@@ -1236,29 +1279,46 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 	}, nil
 }
 
+type byokListedModel struct {
+	Item             wire.ByokModelListModelsItem
+	SupportedEfforts []string
+}
+
 // ListByokModels queries the endpoint's /models address and returns the sorted
 // model list.
 func ListByokModels(ctx context.Context, client *http.Client, endpoint ByokEndpoint) (wire.ByokModelList, error) {
-	targetURL := endpoint.ModelsURL()
-	doc, err := callByokJSON(ctx, client, http.MethodGet, targetURL, endpoint.Protocol, endpoint.APIKey, endpoint.Private, nil)
+	targetURL, listed, err := fetchByokListedModels(ctx, client, endpoint)
 	if err != nil {
 		return wire.ByokModelList{}, err
 	}
-	rows := extractByokModelRows(doc)
-	if len(rows) == 0 {
-		return wire.ByokModelList{}, &ModelSourceError{
-			Code:    "BYOK_UPSTREAM_REJECTED",
-			Message: sanitizeModelSourceMessage(fmt.Sprintf("%s listed no models.", targetURL), "The BYOK endpoint listed no models.", endpoint.APIKey),
-		}
+	if len(listed) > maxByokListedModels {
+		listed = listed[:maxByokListedModels]
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
-	if len(rows) > maxByokListedModels {
-		rows = rows[:maxByokListedModels]
+	rows := make([]wire.ByokModelListModelsItem, 0, len(listed))
+	for _, entry := range listed {
+		rows = append(rows, entry.Item)
 	}
 	return wire.ByokModelList{URL: targetURL, Models: rows}, nil
 }
 
-func extractByokModelRows(doc map[string]any) []wire.ByokModelListModelsItem {
+func fetchByokListedModels(ctx context.Context, client *http.Client, endpoint ByokEndpoint) (string, []byokListedModel, error) {
+	targetURL := endpoint.ModelsURL()
+	doc, err := callByokJSON(ctx, client, http.MethodGet, targetURL, endpoint.Protocol, endpoint.APIKey, endpoint.Private, nil)
+	if err != nil {
+		return targetURL, nil, err
+	}
+	listed := extractByokListedModels(doc)
+	if len(listed) == 0 {
+		return targetURL, nil, &ModelSourceError{
+			Code:    "BYOK_UPSTREAM_REJECTED",
+			Message: sanitizeModelSourceMessage(fmt.Sprintf("%s listed no models.", targetURL), "The BYOK endpoint listed no models.", endpoint.APIKey),
+		}
+	}
+	sort.Slice(listed, func(i, j int) bool { return listed[i].Item.ID < listed[j].Item.ID })
+	return targetURL, listed, nil
+}
+
+func extractByokListedModels(doc map[string]any) []byokListedModel {
 	if doc == nil {
 		return nil
 	}
@@ -1266,7 +1326,7 @@ func extractByokModelRows(doc map[string]any) []wire.ByokModelListModelsItem {
 	if !ok {
 		return nil
 	}
-	models := make([]wire.ByokModelListModelsItem, 0, len(rawRows))
+	models := make([]byokListedModel, 0, len(rawRows))
 	for _, entry := range rawRows {
 		row, ok := entry.(map[string]any)
 		if !ok {
@@ -1282,15 +1342,68 @@ func extractByokModelRows(doc map[string]any) []wire.ByokModelListModelsItem {
 		} else if displayName, ok := row["display_name"].(string); ok && displayName != "" && displayName != id {
 			item.Name = displayName
 		}
-		for _, field := range []string{"context_length", "context_window", "max_input_tokens"} {
+		for _, field := range []string{"context_length", "context_window", "max_input_tokens", "max_model_len"} {
 			if value, ok := parsePositiveUint64(row[field], maxByokContextWindow); ok {
 				item.ContextWindow = &value
 				break
 			}
 		}
-		models = append(models, item)
+		models = append(models, byokListedModel{
+			Item:             item,
+			SupportedEfforts: extractByokRowEfforts(row),
+		})
 	}
 	return models
+}
+
+func extractByokRowEfforts(row map[string]any) []string {
+	for _, field := range []string{"supported_reasoning_efforts", "reasoning_efforts"} {
+		if efforts := sanitizeByokEfforts(row[field]); len(efforts) > 0 {
+			return efforts
+		}
+	}
+	return nil
+}
+
+func appendSanitizedByokEffort(out []string, raw string) []string {
+	token := strings.ToLower(strings.TrimSpace(raw))
+	if token == "off" {
+		token = "none"
+	}
+	if !slices.Contains(allowedByokEfforts, token) || slices.Contains(out, token) {
+		return out
+	}
+	return append(out, token)
+}
+
+func sanitizeByokEfforts(raw any) []string {
+	var out []string
+	switch items := raw.(type) {
+	case []any:
+		for _, entry := range items {
+			s, ok := entry.(string)
+			if !ok {
+				continue
+			}
+			out = appendSanitizedByokEffort(out, s)
+			if len(out) >= len(allowedByokEfforts) {
+				break
+			}
+		}
+	case []string:
+		for _, s := range items {
+			out = appendSanitizedByokEffort(out, s)
+			if len(out) >= len(allowedByokEfforts) {
+				break
+			}
+		}
+	default:
+		return nil
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func parsePositiveUint64(raw any, limit uint64) (uint64, bool) {
@@ -1319,23 +1432,42 @@ func parsePositiveUint64(raw any, limit uint64) (uint64, bool) {
 	return 0, false
 }
 
-func byokListedContextWindow(rows []wire.ByokModelListModelsItem, target string) uint64 {
+func byokListedModelMetadata(rows []byokListedModel, target string) (contextWindow uint64, supportedEfforts []string) {
 	_, targetSuffix, hasTargetSlash := strings.Cut(target, "/")
+	exactMatched := false
 	for _, row := range rows {
-		if row.ID == target && row.ContextWindow != nil && *row.ContextWindow > 0 {
-			return *row.ContextWindow
-		}
-	}
-	for _, row := range rows {
-		if row.ContextWindow == nil || *row.ContextWindow == 0 {
+		if row.Item.ID != target {
 			continue
 		}
-		_, rowSuffix, hasRowSlash := strings.Cut(row.ID, "/")
-		if (hasRowSlash && rowSuffix == target) || (hasTargetSlash && targetSuffix == row.ID) {
-			return *row.ContextWindow
+		exactMatched = true
+		if contextWindow == 0 && row.Item.ContextWindow != nil && *row.Item.ContextWindow > 0 {
+			contextWindow = *row.Item.ContextWindow
+		}
+		if len(supportedEfforts) == 0 && len(row.SupportedEfforts) > 0 {
+			supportedEfforts = slices.Clone(row.SupportedEfforts)
 		}
 	}
-	return 0
+	if exactMatched {
+		return contextWindow, supportedEfforts
+	}
+	for _, row := range rows {
+		_, rowSuffix, hasRowSlash := strings.Cut(row.Item.ID, "/")
+		if (hasRowSlash && rowSuffix == target) || (hasTargetSlash && targetSuffix == row.Item.ID) {
+			hasWindow := row.Item.ContextWindow != nil && *row.Item.ContextWindow > 0
+			hasEfforts := len(row.SupportedEfforts) > 0
+			if !hasWindow && !hasEfforts {
+				continue
+			}
+			if hasWindow {
+				contextWindow = *row.Item.ContextWindow
+			}
+			if hasEfforts {
+				supportedEfforts = slices.Clone(row.SupportedEfforts)
+			}
+			return contextWindow, supportedEfforts
+		}
+	}
+	return 0, nil
 }
 
 // isSupportedModelSourceMode reports whether mode is one of the valid modes.

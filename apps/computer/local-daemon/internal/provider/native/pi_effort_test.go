@@ -617,3 +617,48 @@ func TestInvokePiModelWithExtensionInjectsManagedNodePath(t *testing.T) {
 		t.Fatalf("NODE_PATH = %q, want entry containing %q", string(nodePathRaw), wantNodeModules)
 	}
 }
+
+func TestPiCatalogByokDefaultsToNoneEvenWhenNotDefaultModel(t *testing.T) {
+	state := piCatalogState{
+		Model:         piCatalogModel{Provider: "localmodels-lib-other", ID: "Other-Model"},
+		ThinkingLevel: "low",
+	}
+	list, err := piCatalogList(state, []json.RawMessage{
+		json.RawMessage(`{
+			"provider": "localmodels-lib-other",
+			"id": "Other-Model",
+			"reasoning": true,
+			"thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": null, "high": "high"}
+		}`),
+		json.RawMessage(`{
+			"provider": "localmodels-byok",
+			"id": "Qwen4-35B-A3B",
+			"reasoning": true,
+			"thinkingLevelMap": {"off": "none", "minimal": null, "low": "low", "medium": null, "high": "high", "xhigh": "xhigh", "max": null}
+		}`),
+		json.RawMessage(`{
+			"provider": "localmodels-byok-nooff",
+			"id": "NoOff",
+			"reasoning": true,
+			"thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": null, "high": "high"}
+		}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]ModelOption{}
+	for _, m := range list.Models {
+		byID[m.ID] = m
+	}
+	byokQwen := byID["localmodels-byok/Qwen4-35B-A3B"]
+	if byokQwen.Default {
+		t.Fatal("expected localmodels-byok/Qwen4-35B-A3B not to be default model")
+	}
+	if byokQwen.Effort == nil || byokQwen.Effort.Default != "none" {
+		t.Fatalf("non-default BYOK Effort = %+v, want Default=\"none\"", byokQwen.Effort)
+	}
+	noOff := byID["localmodels-byok-nooff/NoOff"]
+	if noOff.Effort == nil || noOff.Effort.Default != "" {
+		t.Fatalf("BYOK with off:null Effort = %+v, want empty Default", noOff.Effort)
+	}
+}

@@ -492,6 +492,9 @@ func TestAgentRuntimeModelPrefersTargetThenCatalogDefault(t *testing.T) {
 		model, effort               string
 	}{
 		{name: "target offered", mode: "byok", runtime: "pi", target: "localmodels-byok/gpt-4o", catalog: catalog, model: "localmodels-byok/gpt-4o"},
+		{name: "byok with none defaults to none even without DefaultReasoningEffort", mode: "byok", runtime: "pi", target: "localmodels-byok/qwen4", catalog: []RuntimeModelOption{{ID: "localmodels-byok/qwen4", AllowedReasoningEffort: []string{"none", "low", "high", "xhigh"}}}, model: "localmodels-byok/qwen4", effort: "none"},
+		{name: "byok with none honors explicit DefaultReasoningEffort none", mode: "byok", runtime: "pi", target: "localmodels-byok/qwen4", catalog: []RuntimeModelOption{{ID: "localmodels-byok/qwen4", AllowedReasoningEffort: []string{"none", "low", "high", "xhigh"}, DefaultReasoningEffort: "none"}}, model: "localmodels-byok/qwen4", effort: "none"},
+		{name: "byok without none picks lowest preferred effort", mode: "byok", runtime: "pi", target: "localmodels-byok/qwen4", catalog: []RuntimeModelOption{{ID: "localmodels-byok/qwen4", AllowedReasoningEffort: []string{"low", "high", "xhigh"}}}, model: "localmodels-byok/qwen4", effort: "low"},
 		{name: "target missing", mode: "byok", runtime: "pi", target: "gone", catalog: catalog, model: "default", effort: "medium"},
 		{name: "no target", mode: "byok", runtime: "pi", catalog: catalog, model: "default", effort: "medium"},
 		{name: "first allowed effort", mode: "byok", runtime: "pi", target: "opus", catalog: catalog, model: "opus", effort: "low"},

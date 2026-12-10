@@ -915,10 +915,20 @@ func buildByokProviderEntry(creds ByokCredentials, piBaseURL, piAPI string) piPr
 	if contextWindow == 0 {
 		contextWindow = defaultByokContextWindow
 	}
-	efforts := []string{"low", "medium", "high"}
+	supported := sanitizeByokEfforts(creds.SupportedEfforts)
 	thinkingControl := ""
 	if piAPI == "openai-completions" {
 		thinkingControl = normalizePiThinkingControl(creds.ThinkingControl)
+	}
+	reasoning := true
+	var thinkingMap map[string]*string
+	switch {
+	case len(supported) == 0:
+		thinkingMap = piThinkingLevelMapForControl([]string{"low", "medium", "high"}, thinkingControl, true)
+	case len(supported) == 1 && supported[0] == "none":
+		reasoning = false
+	default:
+		thinkingMap = piThinkingLevelMapForControl(supported, thinkingControl, true)
 	}
 	return piProviderEntry{
 		BaseURL: piBaseURL,
@@ -928,8 +938,8 @@ func buildByokProviderEntry(creds ByokCredentials, piBaseURL, piAPI string) piPr
 			{
 				ID:               creds.ModelID,
 				Name:             creds.ModelID,
-				Reasoning:        true,
-				ThinkingLevelMap: piThinkingLevelMapForControl(efforts, thinkingControl, true),
+				Reasoning:        reasoning,
+				ThinkingLevelMap: thinkingMap,
 				Input:            []string{"text", "image"},
 				ContextWindow:    contextWindow,
 				MaxTokens:        byokPiMaxTokens(contextWindow),
@@ -1238,6 +1248,8 @@ func syncLocalPiProfileInternal(stateDir string, specs []DirectPiModelSpec, pref
 			} else {
 				settingsDoc.DefaultThinkingLevel = existingLevel
 			}
+		} else if existingSettings.DefaultProvider == byokPiProviderID && strings.TrimSpace(settingsDoc.DefaultThinkingLevel) == "" {
+			settingsDoc.DefaultThinkingLevel = "off"
 		}
 	case selected != nil:
 		defaultPiModel = selected.PiModel
@@ -1359,6 +1371,7 @@ func managedPiMatchesByok(stateDir string, creds ByokCredentials, piBaseURL, piA
 	}
 	expectedMaxTokens := resolveByokPiMaxTokens(expected.Models[0].ContextWindow, &entry.Models[0])
 	return entry.Models[0].ID == expected.Models[0].ID &&
+		entry.Models[0].Reasoning == expected.Models[0].Reasoning &&
 		entry.Models[0].ContextWindow == expected.Models[0].ContextWindow &&
 		entry.Models[0].MaxTokens == expectedMaxTokens &&
 		samePiModelCompat(entry.Models[0].Compat, expected.Models[0].Compat) &&

@@ -488,6 +488,10 @@ func (d *Daemon) managedPiDirForModel(runtimeType, model string) (piDir, normali
 	return "", model
 }
 
+type byokPrefixWarmupReconciler interface {
+	ReconcileByokPrefixWarmup()
+}
+
 // applyLocalModelPiProfile ensures a Pi Run targeting a local library model
 // inherits the managed pi-home profile even when the Run was admitted before
 // EnsureLoaded materialized that provider into pi-home/.pi/agent/models.json,

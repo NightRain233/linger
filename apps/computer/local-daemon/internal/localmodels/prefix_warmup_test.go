@@ -477,3 +477,345 @@ func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
 		return len(library.prefixWarmups) == 0 && polyDone && !llamaDone
 	})
 }
+
+func TestIsLoopbackByokBaseURLRejectsRemoteAndLAN(t *testing.T) {
+	for _, allowed := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"http://[::1]:8080",
+		"https://127.0.0.1:8443",
+		"http://127.0.0.2:8080",
+		"http://LOCALHOST.:8080",
+	} {
+		if !isLoopbackByokBaseURL(allowed) {
+			t.Fatalf("isLoopbackByokBaseURL(%q) = false, want true", allowed)
+		}
+	}
+	for _, rejected := range []string{
+		"",
+		"https://api.openai.com",
+		"https://openrouter.ai",
+		"http://192.168.10.119:8080",
+		"http://10.0.0.5:8080",
+		"http://172.16.0.10:8080",
+		"http://localhost.evil.com:8080",
+		"http://127.0.0.1.nip.io:8080",
+		"http://0.0.0.0:8080",
+		"http://[::]:8080",
+		"http://user@127.0.0.1:8080",
+		"http://127.0.0.1:8080?x=1",
+		"http://127.0.0.1:8080#frag",
+		"ftp://127.0.0.1:8080",
+	} {
+		if isLoopbackByokBaseURL(rejected) {
+			t.Fatalf("isLoopbackByokBaseURL(%q) = true, want false", rejected)
+		}
+	}
+}
+
+func TestModelSourceByokPrefixWarmupLoopbackOnlySingleFlightAndDedup(t *testing.T) {
+	var healthHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/health" {
+			healthHits.Add(1)
+			_, _ = io.WriteString(w, `{"status":"ok","loaded":true,"service":"strata"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	creds := ByokCredentials{
+		Schema:           byokCredentialsSchema,
+		Protocol:         "openai-chat",
+		BaseURL:          srv.URL,
+		Path:             "/v1",
+		Endpoint:         "/chat/completions",
+		ModelID:          "Qwen4-35B-A3B",
+		ContextWindow:    24576,
+		SupportedEfforts: []string{"none", "low", "high", "xhigh"},
+	}
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+	})
+
+	var ready atomic.Bool
+	var warmupCalls atomic.Int32
+	started := make(chan PrefixWarmupTarget, 4)
+	release := make(chan struct{})
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     srv.Client(),
+		WarmupPrefix: func(ctx context.Context, target PrefixWarmupTarget) (bool, error) {
+			warmupCalls.Add(1)
+			started <- target
+			if !ready.Load() {
+				return false, nil
+			}
+			select {
+			case <-release:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+	})
+	t.Cleanup(ms.Close)
+
+	// 1. Prerequisites not ready yet (ContentURL empty -> returns (false, nil)):
+	// does NOT mark warmed so a later welcome retries.
+	ms.ReconcileByokPrefixWarmup()
+	select {
+	case target := <-started:
+		if target.PiModel != "localmodels-byok/Qwen4-35B-A3B" ||
+			target.ContextTokens != 24576 ||
+			target.Effort != "none" ||
+			!target.MetaOnly ||
+			target.Timeout <= 0 ||
+			target.Engine != "polystrata" {
+			t.Fatalf("unexpected BYOK warmup target = %+v", target)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial BYOK warmup attempt")
+	}
+	waitFor(t, "unready warmup settled", func() bool {
+		ms.byokWarmupMu.Lock()
+		defer ms.byokWarmupMu.Unlock()
+		return ms.byokWarmupActive == nil && ms.byokWarmedFP == nil
+	})
+
+	// 2. Once ready, concurrent ReconcileByokPrefixWarmup calls are single-flight.
+	ready.Store(true)
+	ms.ReconcileByokPrefixWarmup()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ready BYOK warmup")
+	}
+	ms.ReconcileByokPrefixWarmup()
+	ms.ReconcileByokPrefixWarmup()
+	if warmupCalls.Load() != 2 {
+		t.Fatalf("single-flight broken: warmupCalls = %d, want 2", warmupCalls.Load())
+	}
+	close(release)
+	waitFor(t, "ready warmup marked done", func() bool {
+		ms.byokWarmupMu.Lock()
+		defer ms.byokWarmupMu.Unlock()
+		return ms.byokWarmupActive == nil && ms.byokWarmedFP != nil
+	})
+
+	// 3. Subsequent calls for the same fingerprint are deduplicated.
+	ms.ReconcileByokPrefixWarmup()
+	time.Sleep(50 * time.Millisecond)
+	if warmupCalls.Load() != 2 {
+		t.Fatalf("dedup broken: warmupCalls = %d, want 2", warmupCalls.Load())
+	}
+}
+
+func TestModelSourceByokPrefixWarmupNeverWarmsRemoteOrNonStrataEndpoints(t *testing.T) {
+	t.Run("remote_url_even_with_custom_path_proxy_never_warms", func(t *testing.T) {
+		stateDir := t.TempDir()
+		// Remote URL with custom path (which uses a loopback byokPathProxy in models.json):
+		// warmup must inspect creds.BaseURL, NOT the proxy address, and NEVER warm.
+		creds := ByokCredentials{
+			Schema:           byokCredentialsSchema,
+			Protocol:         "openai-chat",
+			BaseURL:          "https://api.openai.com",
+			Path:             "/custom",
+			Endpoint:         "/completions",
+			APIKey:           "sk-paid",
+			ModelID:          "gpt-5",
+			ContextWindow:    32768,
+			SupportedEfforts: []string{"none", "low", "high"},
+		}
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/gpt-5",
+			"gateway_url":   "http://127.0.0.1:45123",
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+		var warmupCalls atomic.Int32
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				warmupCalls.Add(1)
+				return true, nil
+			},
+		})
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		time.Sleep(50 * time.Millisecond)
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("remote BYOK unexpectedly warmed (%d calls)", warmupCalls.Load())
+		}
+	})
+
+	t.Run("lan_ip_never_warms", func(t *testing.T) {
+		stateDir := t.TempDir()
+		creds := ByokCredentials{
+			Schema:        byokCredentialsSchema,
+			Protocol:      "openai-chat",
+			BaseURL:       "http://192.168.10.119:8080",
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ModelID:       "Qwen4-35B-A3B",
+			ContextWindow: 24576,
+		}
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+		var warmupCalls atomic.Int32
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				warmupCalls.Add(1)
+				return true, nil
+			},
+		})
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		time.Sleep(50 * time.Millisecond)
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("LAN BYOK unexpectedly warmed (%d calls)", warmupCalls.Load())
+		}
+	})
+
+	t.Run("non_strata_loopback_server_is_not_warmed", func(t *testing.T) {
+		var healthHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				healthHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		creds := ByokCredentials{
+			Schema:        byokCredentialsSchema,
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ModelID:       "llama3",
+			ContextWindow: 32768,
+		}
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/llama3",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+		var warmupCalls atomic.Int32
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				warmupCalls.Add(1)
+				return true, nil
+			},
+		})
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		waitFor(t, "non-strata probe completed", func() bool {
+			ms.byokWarmupMu.Lock()
+			defer ms.byokWarmupMu.Unlock()
+			return ms.byokWarmupActive == nil && ms.byokWarmedFP != nil
+		})
+		if healthHits.Load() != 1 {
+			t.Fatalf("healthHits = %d, want 1", healthHits.Load())
+		}
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("non-strata loopback server unexpectedly warmed (%d calls)", warmupCalls.Load())
+		}
+	})
+
+	t.Run("close_cancels_in_flight_byok_warmup_cleanly", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"status":"ok","loaded":true,"service":"strata"}`)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		creds := ByokCredentials{
+			Schema:        byokCredentialsSchema,
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ModelID:       "Qwen4-35B-A3B",
+			ContextWindow: 32768,
+		}
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+		started := make(chan struct{}, 1)
+		canceled := make(chan struct{}, 1)
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(ctx context.Context, _ PrefixWarmupTarget) (bool, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				canceled <- struct{}{}
+				return false, ctx.Err()
+			},
+		})
+		ms.ReconcileByokPrefixWarmup()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for BYOK warmup start")
+		}
+		ms.Close()
+		select {
+		case <-canceled:
+		default:
+			t.Fatal("Close returned before in-flight BYOK warmup unwound")
+		}
+	})
+}

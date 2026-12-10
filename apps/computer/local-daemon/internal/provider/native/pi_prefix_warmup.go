@@ -28,6 +28,14 @@ type StrataPinSpec struct {
 // file on disk. When mcpConfig configures managed MCP servers, Pi loads them
 // and exposes mcp__* tools in the warm-up turn's tool declarations.
 func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model string, pin StrataPinSpec, mcpConfig json.RawMessage) error {
+	return WarmupPiPrefixWithEffort(ctx, profile, dir, instructionsFile, model, "", pin, mcpConfig)
+}
+
+// WarmupPiPrefixWithEffort behaves like WarmupPiPrefix and additionally pins
+// Pi's --thinking level when effort is non-empty (for example "none" ->
+// --thinking off) so warmed KV prefixes match real Pi turns regardless of
+// settings.json defaults.
+func WarmupPiPrefixWithEffort(ctx context.Context, profile Profile, dir, instructionsFile, model, effort string, pin StrataPinSpec, mcpConfig json.RawMessage) error {
 	if err := piCheckExtension(profile.ManagedMCPExtension); err != nil {
 		return err
 	}
@@ -36,6 +44,10 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 	}
 	if strings.TrimSpace(model) == "" || model == piDefaultModel {
 		return errors.New("Pi prefix warm-up requires a resolved model")
+	}
+	thinking, err := piThinkingLevel(effort)
+	if err != nil {
+		return err
 	}
 	if strings.TrimSpace(pin.Name) == "" {
 		return errors.New("Pi prefix warm-up requires a pin name")
@@ -79,7 +91,11 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 	}
 
 	args := append([]string{"--mode", "rpc", "--no-session"}, PiRPCResourceArgs(instructionsFile)...)
-	args = append(args, "--model", model, "--extension", profile.ManagedMCPExtension, "--tools", tools)
+	args = append(args, "--model", model)
+	if thinking != "" {
+		args = append(args, "--thinking", thinking)
+	}
+	args = append(args, "--extension", profile.ManagedMCPExtension, "--tools", tools)
 
 	procCtx, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -116,6 +132,7 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 	turn.oneShot = true
 	turn.strataPinActive = true
 	turn.localEngine = normalizePiLocalEngine(profile.LocalEngine)
+	turn.requestedThinking = thinking
 	// Prefill-only warm-up stops generation right after prefilling the static
 	// prefix, so backends may legitimately emit stopReason="length".
 	turn.prefillOnly = pin.PrefillOnly

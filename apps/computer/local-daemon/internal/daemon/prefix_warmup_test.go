@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
@@ -508,5 +509,98 @@ func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testi
 	}
 	if len(seenBashPaths) != 6 || seenBashPaths[0] != "" || seenBashPaths[2] != "" || seenBashPaths[4] != runner.WindowsGitBashPath {
 		t.Fatalf("profile WindowsGitBashPaths = %q", seenBashPaths)
+	}
+}
+
+func TestPrefixWarmupRunnerLocalMinimalThresholdMetaOnlyAndEffort(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/conn/static-prefixes/v1" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":                          1,
+			"marker":                           lingercontext.StaticPrefixEndMarker,
+			"compact_max_context_tokens":       128 * 1024,
+			"minimal_max_context_tokens":       16 * 1024,
+			"local_minimal_max_context_tokens": 64 * 1024,
+			"prefixes": map[string]any{
+				"meta":      map[string]any{"full": "META-FULL", "compact": "META-COMPACT", "minimal": "META-MINIMAL"},
+				"alter_ego": map[string]any{"full": "ALTER-FULL", "compact": "ALTER-COMPACT", "minimal": "ALTER-MINIMAL"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	type call struct {
+		pinName      string
+		model        string
+		effort       string
+		instructions string
+		hasDeadline  bool
+	}
+	var calls []call
+	runner := &PrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+		ToolGuide:           "ToolGuide",
+		TeamHubCLI:          true,
+		HTTPClient:          server.Client(),
+		RunWarmupWithEffort: func(ctx context.Context, _ native.Profile, _ string, instructionsFile, model, effort string, pin native.StrataPinSpec, _ json.RawMessage) error {
+			data, err := os.ReadFile(instructionsFile)
+			if err != nil {
+				return err
+			}
+			_, hasDeadline := ctx.Deadline()
+			calls = append(calls, call{
+				pinName:      pin.Name,
+				model:        model,
+				effort:       effort,
+				instructions: string(data),
+				hasDeadline:  hasDeadline,
+			})
+			return nil
+		},
+	}
+
+	guides := lingercontext.PiDaemonStaticGuides(nil, "ToolGuide", "", true, true, true, false)
+	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "localmodels-byok:Qwen4-35B-A3B",
+		PiModel:       "localmodels-byok/Qwen4-35B-A3B",
+		Engine:        "polystrata",
+		ContextTokens: 24 * 1024,
+		Effort:        "none",
+		MetaOnly:      true,
+		Timeout:       30 * time.Second,
+	})
+	if err != nil || !done {
+		t.Fatalf("BYOK 24K Warmup = (%t, %v)", done, err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("MetaOnly calls = %d, want 1", len(calls))
+	}
+	if calls[0].pinName != "linger-meta" || calls[0].effort != "none" || !calls[0].hasDeadline ||
+		calls[0].instructions != lingercontext.AssembleWarmupSystemPrompt("META-MINIMAL", guides) {
+		t.Fatalf("unexpected BYOK warmup call: %+v", calls[0])
+	}
+
+	// 128K BYOK stays compact.
+	calls = nil
+	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "localmodels-byok:gpt-4o",
+		PiModel:       "localmodels-byok/gpt-4o",
+		Engine:        "polystrata",
+		ContextTokens: 128 * 1024,
+		MetaOnly:      true,
+	})
+	if err != nil || !done || len(calls) != 1 {
+		t.Fatalf("BYOK 128K Warmup = (%t, %v, len=%d)", done, err, len(calls))
+	}
+	if calls[0].instructions != lingercontext.AssembleWarmupSystemPrompt("META-COMPACT", guides) {
+		t.Fatalf("expected compact prefix for 128K BYOK, got %q", calls[0].instructions)
 	}
 }

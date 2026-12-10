@@ -289,6 +289,9 @@ func piCatalogList(state piCatalogState, entries []json.RawMessage) (ModelList, 
 			if option.Default {
 				defaultLevel = state.ThinkingLevel
 			}
+			if defaultLevel == "" && piIsByokProvider(provider) && piThinkingMapAllowsOff(entry.ThinkingLevelMap) {
+				defaultLevel = "off"
+			}
 			option.Effort = piEffortSupport(entry.ThinkingLevelMap, defaultLevel)
 		}
 		if models.add(option) && nameLabel {
@@ -314,6 +317,11 @@ func piModelPositiveInt(raw json.RawMessage) int {
 		return value
 	}
 	return 0
+}
+
+func piThinkingMapAllowsOff(levels map[string]json.RawMessage) bool {
+	mapped, present := levels["off"]
+	return !present || !bytes.Equal(bytes.TrimSpace(mapped), []byte("null"))
 }
 
 func piEffortSupport(levels map[string]json.RawMessage, defaultLevel string) *EffortSupport {

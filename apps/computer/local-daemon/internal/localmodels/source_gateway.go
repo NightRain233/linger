@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -129,6 +130,170 @@ func (m *ModelSource) ReconcileOnStartup(ctx context.Context) bool {
 		before.RuntimeModel != after.RuntimeModel ||
 		before.GatewayURL != after.GatewayURL ||
 		before.Environment["PI_CODING_AGENT_DIR"] != after.Environment["PI_CODING_AGENT_DIR"]
+}
+
+func shouldRefreshByokMetadataOnStartup(creds ByokCredentials) bool {
+	_, private, err := ValidateByokURL(creds.BaseURL)
+	if err != nil || !private {
+		return false
+	}
+	return len(creds.SupportedEfforts) == 0 || isLoopbackByokBaseURL(creds.BaseURL)
+}
+
+// StartStartupByokMetadataRefresh launches a non-blocking, bounded GET /models
+// re-probe on daemon startup when the active model source is a private/local
+// BYOK endpoint whose saved byok.json predates supported_efforts persistence
+// (so existing installations upgrading Linger pick up "off": "none" and
+// max_model_len automatically without re-saving BYOK settings). When metadata
+// changes, it persists byok.json + models.json, calls onUpdated, and
+// reconciles loopback BYOK prefix warm-up.
+func (m *ModelSource) StartStartupByokMetadataRefresh(ctx context.Context, onUpdated func()) {
+	if m == nil || m.stateDir == "" || m.oneShot {
+		return
+	}
+	overlay := ReadOverlay(m.stateDir)
+	if overlay == nil || overlay.Mode != "byok" {
+		return
+	}
+	creds, err := LoadByokCredentials(m.stateDir)
+	if err != nil || creds == nil || !shouldRefreshByokMetadataOnStartup(*creds) {
+		return
+	}
+	m.mu.Lock()
+	if m.closed || m.bgCtx == nil || m.bgCtx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	expectedGen := m.byokGeneration
+	bgCtx := m.bgCtx
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.bgWG.Done()
+		runCtx, cancel := context.WithTimeout(bgCtx, byokStartupMetadataTimeout)
+		defer cancel()
+		if ctx != nil {
+			stopWatch := context.AfterFunc(ctx, cancel)
+			defer stopWatch()
+		}
+		if m.refreshByokMetadataWithGen(runCtx, expectedGen) {
+			if onUpdated != nil {
+				onUpdated()
+			}
+			m.ReconcileByokPrefixWarmup()
+		}
+	}()
+}
+
+// RefreshByokMetadata performs a read-only GET /models lookup for saved BYOK
+// credentials and atomically persists newly discovered supported_efforts and
+// non-explicit context_window updates into byok.json and Pi's models.json.
+// Returns true when persisted metadata changed.
+func (m *ModelSource) RefreshByokMetadata(ctx context.Context) bool {
+	if m == nil || m.stateDir == "" || m.oneShot {
+		return false
+	}
+	m.mu.Lock()
+	expectedGen := m.byokGeneration
+	m.mu.Unlock()
+	return m.refreshByokMetadataWithGen(ctx, expectedGen)
+}
+
+func (m *ModelSource) refreshByokMetadataWithGen(ctx context.Context, expectedGen uint64) bool {
+	if m == nil || m.stateDir == "" || m.oneShot {
+		return false
+	}
+	creds, err := LoadByokCredentials(m.stateDir)
+	if err != nil || creds == nil {
+		return false
+	}
+	baseURL, private, err := ValidateByokURL(creds.BaseURL)
+	if err != nil {
+		return false
+	}
+	endpoint := ByokEndpoint{
+		BaseURL:               baseURL,
+		Path:                  creds.Path,
+		Endpoint:              creds.Endpoint,
+		Protocol:              creds.Protocol,
+		APIKey:                creds.APIKey,
+		ModelID:               creds.ModelID,
+		ContextWindow:         creds.ContextWindow,
+		ExplicitContextWindow: creds.ExplicitContextWindow,
+		SupportedEfforts:      slices.Clone(creds.SupportedEfforts),
+		Concurrency:           creds.Concurrency,
+		Private:               private,
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, byokStartupMetadataTimeout)
+	defer cancel()
+	_, listed, listErr := fetchByokListedModels(probeCtx, m.httpClient, endpoint)
+	if listErr != nil {
+		return false
+	}
+	foundWindow, foundEfforts := byokListedModelMetadata(listed, creds.ModelID)
+	if len(foundEfforts) == 0 && (creds.ExplicitContextWindow || foundWindow == 0) {
+		return false
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() != nil || m.closed || m.byokGeneration != expectedGen {
+		return false
+	}
+	current, err := LoadByokCredentials(m.stateDir)
+	if err != nil || current == nil {
+		return false
+	}
+	// Abort if Apply switched BYOK to a different endpoint or model while the
+	// background /models read was in flight.
+	if current.Protocol != creds.Protocol ||
+		current.BaseURL != creds.BaseURL ||
+		current.Path != creds.Path ||
+		current.Endpoint != creds.Endpoint ||
+		current.ModelID != creds.ModelID {
+		return false
+	}
+	updated := *current
+	changed := false
+	if len(foundEfforts) > 0 && !slices.Equal(updated.SupportedEfforts, foundEfforts) {
+		updated.SupportedEfforts = slices.Clone(foundEfforts)
+		changed = true
+	}
+	if !updated.ExplicitContextWindow && foundWindow > 0 && updated.ContextWindow != foundWindow {
+		updated.ContextWindow = foundWindow
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+	_, err = m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
+		if saveErr := SaveByokCredentials(m.stateDir, updated); saveErr != nil {
+			return wire.ModelSourceStatus{}, saveErr
+		}
+		overlay := ReadOverlay(m.stateDir)
+		if overlay != nil && overlay.Mode == "byok" {
+			return m.materializeByokLocked(updated, m.readExecutableRuntimePaths())
+		}
+		resolvedBaseURL, resolvedAPI, _, targetErr := m.ensureByokTargetLocked(updated)
+		if targetErr != nil {
+			return wire.ModelSourceStatus{}, targetErr
+		}
+		if _, _, syncErr := SyncByokProviderOnly(m.stateDir, updated, resolvedBaseURL, resolvedAPI); syncErr != nil {
+			return wire.ModelSourceStatus{}, syncErr
+		}
+		return wire.ModelSourceStatus{}, nil
+	})
+	if err != nil {
+		slog.Warn("model_source.byok_metadata_refresh_failed", "error", err)
+		return false
+	}
+	slog.Info("model_source.byok_metadata_refreshed",
+		"model_id", updated.ModelID,
+		"context_window", updated.ContextWindow,
+		"supported_efforts", updated.SupportedEfforts,
+	)
+	return true
 }
 
 // EnsureGateway ensures the saved BYOK provider is materialized inside Pi's

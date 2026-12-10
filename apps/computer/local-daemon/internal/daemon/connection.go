@@ -474,6 +474,9 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	go d.heartbeatLoop(connectionCtx, stream, command.HeartbeatIntervalMs)
 	d.publishCurrentLocalModelsKit()
 	d.bootstrapLocalCapabilities(connectionCtx, localModels, localVoiceAsr, localVoiceTts)
+	if reconciler, ok := d.modelSource.(byokPrefixWarmupReconciler); ok {
+		reconciler.ReconcileByokPrefixWarmup()
+	}
 	return nil
 }
 

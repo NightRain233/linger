@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1425,5 +1426,511 @@ func TestProbeByokUpstreamDetectsNativeJSONSchema(t *testing.T) {
 				t.Fatalf("loaded NativeJSONSchema = %q, want %q", loaded.NativeJSONSchema, tc.wantNativeSchema)
 			}
 		})
+	}
+}
+
+func TestExtractByokModelRowsMaxModelLenFallbackAndPrecedence(t *testing.T) {
+	doc := map[string]any{
+		"data": []any{
+			map[string]any{"id": "vllm-only", "max_model_len": float64(131072)},
+			map[string]any{"id": "prefer-context-length", "context_length": float64(262144), "max_model_len": float64(65536)},
+			map[string]any{"id": "prefer-context-window", "context_window": float64(200000), "max_model_len": float64(65536)},
+			map[string]any{"id": "prefer-max-input", "max_input_tokens": float64(98304), "max_model_len": float64(65536)},
+			map[string]any{"id": "zero-context-falls-back", "context_length": float64(0), "max_model_len": float64(49152)},
+			map[string]any{"id": "invalid-max-model-len", "max_model_len": float64(0)},
+		},
+	}
+	listed := extractByokListedModels(doc)
+	got := make(map[string]*uint64, len(listed))
+	for _, entry := range listed {
+		got[entry.Item.ID] = entry.Item.ContextWindow
+	}
+	for id, want := range map[string]uint64{
+		"vllm-only":               131072,
+		"prefer-context-length":   262144,
+		"prefer-context-window":   200000,
+		"prefer-max-input":        98304,
+		"zero-context-falls-back": 49152,
+	} {
+		if got[id] == nil || *got[id] != want {
+			t.Fatalf("model %q ContextWindow = %v, want %d", id, got[id], want)
+		}
+	}
+	if got["invalid-max-model-len"] != nil {
+		t.Fatalf("invalid-max-model-len ContextWindow = %v, want nil", *got["invalid-max-model-len"])
+	}
+}
+
+func TestProbeByokUpstreamDiscoversSupportedEffortsAndPersistsProfile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[
+				{"id":"qwen4","max_model_len":131072,"supported_reasoning_efforts":["none","low","high","xhigh"]},
+				{"id":"alt-field","max_model_len":65536,"reasoning_efforts":["low","high"]}
+			]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+
+	// Without explicit ContextWindow: discovers both max_model_len and supported_reasoning_efforts.
+	ep, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "qwen4",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEfforts := []string{"none", "low", "high", "xhigh"}
+	if creds.ContextWindow != 131072 {
+		t.Fatalf("ContextWindow = %d, want 131072", creds.ContextWindow)
+	}
+	if !slices.Equal(creds.SupportedEfforts, wantEfforts) {
+		t.Fatalf("SupportedEfforts = %v, want %v", creds.SupportedEfforts, wantEfforts)
+	}
+
+	// Persist and reload via SaveByokCredentials / LoadByokCredentials.
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadByokCredentials(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(loaded.SupportedEfforts, wantEfforts) {
+		t.Fatalf("loaded SupportedEfforts = %v, want %v", loaded.SupportedEfforts, wantEfforts)
+	}
+
+	// WriteByokPiProfile writes "off": "none" and "medium": null into models.json.
+	piDir, _, err := WriteByokPiProfile(stateDir, *loaded, srv.URL+"/v1", "openai-completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := readRawPiModelJSON(t, piDir, byokPiProviderID)
+	if reasoning, ok := model["reasoning"].(bool); !ok || !reasoning {
+		t.Fatalf("models.json reasoning = %#v, want true", model["reasoning"])
+	}
+	levelMap, ok := model["thinkingLevelMap"].(map[string]any)
+	if !ok {
+		t.Fatalf("models.json thinkingLevelMap = %#v, want object", model["thinkingLevelMap"])
+	}
+	if got, ok := levelMap["off"].(string); !ok || got != "none" {
+		t.Fatalf("thinkingLevelMap[off] = %#v, want \"none\"", levelMap["off"])
+	}
+	for _, wantSet := range []string{"low", "high", "xhigh"} {
+		if got, ok := levelMap[wantSet].(string); !ok || got != wantSet {
+			t.Fatalf("thinkingLevelMap[%q] = %#v, want %q", wantSet, levelMap[wantSet], wantSet)
+		}
+	}
+	for _, wantNull := range []string{"minimal", "medium", "max"} {
+		val, present := levelMap[wantNull]
+		if !present || val != nil {
+			t.Fatalf("thinkingLevelMap[%q] = (%#v, present=%v), want (nil, true)", wantNull, val, present)
+		}
+	}
+
+	// With explicit ContextWindow: preserves explicit window while still discovering SupportedEfforts.
+	explicit := uint64(32768)
+	explicitEp, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "qwen4", ContextWindow: &explicit,
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitCreds, err := ProbeByokUpstream(t.Context(), srv.Client(), explicitEp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicitCreds.ContextWindow != 32768 {
+		t.Fatalf("explicit ContextWindow = %d, want 32768", explicitCreds.ContextWindow)
+	}
+	if !slices.Equal(explicitCreds.SupportedEfforts, wantEfforts) {
+		t.Fatalf("explicit SupportedEfforts = %v, want %v", explicitCreds.SupportedEfforts, wantEfforts)
+	}
+
+	// Alternate reasoning_efforts field name is also recognized.
+	altEp, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "alt-field",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	altCreds, err := ProbeByokUpstream(t.Context(), srv.Client(), altEp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(altCreds.SupportedEfforts, []string{"low", "high"}) {
+		t.Fatalf("alt-field SupportedEfforts = %v, want [low high]", altCreds.SupportedEfforts)
+	}
+}
+
+func TestProbeByokUpstreamOmittingEffortsPreservesLegacyThinkingLevelMap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-legacy","context_length":128000}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	ep, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "gpt-legacy",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds.SupportedEfforts != nil {
+		t.Fatalf("SupportedEfforts = %v, want nil", creds.SupportedEfforts)
+	}
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	rawByok, err := os.ReadFile(filepath.Join(stateDir, byokCredentialsFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawByok), "supported_efforts") {
+		t.Fatalf("byok.json should omit empty supported_efforts, got %s", rawByok)
+	}
+
+	piDir, _, err := WriteByokPiProfile(stateDir, creds, srv.URL+"/v1", "openai-completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := readRawPiModelJSON(t, piDir, byokPiProviderID)
+	if reasoning, ok := model["reasoning"].(bool); !ok || !reasoning {
+		t.Fatalf("models.json reasoning = %#v, want true", model["reasoning"])
+	}
+	levelMap, ok := model["thinkingLevelMap"].(map[string]any)
+	if !ok {
+		t.Fatalf("models.json thinkingLevelMap = %#v, want object", model["thinkingLevelMap"])
+	}
+	if _, hasOff := levelMap["off"]; hasOff {
+		t.Fatalf("legacy thinkingLevelMap must omit \"off\", got %#v", levelMap)
+	}
+	for _, wantSet := range []string{"low", "medium", "high"} {
+		if got, ok := levelMap[wantSet].(string); !ok || got != wantSet {
+			t.Fatalf("legacy thinkingLevelMap[%q] = %#v, want %q", wantSet, levelMap[wantSet], wantSet)
+		}
+	}
+	for _, wantNull := range []string{"minimal", "xhigh", "max"} {
+		val, present := levelMap[wantNull]
+		if !present || val != nil {
+			t.Fatalf("legacy thinkingLevelMap[%q] = (%#v, present=%v), want (nil, true)", wantNull, val, present)
+		}
+	}
+}
+
+func TestByokSupportedEffortsSanitizesHostileInputsOnProbeAndLoad(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[
+				{"id":"non-array","supported_reasoning_efforts":"high"},
+				{"id":"unknown-only","supported_reasoning_efforts":["bogus","ultra",123,null]},
+				{"id":"mixed","supported_reasoning_efforts":[42,true," OFF ","LOW","low","unknown","High","none","XHIGH"]}
+			]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		modelID string
+		want    []string
+	}{
+		{"non-array", nil},
+		{"unknown-only", nil},
+		{"mixed", []string{"none", "low", "high", "xhigh"}},
+	} {
+		t.Run("probe_"+tc.modelID, func(t *testing.T) {
+			ep, err := ResolveByokEndpoint(t.TempDir(), &wire.ByokConfigInput{
+				BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: tc.modelID,
+			}, true, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			creds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+			if err != nil {
+				t.Fatalf("ProbeByokUpstream failed on hostile input: %v", err)
+			}
+			if !slices.Equal(creds.SupportedEfforts, tc.want) {
+				t.Fatalf("SupportedEfforts = %v, want %v", creds.SupportedEfforts, tc.want)
+			}
+		})
+	}
+
+	// Best-effort: /models failure never fails ProbeByokUpstream even with explicit ContextWindow.
+	failingModelsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+	}))
+	defer failingModelsSrv.Close()
+	explicit := uint64(65536)
+	failEp, err := ResolveByokEndpoint(t.TempDir(), &wire.ByokConfigInput{
+		BaseURL: failingModelsSrv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "alpha", ContextWindow: &explicit,
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failCreds, err := ProbeByokUpstream(t.Context(), failingModelsSrv.Client(), failEp)
+	if err != nil {
+		t.Fatalf("ProbeByokUpstream failed when /models returned 500: %v", err)
+	}
+	if failCreds.ContextWindow != 65536 || failCreds.SupportedEfforts != nil {
+		t.Fatalf("got (window=%d, efforts=%v), want (65536, nil)", failCreds.ContextWindow, failCreds.SupportedEfforts)
+	}
+
+	// Hostile/malformed supported_efforts in persisted byok.json must sanitize without failing load.
+	for _, tc := range []struct {
+		name     string
+		rawField string
+		want     []string
+	}{
+		{"non-array string", `"high"`, nil},
+		{"non-array object", `{"low":true}`, nil},
+		{"unknown tokens only", `["bogus","ultra",99]`, nil},
+		{"mixed with off alias and duplicates", `[123," OFF ","LOW","low","bogus","High","none"]`, []string{"none", "low", "high"}},
+	} {
+		t.Run("load_"+tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			if err := privatefs.EnsureDir(stateDir); err != nil {
+				t.Fatal(err)
+			}
+			raw := `{"schema":"localmodels.byok-credentials/v2","protocol":"openai-chat","base_url":"https://api.example.com","path":"/v1","endpoint":"/chat/completions","api_key":"sk-test","model_id":"alpha","context_window":131072,"supported_efforts":` + tc.rawField + `,"key_saved":true}`
+			if err := privatefs.WriteFile(filepath.Join(stateDir, byokCredentialsFileName), []byte(raw), false); err != nil {
+				t.Fatal(err)
+			}
+			creds, err := LoadByokCredentials(stateDir)
+			if err != nil {
+				t.Fatalf("LoadByokCredentials failed: %v", err)
+			}
+			if !slices.Equal(creds.SupportedEfforts, tc.want) {
+				t.Fatalf("loaded SupportedEfforts = %v, want %v", creds.SupportedEfforts, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeByokUpstreamReapplyPreservesOrClearsSavedEfforts(t *testing.T) {
+	var modelsMu sync.Mutex
+	modelsStatus := http.StatusInternalServerError
+	modelsBody := ""
+	setModels := func(status int, body string) {
+		modelsMu.Lock()
+		modelsStatus = status
+		modelsBody = body
+		modelsMu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			modelsMu.Lock()
+			st, body := modelsStatus, modelsBody
+			modelsMu.Unlock()
+			w.WriteHeader(st)
+			_, _ = io.WriteString(w, body)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	savedEfforts := []string{"none", "low", "high", "xhigh"}
+	if err := SaveByokCredentials(stateDir, ByokCredentials{
+		Protocol:         "openai-chat",
+		BaseURL:          srv.URL,
+		Path:             "/v1",
+		Endpoint:         "/chat/completions",
+		ModelID:          "qwen4",
+		ContextWindow:    131072,
+		SupportedEfforts: savedEfforts,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Re-apply with nil input while /models returns 500 preserves saved SupportedEfforts.
+	epNil, err := ResolveByokEndpoint(stateDir, nil, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credsNil, err := ProbeByokUpstream(t.Context(), srv.Client(), epNil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(credsNil.SupportedEfforts, savedEfforts) {
+		t.Fatalf("re-apply (nil input, /models 500) SupportedEfforts = %v, want %v", credsNil.SupportedEfforts, savedEfforts)
+	}
+
+	// 2. Re-apply same origin + same model with explicit input while /models returns 500 preserves saved SupportedEfforts.
+	epSame, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "qwen4",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credsSame, err := ProbeByokUpstream(t.Context(), srv.Client(), epSame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(credsSame.SupportedEfforts, savedEfforts) {
+		t.Fatalf("re-apply (same model, /models 500) SupportedEfforts = %v, want %v", credsSame.SupportedEfforts, savedEfforts)
+	}
+
+	// 3. Switching to a different model while /models returns 500 must NOT inherit old SupportedEfforts.
+	epOther, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "other-model",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credsOther, err := ProbeByokUpstream(t.Context(), srv.Client(), epOther)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credsOther.SupportedEfforts != nil {
+		t.Fatalf("switching model (/models 500) SupportedEfforts = %v, want nil", credsOther.SupportedEfforts)
+	}
+
+	// 4. Re-apply same model when /models returns 200 without supported_reasoning_efforts clears old SupportedEfforts.
+	setModels(http.StatusOK, `{"data":[{"id":"qwen4","max_model_len":131072}]}`)
+	credsCleared, err := ProbeByokUpstream(t.Context(), srv.Client(), epSame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credsCleared.SupportedEfforts != nil {
+		t.Fatalf("re-apply (/models 200 without efforts) SupportedEfforts = %v, want nil", credsCleared.SupportedEfforts)
+	}
+
+	// 5. Re-apply same model when /models returns 200 with updated efforts replaces saved SupportedEfforts.
+	setModels(http.StatusOK, `{"data":[{"id":"qwen4","max_model_len":131072,"supported_reasoning_efforts":["low","high"]}]}`)
+	credsUpdated, err := ProbeByokUpstream(t.Context(), srv.Client(), epSame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(credsUpdated.SupportedEfforts, []string{"low", "high"}) {
+		t.Fatalf("re-apply (/models 200 updated) SupportedEfforts = %v, want [low high]", credsUpdated.SupportedEfforts)
+	}
+}
+
+func TestProbeByokUpstreamPassesReasoningEffortNoneWhenAdvertised(t *testing.T) {
+	var mu sync.Mutex
+	var chatBody map[string]any
+	var responsesBody map[string]any
+	var plainChatBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[
+				{"id":"qwen4","max_model_len":24576,"supported_reasoning_efforts":["none","low","high","xhigh"]},
+				{"id":"plain","max_model_len":131072}
+			]}`)
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			if body["model"] == "qwen4" {
+				chatBody = body
+			} else {
+				plainChatBody = body
+			}
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+		case "/v1/responses":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			responsesBody = body
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"output":[{"type":"message"}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	chatEp, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "qwen4",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := ProbeByokUpstream(t.Context(), srv.Client(), chatEp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds.ContextWindow != 24576 || !slices.Equal(creds.SupportedEfforts, []string{"none", "low", "high", "xhigh"}) {
+		t.Fatalf("creds = %+v", creds)
+	}
+	mu.Lock()
+	gotChatEffort := chatBody["reasoning_effort"]
+	mu.Unlock()
+	if gotChatEffort != "none" {
+		t.Fatalf("openai-chat probe reasoning_effort = %#v, want \"none\"", gotChatEffort)
+	}
+
+	respEp, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/responses", Protocol: "openai-responses", ModelID: "qwen4",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProbeByokUpstream(t.Context(), srv.Client(), respEp); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotRespReasoning, _ := responsesBody["reasoning"].(map[string]any)
+	mu.Unlock()
+	if gotRespReasoning["effort"] != "none" {
+		t.Fatalf("openai-responses probe reasoning = %#v, want {effort:none}", gotRespReasoning)
+	}
+
+	// Model without supported_reasoning_efforts omits reasoning_effort on probe.
+	plainEp, err := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
+		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", ModelID: "plain",
+	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProbeByokUpstream(t.Context(), srv.Client(), plainEp); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	_, hasPlainEffort := plainChatBody["reasoning_effort"]
+	mu.Unlock()
+	if hasPlainEffort {
+		t.Fatalf("plain model probe unexpectedly sent reasoning_effort: %#v", plainChatBody)
 	}
 }

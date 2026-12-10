@@ -844,6 +844,9 @@ type ModelSourceOptions struct {
 	// can verify that an explicit local-model switch resolves to the requested
 	// model's pi_model instead of silently keeping another loaded model.
 	LibrarySnapshot func() *wire.LocalModelsSnapshot
+	// WarmupPrefix runs one-shot background static-prefix KV warm-ups for
+	// loopback PolyStrata BYOK endpoints on Pi.
+	WarmupPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 }
 
 // RuntimeModelOption is one model a Runtime offers, as Runtime discovery
@@ -871,6 +874,11 @@ type ModelSource struct {
 	testTimeout               time.Duration
 	applyTimeout              time.Duration
 	onApplied                 func(context.Context) map[string][]RuntimeModelOption
+	warmupPrefix              func(context.Context, PrefixWarmupTarget) (bool, error)
+	byokWarmupMu              sync.Mutex
+	byokWarmupClosed          bool
+	byokWarmupActive          *activePrefixWarmup
+	byokWarmedFP              *prefixWarmupFingerprint
 	mu                        sync.Mutex
 	closed                    bool
 	bgCtx                     context.Context
@@ -940,6 +948,7 @@ func NewModelSource(options ModelSourceOptions) *ModelSource {
 		testTimeout:     testTimeout,
 		applyTimeout:    applyTimeout,
 		onApplied:       options.OnApplied,
+		warmupPrefix:    options.WarmupPrefix,
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
 	}
@@ -953,8 +962,17 @@ func (m *ModelSource) currentTool() *Tool {
 }
 
 // Close shuts down any in-process custom-path BYOK proxy server and cancels
-// background BYOK metadata backfill goroutines.
+// background BYOK metadata backfill and prefix warm-up goroutines.
 func (m *ModelSource) Close() {
+	m.byokWarmupMu.Lock()
+	m.byokWarmupClosed = true
+	if m.byokWarmupActive != nil {
+		m.byokWarmupActive.cancel()
+		m.byokWarmupActive = nil
+	}
+	m.byokWarmedFP = nil
+	m.byokWarmupMu.Unlock()
+
 	m.mu.Lock()
 	m.closed = true
 	m.resetByokProbeStateLocked()
@@ -1252,6 +1270,11 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 	}()
 	if err != nil {
 		return wire.ModelSourceStatus{}, err
+	}
+	if apply.Mode == "byok" {
+		m.resetAndReconcileByokPrefixWarmup()
+	} else {
+		m.cancelByokPrefixWarmup()
 	}
 
 	var catalogs map[string][]RuntimeModelOption
@@ -1769,6 +1792,11 @@ func agentRuntimeModel(mode, runtime, target string, catalog []RuntimeModelOptio
 		index = max(0, slices.IndexFunc(candidates, func(model RuntimeModelOption) bool { return model.IsDefault }))
 	}
 	model := candidates[index]
+	if mode == "byok" && isByokRuntimeModel(model.ID) &&
+		strings.TrimSpace(model.DefaultReasoningEffort) == "" &&
+		slices.Contains(model.AllowedReasoningEffort, "none") {
+		return model.ID, "none"
+	}
 	return model.ID, ResolveLocalDefaultEffort(model.AllowedReasoningEffort, model.DefaultReasoningEffort)
 }
 

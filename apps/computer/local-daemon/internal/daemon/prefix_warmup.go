@@ -37,11 +37,12 @@ type staticPrefixVariants struct {
 }
 
 type staticPrefixBundle struct {
-	Version                 int    `json:"version"`
-	Marker                  string `json:"marker"`
-	MinimalMaxContextTokens int    `json:"minimal_max_context_tokens,omitempty"`
-	CompactMaxContextTokens int    `json:"compact_max_context_tokens"`
-	Prefixes                struct {
+	Version                      int    `json:"version"`
+	Marker                       string `json:"marker"`
+	MinimalMaxContextTokens      int    `json:"minimal_max_context_tokens,omitempty"`
+	LocalMinimalMaxContextTokens int    `json:"local_minimal_max_context_tokens,omitempty"`
+	CompactMaxContextTokens      int    `json:"compact_max_context_tokens"`
+	Prefixes                     struct {
 		Meta     staticPrefixVariants `json:"meta"`
 		AlterEgo staticPrefixVariants `json:"alter_ego"`
 	} `json:"prefixes"`
@@ -64,6 +65,7 @@ type PrefixWarmupRunner struct {
 	Timeout              time.Duration
 	WarmupMCPServers     func(ctx context.Context) (json.RawMessage, func(), error)
 	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error
+	RunWarmupWithEffort  func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error
 }
 
 // Warmup fetches the deployment's static prefix bundle and runs one-shot
@@ -108,10 +110,14 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 		return true, nil
 	}
 
-	useMinimal := bundle.MinimalMaxContextTokens > 0 && target.ContextTokens > 0 &&
-		target.ContextTokens <= uint64(bundle.MinimalMaxContextTokens) &&
+	minimalThreshold := bundle.MinimalMaxContextTokens
+	if bundle.LocalMinimalMaxContextTokens > 0 && native.IsManagedPiModel(target.PiModel) {
+		minimalThreshold = bundle.LocalMinimalMaxContextTokens
+	}
+	useMinimal := minimalThreshold > 0 && target.ContextTokens > 0 &&
+		target.ContextTokens <= uint64(minimalThreshold) &&
 		strings.TrimSpace(bundle.Prefixes.Meta.Minimal) != "" &&
-		strings.TrimSpace(bundle.Prefixes.AlterEgo.Minimal) != ""
+		(target.MetaOnly || strings.TrimSpace(bundle.Prefixes.AlterEgo.Minimal) != "")
 	useCompact := target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens)
 	metaPrefix := bundle.Prefixes.Meta.Full
 	alterEgoPrefix := bundle.Prefixes.AlterEgo.Full
@@ -139,6 +145,9 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 	if timeout <= 0 {
 		timeout = defaultPrefixWarmupTimeout
 	}
+	if target.Timeout > 0 && (r.Timeout <= 0 || target.Timeout < timeout) {
+		timeout = target.Timeout
+	}
 	warmupCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -161,18 +170,29 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 		ManagedMCPExtension: r.ManagedMCPExtension,
 		WindowsGitBashPath:  activeGitBashPath,
 	}
-	run := r.RunWarmup
-	if run == nil {
-		run = native.WarmupPiPrefix
+	runWithEffort := r.RunWarmupWithEffort
+	if runWithEffort == nil {
+		if r.RunWarmup != nil {
+			legacyRun := r.RunWarmup
+			runWithEffort = func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, _ string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error {
+				return legacyRun(ctx, profile, dir, instructionsFile, model, pin, mcpConfig)
+			}
+		} else {
+			runWithEffort = native.WarmupPiPrefixWithEffort
+		}
 	}
 
-	for _, entry := range []struct {
+	entries := []struct {
 		pinName string
 		prefix  string
 	}{
 		{pinName: "linger-meta", prefix: metaPrefix},
 		{pinName: "linger-alter-ego", prefix: alterEgoPrefix},
-	} {
+	}
+	if target.MetaOnly {
+		entries = entries[:1]
+	}
+	for _, entry := range entries {
 		assembled := lingercontext.AssembleWarmupSystemPrompt(entry.prefix, guides)
 		if assembled == "" {
 			continue
@@ -187,7 +207,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 			Resident:    "ram",
 			Anchor:      bundle.Marker,
 		}
-		if err := run(warmupCtx, profile, workDir, instructionsPath, target.PiModel, pin, mcpConfig); err != nil {
+		if err := runWithEffort(warmupCtx, profile, workDir, instructionsPath, target.PiModel, target.Effort, pin, mcpConfig); err != nil {
 			return false, err
 		}
 	}
