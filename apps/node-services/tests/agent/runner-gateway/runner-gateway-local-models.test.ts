@@ -1180,11 +1180,14 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
     return [withPiModel(d0), withPiModel(d1), withPiModel(d2), withPiModel(d3)];
   };
 
-  const connectWithPi = async (daemonVersion = "0.64.0") => {
+  const connectWithPi = async (
+    daemonVersion = "0.64.0",
+    heartbeatIntervalMs = 60_000,
+  ) => {
     const computerRegistry = createTestLocalComputerRegistry();
     computerRegistry.enroll({ ...target });
     const gateway = createTestRunnerGateway({
-      heartbeatIntervalMs: 60_000,
+      heartbeatIntervalMs,
       computerRegistry,
     });
     const sent: AgentToDaemonEnvelope[] = [];
@@ -1229,7 +1232,10 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
     context.onTestFinished(() => {
       vi.useRealTimers();
     });
-    const { gateway, connection } = await connectWithPi();
+    const { gateway, connection } = await connectWithPi(
+      "0.64.0",
+      CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS + 60_000,
+    );
     const base = snapshot("v1");
     base.pools[0]!.total_bytes = gib * 1024 ** 3;
     const probingModel = {

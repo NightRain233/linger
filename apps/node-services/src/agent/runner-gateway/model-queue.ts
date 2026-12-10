@@ -87,8 +87,32 @@ export const INTERACTIVE_STALL_MS = 30_000;
 export const CHAIN_NEXT_STEP_MS = 1_000;
 
 /** Cache protection between interactive turns on constrained local models. */
-export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 20_000;
+export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 10 * 60_000;
 export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
+const MAX_FOREGROUND_QUIET_MS = 2_147_483_647;
+
+/**
+ * Resolves the constrained local-model foreground quiet window from
+ * `LINGER_LOCAL_FOREGROUND_QUIET_MS`, falling back to
+ * `CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS` when unset or invalid.
+ */
+export function resolveConstrainedLocalForegroundQuietMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env.LINGER_LOCAL_FOREGROUND_QUIET_MS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS;
+  }
+  const parsed = Number(raw);
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < 0 ||
+    parsed > MAX_FOREGROUND_QUIET_MS
+  ) {
+    return CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS;
+  }
+  return parsed;
+}
 
 /** A Runtime whose every model is on the signed-in account. */
 const SUBSCRIPTION_CONCURRENCY: ConcurrencyRange = { initial: 10, max: 10 };
@@ -304,18 +328,23 @@ export function endpointLocality(
           .sort((a, b) => a.id.localeCompare(b.id));
   const constrained = rows.some((row) => {
     const pool = localModels.pools.find(({ id, kind }) =>
-      row.pool ? id === row.pool : kind === "gpu",
+      row.pool ? id === row.pool : kind === "gpu" || kind === "unified",
     );
+    // Apple Silicon reports its unified memory as a pool with no GPU entry.
     const totalBytes =
       pool?.total_bytes ||
       localModels.host?.gpus.find(
         ({ index }) => !row.pool || row.pool === `gpu:${index}`,
       )?.total_bytes ||
-      0;
+      (row.pool === "unified" || pool?.kind === "unified"
+        ? (localModels.host?.ram_total_bytes ?? 0)
+        : 0);
     return totalBytes > 0 && totalBytes <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
   });
   return {
-    foregroundHoldMs: constrained ? CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS : 0,
+    foregroundHoldMs: constrained
+      ? resolveConstrainedLocalForegroundQuietMs()
+      : 0,
     hasLoadedModel: rows.length > 0,
     modelIdentity: JSON.stringify([
       modelId,

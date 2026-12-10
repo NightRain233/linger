@@ -89,7 +89,8 @@ describe("ModelQueue", () => {
 
   describe("warm places", () => {
     const pi: ModelEndpoint = { computerId: "runner-local", runtimeType: "pi" };
-    const quietMs = CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS;
+    // Short window so these timing tests stay readable; the 10-minute default is pinned by endpointLocality tests.
+    const quietMs = 20_000;
     const createQueue = (windowMs = () => quietMs, capacity = 1) =>
       new ModelQueue(
         () => ({ ...fixed(capacity), pinned: true }),
@@ -3057,8 +3058,8 @@ describe("endpointLocality.foregroundHoldMs", () => {
   });
 
   it.each([
-    [8, 20_000],
-    [16, 20_000],
+    [8, CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS],
+    [16, CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS],
     [24, 0],
     [32, 0],
     [0, 0],
@@ -3078,13 +3079,17 @@ describe("endpointLocality.foregroundHoldMs", () => {
     library.pools[1] = { ...gpuPool(16), id: "unified", kind: "unified" };
     library.models[0] = { ...library.models[0]!, pool: "unified" };
     library.pools[0] = gpuPool(24, 1);
-    expect(endpointLocality(models, library).foregroundHoldMs).toBe(20_000);
+    expect(endpointLocality(models, library).foregroundHoldMs).toBe(
+      CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+    );
   });
 
   it("falls back to GPU pool or host GPU capacity when placement data is missing", () => {
     const library = snapshot(8);
     delete library.models[0]!.pool;
-    expect(endpointLocality(models, library).foregroundHoldMs).toBe(20_000);
+    expect(endpointLocality(models, library).foregroundHoldMs).toBe(
+      CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+    );
 
     library.pools = [];
     library.host = {
@@ -3100,7 +3105,9 @@ describe("endpointLocality.foregroundHoldMs", () => {
       ],
     };
     library.models[0]!.pool = "gpu:1";
-    expect(endpointLocality(models, library).foregroundHoldMs).toBe(20_000);
+    expect(endpointLocality(models, library).foregroundHoldMs).toBe(
+      CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+    );
     library.models[0]!.pool = "gpu:0";
     expect(endpointLocality(models, library).foregroundHoldMs).toBe(0);
   });
@@ -3152,7 +3159,9 @@ describe("endpointLocality.foregroundHoldMs", () => {
     const library = snapshot(8);
     library.models[0]!.state = "idle";
     library.models.push(baseModel({ id: "other", pool: "gpu:0" }));
-    expect(endpointLocality(models, library).foregroundHoldMs).toBe(20_000);
+    expect(endpointLocality(models, library).foregroundHoldMs).toBe(
+      CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+    );
   });
 });
 
@@ -4115,7 +4124,7 @@ describe("ModelQueue per-place warm slots and shared lanes", () => {
       undefined,
       undefined,
       undefined,
-      () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      () => 20_000,
     );
 
     const chatA = track(

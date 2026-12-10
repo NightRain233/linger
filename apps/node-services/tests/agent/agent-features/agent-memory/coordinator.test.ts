@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AgentMemoryCoordinator,
   memoryBudget,
+  resolveRunsPerExtraction,
+  RUNS_PER_EXTRACTION,
   type AgentMemoryHost,
 } from "../../../../src/agent/agent-features/agent-memory/coordinator.js";
 import type {
@@ -55,6 +57,7 @@ function fixture(
     canReadHistory?: (computerId: string, runtimeType: string) => boolean;
     contextWindow?: () => number | undefined;
     inputSequence?: string;
+    runsPerExtraction?: number;
   } = {},
 ) {
   const clock = { now: 0 };
@@ -167,6 +170,9 @@ function fixture(
     now: () => clock.now,
     ...(options.canReadHistory
       ? { canReadHistory: options.canReadHistory }
+      : {}),
+    ...(options.runsPerExtraction !== undefined
+      ? { runsPerExtraction: options.runsPerExtraction }
       : {}),
     memory,
     modelCall,
@@ -356,17 +362,19 @@ describe("Agent memory lifecycle", () => {
     }
   });
 
-  it("waits for five succeeded Runs before reading new history", async () => {
+  it("waits for fifty succeeded Runs before reading new history", async () => {
+    expect(RUNS_PER_EXTRACTION).toBe(50);
     const f = fixture();
     try {
-      for (let run = 0; run < 4; run += 1) await f.coordinator.recordRun("A");
-      // Input alone wakes a scan, which reads no history before the fifth Run.
+      for (let run = 0; run < RUNS_PER_EXTRACTION - 1; run += 1)
+        await f.coordinator.recordRun("A");
+      // Input alone wakes a scan, which reads no history before the fiftieth Run.
       f.receiveInput();
       await f.coordinator.reconcile();
       expect(f.host.inspectDebugContextHistory).not.toHaveBeenCalled();
       expect(f.respond).not.toHaveBeenCalled();
       await f.coordinator.recordRun("A");
-      // The fifth Run extracts; its candidates wait for consolidation.
+      // The fiftieth Run extracts; its candidates wait for consolidation.
       expect(f.stages()).toEqual(["extract"]);
       expect(f.documents.get("A")!.memory).toBe("");
       expect(Object.values(f.documents.get("A")!.sessions)).toMatchObject([
@@ -375,7 +383,8 @@ describe("Agent memory lifecycle", () => {
       // A completed pass starts the count again.
       const inspected = vi.mocked(f.host.inspectDebugContextHistory).mock.calls
         .length;
-      for (let run = 0; run < 4; run += 1) await f.coordinator.recordRun("A");
+      for (let run = 0; run < RUNS_PER_EXTRACTION - 1; run += 1)
+        await f.coordinator.recordRun("A");
       f.receiveInput();
       await f.coordinator.reconcile();
       expect(f.host.inspectDebugContextHistory).toHaveBeenCalledTimes(
@@ -386,11 +395,59 @@ describe("Agent memory lifecycle", () => {
     }
   });
 
+  it("supports LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION env override and ignores invalid values", async () => {
+    expect(resolveRunsPerExtraction({})).toBe(50);
+    expect(
+      resolveRunsPerExtraction({
+        LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION: "1",
+      }),
+    ).toBe(1);
+    expect(
+      resolveRunsPerExtraction({
+        LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION: "  7  ",
+      }),
+    ).toBe(7);
+    for (const invalid of ["", "   ", "0", "-1", "-50", "abc", "2.5", "1e2"]) {
+      expect(
+        resolveRunsPerExtraction({
+          LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION: invalid,
+        }),
+      ).toBe(50);
+    }
+
+    vi.stubEnv("LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION", "3");
+    const overridden = fixture();
+    try {
+      await overridden.coordinator.recordRun("A");
+      await overridden.coordinator.recordRun("A");
+      expect(overridden.stages()).toEqual([]);
+      await overridden.coordinator.recordRun("A");
+      expect(overridden.stages()).toEqual(["extract"]);
+    } finally {
+      vi.unstubAllEnvs();
+      await overridden.coordinator.close();
+    }
+
+    vi.stubEnv("LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION", "0");
+    const fallback = fixture();
+    try {
+      for (let run = 0; run < RUNS_PER_EXTRACTION - 1; run += 1)
+        await fallback.coordinator.recordRun("A");
+      expect(fallback.stages()).toEqual([]);
+      await fallback.coordinator.recordRun("A");
+      expect(fallback.stages()).toEqual(["extract"]);
+    } finally {
+      vi.unstubAllEnvs();
+      await fallback.coordinator.close();
+    }
+  });
+
   it("consolidates waiting candidates once the Agent has been idle for six hours", async () => {
     const f = fixture();
     const hour = 60 * 60_000;
     try {
-      for (let run = 0; run < 5; run += 1) await f.coordinator.recordRun("A");
+      for (let run = 0; run < RUNS_PER_EXTRACTION; run += 1)
+        await f.coordinator.recordRun("A");
       expect(f.stages()).toEqual(["extract"]);
       f.advance(5 * hour);
       // Another Run starts the idle period again.
@@ -572,7 +629,8 @@ describe("Agent memory lifecycle", () => {
           category: "message",
           nativeRecord: { role: "user", text: `turn ${pass}` },
         });
-        for (let run = 0; run < 5; run += 1) await f.coordinator.recordRun("A");
+        for (let run = 0; run < RUNS_PER_EXTRACTION; run += 1)
+          await f.coordinator.recordRun("A");
       }
       expect(f.stages()).toEqual([
         "extract",
@@ -601,16 +659,16 @@ describe("Agent memory lifecycle", () => {
     });
     try {
       const passes: Promise<void>[] = [];
-      for (let run = 0; run < 5; run += 1)
+      for (let run = 0; run < RUNS_PER_EXTRACTION; run += 1)
         passes.push(f.coordinator.recordRun("A"));
       await vi.waitFor(() => expect(f.respond).toHaveBeenCalledTimes(1));
-      for (let run = 0; run < 5; run += 1)
+      for (let run = 0; run < RUNS_PER_EXTRACTION; run += 1)
         passes.push(f.coordinator.recordRun("A"));
       release();
       await Promise.all(passes);
       const inspected = vi.mocked(f.host.inspectDebugContextHistory).mock.calls
         .length;
-      // Five Runs are still counted, so even an unchanged scan reads history.
+      // Fifty Runs are still counted, so even an unchanged scan reads history.
       await f.coordinator.reconcile();
       expect(f.host.inspectDebugContextHistory).toHaveBeenCalledTimes(
         inspected + 1,
@@ -667,7 +725,8 @@ describe("Agent memory lifecycle", () => {
       expect(Object.values(f.documents.get("A")!.cursors)).toEqual([
         { thread_id: "thread", through: 79 },
       ]);
-      for (let run = 0; run < 5; run += 1) await f.coordinator.recordRun("A");
+      for (let run = 0; run < RUNS_PER_EXTRACTION; run += 1)
+        await f.coordinator.recordRun("A");
       expect(f.respond.mock.calls.at(-1)![0].input).toContain("lantern-999");
     } finally {
       await f.coordinator.close();
@@ -719,13 +778,15 @@ describe("Agent memory lifecycle", () => {
       records: [],
     } as never);
     try {
-      for (let run = 0; run < 5; run += 1) await f.coordinator.recordRun("A");
+      for (let run = 0; run < RUNS_PER_EXTRACTION; run += 1)
+        await f.coordinator.recordRun("A");
       expect(f.host.inspectDebugContextHistory).toHaveBeenCalledTimes(1);
       // New input alone does not read it again.
       f.receiveInput();
       await f.coordinator.reconcile();
       expect(f.host.inspectDebugContextHistory).toHaveBeenCalledTimes(1);
-      for (let run = 0; run < 5; run += 1) await f.coordinator.recordRun("A");
+      for (let run = 0; run < RUNS_PER_EXTRACTION; run += 1)
+        await f.coordinator.recordRun("A");
       expect(f.host.inspectDebugContextHistory).toHaveBeenCalledTimes(2);
     } finally {
       await f.coordinator.close();

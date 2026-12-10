@@ -33,7 +33,26 @@ const STAGE_TIMEOUT_MS = { extract: 5 * 60_000, consolidate: 10 * 60_000 };
 const MAX_STAGE_ATTEMPTS = 3;
 // Extraction shares the model with the conversation it reads, so it waits
 // for this many succeeded Meta Runs instead of following every one.
-const RUNS_PER_EXTRACTION = 5;
+export const RUNS_PER_EXTRACTION = 50;
+
+/**
+ * Resolves how many succeeded Meta Runs trigger a memory extraction pass from
+ * `LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION`, falling back to
+ * `RUNS_PER_EXTRACTION` when unset or invalid (`< 1` or non-integer).
+ */
+export function resolveRunsPerExtraction(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env.LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return RUNS_PER_EXTRACTION;
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return RUNS_PER_EXTRACTION;
+  }
+  return parsed;
+}
 // Consolidation sends the whole memory to the model. As in Codex, it waits until the
 // Agent has had no succeeded Run for this long. Every consolidation needs a
 // later Run to become due again, so this also spaces consolidations apart.
@@ -529,6 +548,7 @@ export class AgentMemoryCoordinator {
   // When an Agent with unconsolidated work last finished a succeeded Run.
   readonly #lastRunAt = new Map<string, number>();
   readonly #timer: ReturnType<typeof setInterval>;
+  readonly #runsPerExtraction: number;
   constructor(
     private readonly options: {
       host: AgentMemoryHost;
@@ -545,8 +565,20 @@ export class AgentMemoryCoordinator {
         runtimeType: "codex" | "claude" | "pi" | "antigravity",
       ) => boolean;
       now?: () => number;
+      /**
+       * Optional override for succeeded Meta Runs per extraction pass; falls
+       * back to `LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION` or
+       * `RUNS_PER_EXTRACTION`.
+       */
+      runsPerExtraction?: number;
     },
   ) {
+    this.#runsPerExtraction =
+      options.runsPerExtraction !== undefined &&
+      Number.isSafeInteger(options.runsPerExtraction) &&
+      options.runsPerExtraction >= 1
+        ? options.runsPerExtraction
+        : resolveRunsPerExtraction();
     // Run terminals (recordRun) and compaction starts (wake) arrive through
     // the Context feature ports; no self-managed subscription here.
     this.#timer = setInterval(() => {
@@ -604,7 +636,7 @@ export class AgentMemoryCoordinator {
   }
 
   #extractionDue(agentId: string): boolean {
-    return (this.#runs.get(agentId) ?? 0) >= RUNS_PER_EXTRACTION;
+    return (this.#runs.get(agentId) ?? 0) >= this.#runsPerExtraction;
   }
 
   #consolidationDue(agentId: string): boolean {
@@ -626,7 +658,7 @@ export class AgentMemoryCoordinator {
     const mode: PassMode =
       force || this.#consolidationDue(agentId)
         ? "consolidate"
-        : runs >= RUNS_PER_EXTRACTION
+        : runs >= this.#runsPerExtraction
           ? "extract"
           : "resume";
     const work = this.#advance(agentId, mode)
