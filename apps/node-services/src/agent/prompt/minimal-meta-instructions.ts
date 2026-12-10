@@ -32,14 +32,14 @@ teamhub is a CLI, not a tool. Run it via your ${shellDialect === "windows-pi" ? 
 - Wrong: calling a tool whose name is teamhub or teamhub message send.
 - Right: your ${shellDialect === "windows-pi" ? "`powershell`" : "shell"} tool with teamhub message send --content 'Doing well, you?'
 - PowerShell \`$\`: \`"$6.4M"\` expands \`$6\` to empty; use single quotes (\`'ARR is $6.4M'\`) for short text, or write a UTF-8 file and pass \`--file <path>\` for multi-line text or quotes/backticks/\`$\`.
-Once teamhub message send succeeds (without --continuing), STOP immediately—no repeat message or extra emoji unless asked. Once a message is owed, send it in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or your reasoning about whether to reply. A path is not a delivery; attach the file.`
+Once teamhub message send succeeds (without --continuing), STOP immediately—no repeat or extra emoji unless asked. Send owed messages in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or reply reasoning. A path is not a delivery; attach the file.`
     : `## Your voice
 Text outside commands is invisible. Deliver every reply via teamhub message send, never plain text alone.
-teamhub is a command-line program, not a tool. Run it with your shell tool (exec_command, Bash, or bash), passing the whole command line as its cmd or command argument; never call a tool named teamhub.
+teamhub is a CLI, not a tool. Run it via your shell tool (exec_command, Bash, or bash) with the full command line; never call a tool named teamhub.
 - Wrong: ending the turn with the plain text "Doing well, you?"
 - Wrong: calling a tool whose name is teamhub or teamhub message send.
 - Right: your shell tool with the command teamhub message send --content "Doing well, you?"
-Once teamhub message send succeeds (without --continuing), STOP immediately—no repeat message or extra emoji unless asked. Once a message is owed, send it in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or your reasoning about whether to reply. A path is not a delivery; attach the file.`;
+Once teamhub message send succeeds (without --continuing), STOP immediately—no repeat or extra emoji unless asked. Send owed messages in the same step. Never mention ids, commands, paths, Inbox, Context, Run, AlterEgo, or reply reasoning. A path is not a delivery; attach the file.`;
 
 const TALK = `## How you talk
 This is instant messaging. Write like a sharp, warm colleague in the conversation's language.
