@@ -63,4 +63,44 @@ describe("Another Me bootstrap features", () => {
     expect(harness.options?.proactive).toBeDefined();
     expect(harness.options?.replyRhythm).toEqual({});
   });
+
+  it("omits agentMemoryMaintenance when LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE=1", async () => {
+    const fakeModelCall = {
+      call: vi.fn(),
+      text: vi.fn(),
+      close: vi.fn(async () => undefined),
+    } as never;
+    const prev = process.env.LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE;
+    try {
+      delete process.env.LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE;
+      application = await bootstrapAgentManager({
+        contextHostRoot: path.join(root, "context-host-on"),
+        roomBaseUrl: "http://teamhub.invalid",
+        serviceToken: "test-token",
+        inboundServiceToken: "test-token",
+        runtimeStateClient: createTeamHubRuntimeStateClientFake(),
+        modelCall: fakeModelCall,
+      });
+      expect(harness.options?.agentMemoryMaintenance).toBeDefined();
+      await application.close();
+      application = undefined;
+
+      process.env.LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE = "1";
+      application = await bootstrapAgentManager({
+        contextHostRoot: path.join(root, "context-host-off"),
+        roomBaseUrl: "http://teamhub.invalid",
+        serviceToken: "test-token",
+        inboundServiceToken: "test-token",
+        runtimeStateClient: createTeamHubRuntimeStateClientFake(),
+        modelCall: fakeModelCall,
+      });
+      expect(harness.options?.agentMemoryMaintenance).toBeUndefined();
+    } finally {
+      if (prev === undefined) {
+        delete process.env.LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE;
+      } else {
+        process.env.LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE = prev;
+      }
+    }
+  });
 });
