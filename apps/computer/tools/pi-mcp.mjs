@@ -1,7 +1,15 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync, lstatSync } from "node:fs";
-import { isAbsolute, win32 } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { isAbsolute, join, resolve, sep, win32 } from "node:path";
 import {
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
@@ -39,6 +47,12 @@ delete process.env.LINGER_PI_STRATA_PIN;
 // so child shells never inherit internal control variables.
 const uiFeaturesEnvRaw = process.env.LINGER_PI_UI_FEATURES;
 delete process.env.LINGER_PI_UI_FEATURES;
+// Per-text-part tool-output budget the Daemon sets only for managed local
+// models; consumed at load so child shells never inherit it.
+const toolOutputMaxChars = parseToolOutputMaxChars(
+  process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS,
+);
+delete process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS;
 
 const UI_FEATURE_KEYS = [
   "guide_v2",
@@ -3275,6 +3289,148 @@ export function registerThinkingBudgetGears(pi, opts = {}) {
   });
 }
 
+// Parses LINGER_PI_TOOL_OUTPUT_MAX_CHARS. Anything but a decimal integer in
+// 1..1_000_000 returns 0, which disables the budget.
+export function parseToolOutputMaxChars(raw) {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return 0;
+  const n = Number(raw);
+  return n >= 1 && n <= 1_000_000 ? n : 0;
+}
+
+const TOOL_OUTPUT_DIR_PARTS = ["playground", ".tool-output"];
+
+// Refuses a spill directory that is a symlink or not a directory, so a
+// redirected playground cannot pull the write outside the workspace.
+function assertRealToolOutputDirs(root) {
+  let dir = root;
+  for (const part of TOOL_OUTPUT_DIR_PARTS) {
+    dir = join(dir, part);
+    let info;
+    try {
+      info = lstatSync(dir);
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error(`${dir} is not a real directory`);
+    }
+  }
+}
+
+// Writes a tool output under playground/.tool-output named by its content
+// hash, so identical output reuses one file. Returns the workspace-relative
+// path shown to the model. The temp file plus rename keeps a reader from ever
+// seeing a partial file. Throws when the spill directory is not a real
+// directory; the caller then omits the path from its note.
+export function writeToolOutputFile(text, root = process.cwd()) {
+  const name = createHash("sha256").update(text).digest("hex").slice(0, 16);
+  assertRealToolOutputDirs(root);
+  const dir = join(root, ...TOOL_OUTPUT_DIR_PARTS);
+  const file = join(dir, `${name}.txt`);
+  if (!existsSync(file)) {
+    mkdirSync(dir, { recursive: true });
+    const tmp = `${file}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmp, text, { flag: "wx", mode: 0o600 });
+      renameSync(tmp, file);
+    } catch (error) {
+      rmSync(tmp, { force: true });
+      throw error;
+    }
+  }
+  return `playground/.tool-output/${name}.txt`;
+}
+
+function isTextPart(part) {
+  return (
+    isPlainRecord(part) && part.type === "text" && typeof part.text === "string"
+  );
+}
+
+// The largest per-part cap C with sum(min(length, C)) <= maxChars. Short parts
+// stay whole and only the longest parts are cut, so the kept text fits the
+// total budget.
+function partCharCap(lengths, maxChars) {
+  const sorted = [...lengths].sort((a, b) => a - b);
+  let remaining = maxChars;
+  for (let i = 0; i < sorted.length; i++) {
+    const share = Math.floor(remaining / (sorted.length - i));
+    if (sorted[i] > share) return share;
+    remaining -= sorted[i];
+  }
+  return maxChars;
+}
+
+// Limits the total text across all text parts to maxChars. Each part longer
+// than the shared cap keeps its head and tail (75/25) and drops the middle.
+// writeFullText returns the path to cite, or a falsy value or a throw when the
+// full text could not be saved; the note then omits the path. Each cut part
+// gets its own note, which sits outside the budget. Returns undefined when the
+// total fits, so Pi keeps the original result.
+export function budgetToolResultContent(content, maxChars, writeFullText) {
+  if (!Array.isArray(content)) return undefined;
+  const lengths = content.filter(isTextPart).map((part) => part.text.length);
+  const total = lengths.reduce((sum, length) => sum + length, 0);
+  if (total <= maxChars) return undefined;
+  const cap = partCharCap(lengths, maxChars);
+  const headChars = Math.floor(cap * 0.75);
+  const tailChars = cap - headChars;
+  return content.map((part) => {
+    if (!isTextPart(part) || part.text.length <= cap) return part;
+    const text = part.text;
+    // safe slices keep a surrogate pair whole at both cuts.
+    const head = safeSlicePrefix(text, headChars);
+    const tail = safeSliceSuffix(text, tailChars);
+    const omitted = text.length - head.length - tail.length;
+    let location;
+    try {
+      location = writeFullText(text);
+    } catch {
+      location = null;
+    }
+    // The saved file is itself a tool result, so it must be read in pieces
+    // with offset and limit; a plain read of it would be budgeted again.
+    const note = location
+      ? `[${omitted} characters omitted; full output saved to ${location}, read it in pieces with the read tool's offset and limit]`
+      : `[${omitted} characters omitted]`;
+    return {
+      ...part,
+      text: `${head}\n…${note}…\n${tail}`,
+    };
+  });
+}
+
+// A read of a spilled output is already capped by Pi's read (about 50KB and
+// 2000 lines). Budgeting it again would spill the same line under the same
+// hash, so the middle of a long line could never be read.
+function isToolOutputRead(event, root) {
+  if (event?.toolName !== "read") return false;
+  const target = event.input?.path;
+  if (typeof target !== "string" || target === "") return false;
+  const spillDir = resolve(root, ...TOOL_OUTPUT_DIR_PARTS);
+  return resolve(root, target).startsWith(spillDir + sep);
+}
+
+// Applies the budget after the failure-loop patch, so the note it adds is
+// budgeted too. Never throws: an unexpected error returns the patch unchanged.
+export function budgetToolResultPatch(event, patch, root = process.cwd()) {
+  if (toolOutputMaxChars === 0) return patch;
+  try {
+    if (isToolOutputRead(event, root)) return patch;
+    const content = patch?.content ?? event.content;
+    const budgeted = budgetToolResultContent(
+      content,
+      toolOutputMaxChars,
+      (text) => writeToolOutputFile(text, root),
+    );
+    if (!budgeted) return patch;
+    return { ...patch, content: budgeted };
+  } catch {
+    return patch;
+  }
+}
+
 // The Daemon loads this extension for every Pi Run to enforce bash pipefail,
 // the shell-text-hook check (POSIX bash and Windows PowerShell), the
 // consecutive shell failure loop guard, permission review, managed MCP
@@ -3318,7 +3474,9 @@ export default async function managedExtension(pi) {
     enablePipefail(event);
     return undefined;
   });
-  pi.on("tool_result", (event) => failureLoop.onToolResult(event));
+  pi.on("tool_result", (event) =>
+    budgetToolResultPatch(event, failureLoop.onToolResult(event)),
+  );
   if (process.env.LINGER_PI_MANAGED_MCP_CONFIG) {
     if (
       typeof createToolSearchExtension === "function" &&

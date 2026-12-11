@@ -146,6 +146,11 @@ func piFake(mode string, args []string) int {
 		_ = os.WriteFile(path+".node_path", []byte(os.Getenv(piNodePathKey)), 0o600)
 		_ = os.WriteFile(path+".shell_text_hook", []byte(os.Getenv(piShellTextHookEnvKey)), 0o600)
 		_ = os.WriteFile(path+".git_bash_path", []byte(os.Getenv(piGitBashPathEnvKey)), 0o600)
+		toolOutputMax, ok := os.LookupEnv(piToolOutputMaxCharsEnvKey)
+		if !ok {
+			toolOutputMax = "<unset>"
+		}
+		_ = os.WriteFile(path+".tool_output_max_chars", []byte(toolOutputMax), 0o600)
 	}
 	reader := bufio.NewReader(os.Stdin)
 	for {

@@ -4,10 +4,12 @@ import {
   constants as fsConstants,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -8953,3 +8955,312 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
     });
   }
 }, 60_000);
+
+interface ToolOutputModule {
+  parseToolOutputMaxChars: (raw: unknown) => number;
+  writeToolOutputFile: (text: string, root: string) => string;
+  budgetToolResultContent: (
+    content: unknown,
+    maxChars: number,
+    writeFullText: (text: string) => string | null | undefined,
+  ) => Array<Record<string, unknown>> | undefined;
+  budgetToolResultPatch: (
+    event: unknown,
+    patch: unknown,
+    root: string,
+  ) => { content: Array<Record<string, unknown>> } | undefined;
+  default: (pi: {
+    on: (event: string, handler: (event: unknown) => unknown) => void;
+  }) => Promise<void>;
+}
+
+it("budgets large tool text to head and tail with a path note, parsing the env value strictly", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const mod = (await import(entry)) as ToolOutputModule;
+
+  for (const raw of [
+    undefined,
+    "",
+    "0",
+    "-1",
+    "1e3",
+    "12abc",
+    "1000001",
+    " 40",
+  ]) {
+    expect(mod.parseToolOutputMaxChars(raw)).toBe(0);
+  }
+  expect(mod.parseToolOutputMaxChars("4000")).toBe(4000);
+  expect(mod.parseToolOutputMaxChars("1000000")).toBe(1_000_000);
+
+  const under = [{ type: "text", text: "x".repeat(4000) }];
+  expect(
+    mod.budgetToolResultContent(under, 4000, () => {
+      throw new Error("must not write under budget");
+    }),
+  ).toBeUndefined();
+
+  const text = `${"a".repeat(3000)}${"m".repeat(2000)}${"z".repeat(1000)}`;
+  const written: string[] = [];
+  const out = mod.budgetToolResultContent(
+    [{ type: "text", text }],
+    4000,
+    (full) => {
+      written.push(full);
+      return "playground/.tool-output/0123456789abcdef.txt";
+    },
+  );
+  expect(written).toEqual([text]);
+  const replaced = String(out?.[0]?.text);
+  expect(replaced).toBe(
+    `${"a".repeat(3000)}\n…[2000 characters omitted; full output saved to playground/.tool-output/0123456789abcdef.txt, read it in pieces with the read tool's offset and limit]…\n${"z".repeat(1000)}`,
+  );
+  expect(out?.[0]?.type).toBe("text");
+});
+
+it("keeps non-text parts, leaves short parts whole, and drops the path note when the write fails", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const mod = (await import(entry)) as ToolOutputModule;
+  const image = {
+    type: "image",
+    data: "b".repeat(9000),
+    mimeType: "image/png",
+  };
+  const longA = "p".repeat(5000);
+  const longB = "q".repeat(5000);
+  const out = mod.budgetToolResultContent(
+    [
+      image,
+      { type: "text", text: "short" },
+      { type: "text", text: longA },
+      { type: "text", text: longB },
+    ],
+    4000,
+    () => null,
+  );
+  expect(out?.[0]).toEqual(image);
+  expect(out?.[1]).toEqual({ type: "text", text: "short" });
+  // Total 10,005 over 4,000: the short part stays whole, so each long part
+  // keeps a cap of 1,997 (head 1,497 and tail 500).
+  for (const part of [out?.[2], out?.[3]]) {
+    const text = String(part?.text);
+    expect(
+      text.startsWith("p".repeat(1497)) || text.startsWith("q".repeat(1497)),
+    ).toBe(true);
+    expect(text).toContain("[3003 characters omitted]");
+    expect(text).not.toContain("playground");
+  }
+  const failed = String(
+    mod.budgetToolResultContent([{ type: "text", text: longA }], 4000, () => {
+      throw new Error("disk full");
+    })?.[0]?.text,
+  );
+  expect(failed).toContain("[1000 characters omitted]");
+  expect(failed).not.toContain("playground");
+});
+
+it("budgets a single 9,000-character base64 line from a tool result", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const mod = (await import(entry)) as ToolOutputModule;
+  const base64 = "QUJD".repeat(2250);
+  const out = mod.budgetToolResultContent(
+    [{ type: "text", text: base64 }],
+    4000,
+    () => "playground/.tool-output/aaaaaaaaaaaaaaaa.txt",
+  );
+  const text = String(out?.[0]?.text);
+  expect(text.startsWith(base64.slice(0, 3000))).toBe(true);
+  expect(text.endsWith(base64.slice(base64.length - 1000))).toBe(true);
+  expect(text).toContain(
+    "[5000 characters omitted; full output saved to playground/.tool-output/aaaaaaaaaaaaaaaa.txt, read it in pieces with the read tool's offset and limit]",
+  );
+});
+
+it("saves identical over-budget output once under a content-addressed name", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const mod = (await import(entry)) as ToolOutputModule;
+  const root = await mkdtemp(path.join(tmpdir(), "linger-tool-output-"));
+  try {
+    const text = "full output ".repeat(1000);
+    const first = mod.writeToolOutputFile(text, root);
+    const second = mod.writeToolOutputFile(text, root);
+    expect(second).toBe(first);
+    expect(first).toMatch(/^playground\/\.tool-output\/[0-9a-f]{16}\.txt$/);
+    const files = await readdir(path.join(root, "playground", ".tool-output"));
+    expect(files).toEqual([path.basename(first)]);
+    expect(await readFile(path.join(root, first), "utf8")).toBe(text);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("returns no patch for an under-budget tool result through the extension handler", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const saved = process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS;
+  process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS = "4000";
+  // A query string gives a fresh module instance that reads the env at load.
+  const mod = (await import(
+    `${entry}?tool-output-budget=on`
+  )) as ToolOutputModule & {
+    default: (pi: {
+      on: (event: string, handler: (event: unknown) => unknown) => void;
+    }) => Promise<void>;
+  };
+  if (saved === undefined) delete process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS;
+  else process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS = saved;
+  let toolResult: ((event: unknown) => unknown) | undefined;
+  await mod.default({
+    on: (name, handler) => {
+      if (name === "tool_result") toolResult = handler;
+    },
+  });
+  // Under budget: no patch, so Pi keeps the original result.
+  expect(
+    toolResult?.({
+      toolName: "bash",
+      input: {},
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+    }),
+  ).toBeUndefined();
+});
+
+it("never splits a surrogate pair at the head or tail cut of a budgeted tool result", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const mod = (await import(entry)) as ToolOutputModule;
+  // Head cut at 75% of 100 is index 75; put an emoji (two UTF-16 units) across it.
+  const head = `${"a".repeat(74)}\u{1F600}${"b".repeat(60)}`;
+  const text = `${head}${"c".repeat(200)}\u{1F601}${"d".repeat(24)}`;
+  const out = mod.budgetToolResultContent(
+    [{ type: "text", text }],
+    100,
+    () => "playground/.tool-output/x.txt",
+  );
+  const replaced = String(out?.[0]?.text);
+  const [kept] = replaced.split("\n…[");
+  for (const part of replaced.split(/\n|\]/u)) {
+    for (let i = 0; i < part.length; i++) {
+      const code = part.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        expect(part.charCodeAt(i + 1)).toBeGreaterThanOrEqual(0xdc00);
+      }
+    }
+  }
+  expect(kept.endsWith("\u{1F600}")).toBe(false);
+  expect(replaced.includes("\u{1F600}") || kept.length < 75).toBe(true);
+});
+
+async function loadBudgetEnabledToolOutputModule(): Promise<ToolOutputModule> {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const saved = process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS;
+  process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS = "4000";
+  // A query string gives a fresh module instance that reads the env at load.
+  const mod = (await import(
+    `${entry}?tool-output-budget=enabled`
+  )) as ToolOutputModule;
+  if (saved === undefined) delete process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS;
+  else process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS = saved;
+  return mod;
+}
+
+it("limits the total text across parts, not each part alone", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const mod = (await import(entry)) as ToolOutputModule;
+  const parts = "abcdefghij".split("").map((letter) => ({
+    type: "text",
+    text: letter.repeat(1000),
+  }));
+  const out = mod.budgetToolResultContent(parts, 4000, () => null);
+  expect(out).toHaveLength(10);
+  let kept = 0;
+  out?.forEach((part, index) => {
+    const letter = "abcdefghij"[index];
+    // Ten equal parts share a cap of 400: head 300, tail 100.
+    expect(part.text).toBe(
+      `${letter.repeat(300)}\n…[600 characters omitted]…\n${letter.repeat(100)}`,
+    );
+    kept += 400;
+  });
+  expect(kept).toBeLessThanOrEqual(4000);
+});
+
+it("exempts a read of a spilled output from the budget and budgets other reads", async () => {
+  const mod = await loadBudgetEnabledToolOutputModule();
+  const root = await mkdtemp(path.join(tmpdir(), "linger-tool-output-read-"));
+  try {
+    const long = [{ type: "text", text: "L".repeat(9000) }];
+    const spilled = {
+      toolName: "read",
+      input: { path: "playground/.tool-output/0123456789abcdef.txt" },
+      content: long,
+      isError: false,
+    };
+    expect(mod.budgetToolResultPatch(spilled, undefined, root)).toBeUndefined();
+    const absolute = {
+      ...spilled,
+      input: {
+        path: path.join(root, "playground", ".tool-output", "x.txt"),
+      },
+    };
+    expect(
+      mod.budgetToolResultPatch(absolute, undefined, root),
+    ).toBeUndefined();
+
+    const other = { ...spilled, input: { path: "playground/notes.txt" } };
+    const patched = mod.budgetToolResultPatch(other, undefined, root);
+    const text = String(patched?.content[0]?.text);
+    expect(text).toContain("[5000 characters omitted;");
+    expect(text.length).toBeLessThan(4200);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("skips the spill when the spill directory or playground is a symlink, writing nothing outside the root", async () => {
+  const mod = await loadBudgetEnabledToolOutputModule();
+  const base = await mkdtemp(path.join(tmpdir(), "linger-tool-output-link-"));
+  try {
+    const outside = path.join(base, "outside");
+    await mkdir(outside);
+    for (const link of [
+      path.join("playground", ".tool-output"),
+      "playground",
+    ]) {
+      const root = await mkdtemp(path.join(base, "workspace-"));
+      if (link === "playground") {
+        await symlink(outside, path.join(root, "playground"));
+      } else {
+        await mkdir(path.join(root, "playground"));
+        await symlink(outside, path.join(root, link));
+      }
+      expect(() => mod.writeToolOutputFile("x".repeat(5000), root)).toThrow();
+      const out = mod.budgetToolResultContent(
+        [{ type: "text", text: "y".repeat(5000) }],
+        4000,
+        (text) => mod.writeToolOutputFile(text, root),
+      );
+      const text = String(out?.[0]?.text);
+      expect(text).toContain("[1000 characters omitted]");
+      expect(text).not.toContain("playground");
+      expect(await readdir(outside)).toEqual([]);
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+it("writes spilled output with mode 0600 and leaves no temp file behind", async () => {
+  const mod = (await import(
+    new URL("../tools/pi-mcp.mjs", import.meta.url).href
+  )) as ToolOutputModule;
+  const root = await mkdtemp(path.join(tmpdir(), "linger-tool-output-mode-"));
+  try {
+    const location = mod.writeToolOutputFile("private output", root);
+    const info = await stat(path.join(root, location));
+    expect(info.mode & 0o777).toBe(0o600);
+    const dir = path.join(root, "playground", ".tool-output");
+    expect(await readdir(dir)).toEqual([path.basename(location)]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

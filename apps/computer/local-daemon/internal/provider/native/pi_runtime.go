@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -320,6 +321,9 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	}
 	if strings.TrimSpace(spec.UIFeaturesJSON) != "" && p.profile.ManagedMCPExtension != "" {
 		env[piUIFeaturesEnvKey] = strings.TrimSpace(spec.UIFeaturesJSON)
+	}
+	if piIsManagedLocalModel(spec) {
+		env[piToolOutputMaxCharsEnvKey] = strconv.Itoa(piLocalToolOutputMaxChars)
 	}
 	if p.profile.RetainProcessTemp != nil {
 		if releaseTemp, err = p.profile.RetainProcessTemp(); err != nil {

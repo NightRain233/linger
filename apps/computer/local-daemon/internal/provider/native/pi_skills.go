@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -28,16 +29,25 @@ const (
 
 const (
 	piSkillFrontmatterReadLimit = 16 * 1024
-	piSkillHintMaxWords         = 7
-	piSkillHintMaxRunes         = 56
+	// piSkillHintMaxRunes caps a skill's inline routing text. The first
+	// sentence of a description is usually the routing text, so a whole
+	// sentence fits; a word cut would make the model misread the skill.
+	piSkillHintMaxRunes = 160
 )
 
-func piMinimalSkillsThreshold(spec RunSpec) int {
+// piIsManagedLocalModel reports whether the run's model is a Linger-managed
+// local model, the models that get the local (64K) minimal-tier thresholds
+// and the local tool-output budget.
+func piIsManagedLocalModel(spec RunSpec) bool {
 	model := strings.TrimSpace(spec.Model)
 	if model == "" || model == piDefaultModel {
 		model = strings.TrimSpace(spec.DefaultModel)
 	}
-	if model == "localmodels-byok" || IsManagedPiModel(model) {
+	return model == "localmodels-byok" || IsManagedPiModel(model)
+}
+
+func piMinimalSkillsThreshold(spec RunSpec) int {
+	if piIsManagedLocalModel(spec) {
 		return piLocalMinimalSkillsMaxContextWindow
 	}
 	return piMinimalSkillsMaxContextWindow
@@ -133,17 +143,49 @@ func piSkillHintFromMarkdown(skillFile string) string {
 	if err := yaml.Unmarshal([]byte(frontmatter), &fm); err != nil {
 		return ""
 	}
-	words := strings.Fields(fm.Description)
-	if len(words) == 0 {
+	description := strings.Join(strings.Fields(fm.Description), " ")
+	if description == "" {
 		return ""
 	}
-	if len(words) > piSkillHintMaxWords {
-		words = words[:piSkillHintMaxWords]
-	}
-	hint := strings.Join(words, " ")
-	runes := []rune(hint)
+	runes := []rune(piFirstSentence(description))
 	if len(runes) > piSkillHintMaxRunes {
-		hint = string(runes[:piSkillHintMaxRunes])
+		capped := runes[:piSkillHintMaxRunes]
+		// Cut at the last whitespace inside the cap so no word is split; a
+		// single unbroken token has no boundary and is hard-cut.
+		for i := len(capped) - 1; i > 0; i-- {
+			if unicode.IsSpace(capped[i]) {
+				capped = capped[:i]
+				break
+			}
+		}
+		runes = capped
 	}
-	return strings.TrimRight(hint, " \t\r\n.,;:-–—")
+	return strings.TrimRight(string(runes), " \t\r\n.,;:-–—")
+}
+
+// piFirstSentence returns text up to its first sentence end: a '.', '!' or
+// '?' followed by whitespace, then an uppercase letter, a digit, or the end of
+// text. Requiring the next word to start a sentence keeps abbreviations such as
+// "e.g. docs" inside the sentence. The ASCII terminators keep the byte index
+// valid for slicing.
+func piFirstSentence(text string) string {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '.', '!', '?':
+		default:
+			continue
+		}
+		rest := text[i+1:]
+		trimmed := strings.TrimLeftFunc(rest, unicode.IsSpace)
+		if trimmed == rest && trimmed != "" {
+			continue
+		}
+		if trimmed == "" {
+			return text
+		}
+		if r, _ := utf8.DecodeRuneInString(trimmed); unicode.IsUpper(r) || unicode.IsDigit(r) {
+			return text[:i+1]
+		}
+	}
+	return text
 }

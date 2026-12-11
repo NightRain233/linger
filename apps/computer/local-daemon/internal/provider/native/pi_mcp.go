@@ -20,7 +20,16 @@ const (
 	piGitBashPathEnvKey = "LINGER_PI_GIT_BASH_PATH"
 	// Canonical UI rollout flags consumed once by the managed Pi extension.
 	piUIFeaturesEnvKey = "LINGER_PI_UI_FEATURES"
+	// Per-text-part character budget for tool results, set only for managed
+	// local models; the managed Pi extension reads it once at load.
+	piToolOutputMaxCharsEnvKey = "LINGER_PI_TOOL_OUTPUT_MAX_CHARS"
 )
+
+// piLocalToolOutputMaxChars is a fixed first-step tool-output budget for
+// managed local models. The final formula will combine the context window and
+// measured prefill speed; until then one constant keeps large tool output from
+// filling a small local context.
+const piLocalToolOutputMaxChars = 4000
 
 // piMCPWiring is the managed MCP set prepared for one Pi process. A zero
 // value wires nothing.

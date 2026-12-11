@@ -215,6 +215,19 @@
         "RELAY_PUSH_EXPO_ACCESS_TOKEN",
         "RELAY_PUSH_EXPO_URL"
       ]
+    },
+    "agent-memory": {
+      "owner": "code-default",
+      "description": "Agent memory extraction cadence and the switch that turns off background maintenance. Code defaults apply; the variables are optional operator overrides, so they are not listed in .env.example.",
+      "names": [
+        "LINGER_AGENT_MEMORY_RUNS_PER_EXTRACTION",
+        "LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE"
+      ]
+    },
+    "model-queue": {
+      "owner": "code-default",
+      "description": "Foreground quiet window, in milliseconds, that the model queue holds for constrained local models. The code default applies; the variable is an optional operator override, so it is not listed in .env.example.",
+      "names": ["LINGER_LOCAL_FOREGROUND_QUIET_MS"]
     }
   }
 }

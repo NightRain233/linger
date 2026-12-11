@@ -1621,7 +1621,9 @@ func TestPiMinimalSkillIndexFor16KContextWindow(t *testing.T) {
 			t.Fatalf("all-builtin minimal index missing description for %q:\n%s", name, fullIndex)
 		}
 	}
-	if len(fullIndex) > 1500 {
+	// Full first sentences (up to piSkillHintMaxRunes each) make the all-20
+	// index about 2.5K; the guard bounds that growth.
+	if len(fullIndex) > 2600 {
 		t.Fatalf("all-20 minimal skill index exceeded budget: %d chars\n%s", len(fullIndex), fullIndex)
 	}
 
@@ -1672,15 +1674,11 @@ func TestPiMinimalSkillIndexFor16KContextWindow(t *testing.T) {
 		!strings.Contains(prompt, "accent-notes: Caf\u00e9") {
 		t.Fatalf("missing dynamically parsed skills in minimal index:\n%s", prompt)
 	}
-	for _, line := range strings.Split(prompt, "\n") {
-		if after, ok := strings.CutPrefix(line, "accent-notes: "); ok {
-			if n := utf8.RuneCountInString(after); n != piSkillHintMaxRunes {
-				t.Fatalf("accent-notes hint rune count = %d, want %d (%q)", n, piSkillHintMaxRunes, after)
-			}
-			if strings.Contains(after, "extra") {
-				t.Fatalf("accent-notes hint should truncate before trailing word: %q", after)
-			}
-		}
+	// The description has no sentence end and fits the rune cap, so the hint
+	// keeps all of it, including the trailing word.
+	wantAccent := "accent-notes: Caf\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9 r\u00e9sum\u00e9\u00e9\u00e9\u00e9 na\u00efve\u00e9\u00e9\u00e9 \u00fcber\u00e9\u00e9\u00e9\u00e9 \u00e0\u00e7\u00ea\u00ee\u00f4\u00fb\u00e9\u00e8 \u00eb\u00ef\u00fc\u00f6\u00df\u00e9\u00f1\u00e4\u00e9\u00e9\u00e9 extra"
+	if !strings.Contains(prompt, wantAccent+"\n") {
+		t.Fatalf("accent-notes hint should keep the full description %q:\n%s", wantAccent, prompt)
 	}
 	if strings.Contains(prompt, "custom-audit: >") || strings.Contains(prompt, "collaborate") {
 		t.Fatalf("unexpected folded indicator or unmaterialized skill in minimal index:\n%s", prompt)
@@ -1831,5 +1829,31 @@ func TestPiMinimalSkillIndexHonorsDisableMicroPrefix(t *testing.T) {
 		if got := usesMinimalSkillIndex(spec); got != tc.want {
 			t.Errorf("%s: usesMinimalSkillIndex = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestPiToolOutputBudgetEnvOnlyForManagedLocalModels(t *testing.T) {
+	argv := filepath.Join(t.TempDir(), "argv")
+	h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
+	budget := func(spec RunSpec) string {
+		t.Helper()
+		_, outcome := piCollect(t, h.start(t.Context(), "go", spec))
+		if outcome.Status != statusCompleted {
+			t.Fatalf("run outcome = %+v", outcome)
+		}
+		data, err := os.ReadFile(argv + ".tool_output_max_chars")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if got := budget(RunSpec{Model: "localmodels-byok/Qwen4-35B-A3B"}); got != "4000" {
+		t.Fatalf("%s for managed local model = %q, want 4000", piToolOutputMaxCharsEnvKey, got)
+	}
+	if got := budget(RunSpec{Model: piDefaultModel, DefaultModel: "localmodels-byok/Qwen4-35B-A3B"}); got != "4000" {
+		t.Fatalf("%s for pi-default resolving to a local model = %q, want 4000", piToolOutputMaxCharsEnvKey, got)
+	}
+	if got := budget(RunSpec{Model: piDefaultModel}); got != "<unset>" {
+		t.Fatalf("%s for default cloud model = %q, want unset", piToolOutputMaxCharsEnvKey, got)
 	}
 }
