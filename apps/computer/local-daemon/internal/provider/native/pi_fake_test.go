@@ -39,7 +39,7 @@ func init() {
 		os.Exit(piFakeCatalog())
 	case "invoke-clamp":
 		os.Exit(piFakeInvokeClamp(os.Args[1:]))
-	case "prefix-warmup", "prefix-warmup-cancel", "prefix-warmup-length", "prefix-warmup-error":
+	case "prefix-warmup", "prefix-warmup-cancel", "prefix-warmup-length", "prefix-warmup-error", "prefix-warmup-cached", "prefix-warmup-skipped", "prefix-warmup-clamp", "prefix-warmup-empty-state":
 		os.Exit(piFakePrefixWarmup(mode, os.Args[1:]))
 	case "resident":
 		os.Exit(piResidentFake(os.Args[1:]))
@@ -808,6 +808,7 @@ func piFakePrefixWarmup(mode string, args []string) int {
 	if path := os.Getenv(piFakeArgvEnv); path != "" {
 		_ = os.WriteFile(path, []byte(strings.Join(args, "\n")), 0o600)
 	}
+	var setThinkingLevels []string
 	writeRecord := func(prompt string) {
 		path := os.Getenv(piFakeRecordEnv)
 		if path == "" {
@@ -824,14 +825,17 @@ func piFakePrefixWarmup(mode string, args []string) int {
 				mcpConfigMode = uint32(info.Mode().Perm())
 			}
 		}
+		cwd, _ := os.Getwd()
 		encoded, _ := json.Marshal(map[string]any{
 			"prompt":              prompt,
+			"cwd":                 cwd,
 			"strata_pin":          os.Getenv(piStrataPinEnvKey),
 			"node_path":           os.Getenv(piNodePathKey),
 			"inherited_node_path": os.Getenv(piInheritedNodePathKey),
 			"mcp_config_path":     mcpConfigPath,
 			"mcp_config":          mcpConfig,
 			"mcp_config_mode":     mcpConfigMode,
+			"set_thinking_levels": setThinkingLevels,
 		})
 		_ = os.WriteFile(path, encoded, 0o600)
 	}
@@ -852,18 +856,46 @@ func piFakePrefixWarmup(mode string, args []string) int {
 			ID      string `json:"id"`
 			Type    string `json:"type"`
 			Message string `json:"message"`
+			Level   string `json:"level"`
 		}
 		if json.Unmarshal(line, &command) != nil {
 			return 22
 		}
 		switch command.Type {
 		case "get_state":
+			stateData := map[string]any{
+				"model":         map[string]any{"provider": "localmodels", "id": "test-qwen"},
+				"thinkingLevel": "off",
+			}
+			switch mode {
+			case "prefix-warmup-clamp":
+				stateData = map[string]any{
+					"model": map[string]any{
+						"provider":  "localmodels-byok",
+						"id":        "Qwen4-35B-A3B",
+						"reasoning": true,
+						"thinkingLevelMap": map[string]any{
+							"minimal": nil,
+							"medium":  nil,
+							"xhigh":   "xhigh",
+						},
+					},
+					"thinkingLevel": "medium",
+				}
+			case "prefix-warmup-empty-state":
+				stateData = map[string]any{}
+			}
 			send(map[string]any{
 				"type": "response", "id": command.ID, "command": "get_state", "success": true,
-				"data": map[string]any{
-					"model":         map[string]any{"provider": "localmodels", "id": "test-qwen"},
-					"thinkingLevel": "off",
-				},
+				"data": stateData,
+			})
+		case "set_thinking_level":
+			if mode == "prefix-warmup-empty-state" {
+				return 25
+			}
+			setThinkingLevels = append(setThinkingLevels, command.Level)
+			send(map[string]any{
+				"type": "response", "id": command.ID, "command": "set_thinking_level", "success": true,
 			})
 		case "prompt":
 			writeRecord(command.Message)
@@ -880,11 +912,17 @@ func piFakePrefixWarmup(mode string, args []string) int {
 			}
 			stopReason := "stop"
 			errorMessage := ""
-			if mode == "prefix-warmup-length" {
+			usage := map[string]any{"input": 100, "output": 0, "cacheRead": 0, "cacheWrite": 100}
+			switch mode {
+			case "prefix-warmup-length":
 				stopReason = "length"
-			} else if mode == "prefix-warmup-error" {
+			case "prefix-warmup-error":
 				stopReason = "error"
 				errorMessage = `400: {"type":"exceed_context_size_error","code":400,"message":"prefix exceeds context"}`
+			case "prefix-warmup-cached":
+				usage = map[string]any{"input": 650, "output": 0, "cacheRead": 4652, "cacheWrite": 0}
+			case "prefix-warmup-skipped":
+				usage = map[string]any{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
 			}
 			send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
 			send(map[string]any{"type": "message_end", "message": map[string]any{
@@ -893,7 +931,7 @@ func piFakePrefixWarmup(mode string, args []string) int {
 				"stopReason":   stopReason,
 				"errorMessage": errorMessage,
 				"content":      []any{},
-				"usage":        map[string]any{"input": 100, "output": 0, "cacheRead": 0, "cacheWrite": 100},
+				"usage":        usage,
 			}})
 			send(map[string]any{"type": "agent_end"})
 			send(map[string]any{"type": "agent_settled", "aborted": false})

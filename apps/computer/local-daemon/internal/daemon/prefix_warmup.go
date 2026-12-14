@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -71,6 +72,36 @@ type PrefixWarmupRunner struct {
 	WarmupMCPServers     func(ctx context.Context) (json.RawMessage, func(), error)
 	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error
 	RunWarmupWithEffort  func(ctx context.Context, profile native.Profile, dir, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) error
+	RunWarmupWithResult  func(ctx context.Context, profile native.Profile, opts native.PiPrefixWarmupOptions, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) (int, error)
+}
+
+// RoomPrefixWarmupRequest describes one Layer-2 ephemeral Room system prompt
+// warm-up executed against a local PolyStrata engine.
+type RoomPrefixWarmupRequest struct {
+	Model        string
+	Effort       string
+	Engine       string
+	WorkingDir   string
+	SkillsDir    string
+	SystemPrompt string
+}
+
+func (r *PrefixWarmupRunner) resolveActiveGitBash() (activeGitBashPath string, queryGitBash *bool) {
+	activeGitBashPath = strings.TrimSpace(r.WindowsGitBashPath)
+	if r.WindowsGitBashReport != nil {
+		report := r.WindowsGitBashReport()
+		if report == nil || !*report {
+			activeGitBashPath = ""
+		}
+		if report != nil {
+			enabled := *report && activeGitBashPath != ""
+			queryGitBash = &enabled
+		}
+	} else if activeGitBashPath != "" {
+		enabled := true
+		queryGitBash = &enabled
+	}
+	return activeGitBashPath, queryGitBash
 }
 
 // Warmup fetches the deployment's static prefix bundle and runs one-shot
@@ -96,21 +127,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 		return false, nil
 	}
 
-	activeGitBashPath := strings.TrimSpace(r.WindowsGitBashPath)
-	var queryGitBash *bool
-	if r.WindowsGitBashReport != nil {
-		report := r.WindowsGitBashReport()
-		if report == nil || !*report {
-			activeGitBashPath = ""
-		}
-		if report != nil {
-			enabled := *report && activeGitBashPath != ""
-			queryGitBash = &enabled
-		}
-	} else if activeGitBashPath != "" {
-		enabled := true
-		queryGitBash = &enabled
-	}
+	activeGitBashPath, queryGitBash := r.resolveActiveGitBash()
 	bundle, supported, err := r.staticPrefixes(ctx, contentURL, queryGitBash)
 	if err != nil {
 		return false, err
@@ -241,6 +258,93 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 	}
 	r.PinnedSkills.Commit(target.PiModel, gen, pinnedSkills)
 	return true, nil
+}
+
+// WarmupEphemeralSystemPrompt runs one best-effort, prefill-only Pi warm-up
+// with resident="cache" (and no anchor) so PolyStrata pre-fills the full
+// Room system prompt and tool declarations into its evictable LRU cache.
+// It returns the number of prompt tokens warmed (0 when PolyStrata skipped
+// the warm-up because the engine was busy or preempted).
+func (r *PrefixWarmupRunner) WarmupEphemeralSystemPrompt(ctx context.Context, req RoomPrefixWarmupRequest) (int, error) {
+	if r == nil {
+		return 0, errors.New("prefix warm-up runner is nil")
+	}
+	if strings.TrimSpace(r.ManagedMCPExtension) == "" {
+		return 0, errors.New("ephemeral prefix warm-up requires managed Pi MCP extension")
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		return 0, errors.New("ephemeral prefix warm-up requires a model")
+	}
+	if strings.TrimSpace(req.SystemPrompt) == "" {
+		return 0, errors.New("ephemeral prefix warm-up requires a system prompt")
+	}
+	workingDir := strings.TrimSpace(req.WorkingDir)
+	if workingDir == "" {
+		return 0, errors.New("ephemeral prefix warm-up requires a Room working directory")
+	}
+	if info, err := os.Stat(workingDir); err != nil || !info.IsDir() {
+		return 0, errors.New("ephemeral prefix warm-up working directory is unavailable")
+	}
+	if r.PiInstallation == nil {
+		return 0, errors.New("ephemeral prefix warm-up requires a Pi installation lookup")
+	}
+	install, ok := r.PiInstallation()
+	if !ok || strings.TrimSpace(install.ExecutablePath) == "" {
+		return 0, errors.New("Pi installation is not ready for ephemeral prefix warm-up")
+	}
+
+	activeGitBashPath, _ := r.resolveActiveGitBash()
+	if r.TempBase != "" {
+		if err := os.MkdirAll(r.TempBase, 0o700); err != nil {
+			return 0, fmt.Errorf("create room prefix warm-up temp root: %w", err)
+		}
+	}
+	scratchDir, err := os.MkdirTemp(r.TempBase, "prefix-room-warm-*")
+	if err != nil {
+		return 0, fmt.Errorf("create room prefix warm-up directory: %w", err)
+	}
+	defer os.RemoveAll(scratchDir)
+
+	instructionsPath := filepath.Join(scratchDir, "linger-room-warm.md")
+	if err := os.WriteFile(instructionsPath, []byte(req.SystemPrompt), 0o600); err != nil {
+		return 0, fmt.Errorf("write room prefix warm-up instructions: %w", err)
+	}
+
+	var mcpConfig json.RawMessage
+	if r.WarmupMCPServers != nil {
+		var closeMCP func()
+		mcpConfig, closeMCP, err = r.WarmupMCPServers(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if closeMCP != nil {
+			defer closeMCP()
+		}
+	}
+
+	profile := native.Profile{
+		Program:             install.ExecutablePath,
+		Env:                 install.Environment,
+		Logger:              slog.Default(),
+		ManagedMCPExtension: r.ManagedMCPExtension,
+		WindowsGitBashPath:  activeGitBashPath,
+		LocalEngine:         req.Engine,
+	}
+	pin := native.StrataPinSpec{
+		Name:        "linger-room-warm",
+		PrefillOnly: true,
+		Resident:    "cache",
+	}
+	runWithResult := r.RunWarmupWithResult
+	if runWithResult == nil {
+		runWithResult = native.WarmupPiPrefixWithResult
+	}
+	opts := native.PiPrefixWarmupOptions{
+		ScratchDir: scratchDir,
+		WorkDir:    workingDir,
+		SkillsDir:  strings.TrimSpace(req.SkillsDir),
+	}
+	return runWithResult(ctx, profile, opts, instructionsPath, req.Model, req.Effort, pin, mcpConfig)
 }
 
 // applyPinnedMinimalSkills embeds a model's warmed minimal <skills> block

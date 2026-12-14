@@ -295,3 +295,208 @@ func TestWarmupPiPrefixWithEffortPassesThinkingFlag(t *testing.T) {
 		t.Fatalf("argv = %q, want --thinking off", argv)
 	}
 }
+
+func TestWarmupPiPrefixWithResult(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extPath := filepath.Join(temp, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "room-warm.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static\n\nDynamic room instructions"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pin := StrataPinSpec{
+		Name:        "linger-room-warm",
+		PrefillOnly: true,
+		Resident:    "cache",
+	}
+
+	t.Run("sums_input_and_cache_read_and_omits_anchor", func(t *testing.T) {
+		recordPath := filepath.Join(temp, "record-cached.json")
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:       "prefix-warmup-cached",
+				piFakeRecordEnv: recordPath,
+			},
+		}
+		tokens, err := WarmupPiPrefixWithResult(t.Context(), profile, PiPrefixWarmupOptions{ScratchDir: temp}, instructionsPath, "localmodels/test-qwen", "none", pin, nil)
+		if err != nil {
+			t.Fatalf("WarmupPiPrefixWithResult: %v", err)
+		}
+		if tokens != 5302 {
+			t.Fatalf("promptTokens = %d, want 5302 (650 + 4652)", tokens)
+		}
+		rawRecord, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			StrataPin string `json:"strata_pin"`
+		}
+		if err := json.Unmarshal(rawRecord, &record); err != nil {
+			t.Fatal(err)
+		}
+		var decodedPin map[string]any
+		if err := json.Unmarshal([]byte(record.StrataPin), &decodedPin); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasAnchor := decodedPin["anchor"]; hasAnchor {
+			t.Fatalf("ephemeral strata_pin unexpectedly carried anchor: %s", record.StrataPin)
+		}
+		if decodedPin["name"] != "linger-room-warm" || decodedPin["prefill_only"] != true || decodedPin["resident"] != "cache" {
+			t.Fatalf("unexpected ephemeral strata_pin payload: %#v", decodedPin)
+		}
+	})
+
+	t.Run("returns_zero_when_usage_reports_skipped", func(t *testing.T) {
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv: "prefix-warmup-skipped",
+			},
+		}
+		tokens, err := WarmupPiPrefixWithResult(t.Context(), profile, PiPrefixWarmupOptions{ScratchDir: temp}, instructionsPath, "localmodels/test-qwen", "", pin, nil)
+		if err != nil {
+			t.Fatalf("WarmupPiPrefixWithResult(skipped): %v", err)
+		}
+		if tokens != 0 {
+			t.Fatalf("promptTokens = %d, want 0 when PolyStrata skipped warm-up", tokens)
+		}
+	})
+
+	t.Run("separates_workdir_from_scratchdir_passes_skills_and_clamps_thinking", func(t *testing.T) {
+		scratchDir := filepath.Join(temp, "scratch")
+		workDir := filepath.Join(temp, "room-workspace")
+		skillsDir := filepath.Join(workDir, ".agents", "skills")
+		if err := os.MkdirAll(scratchDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(skillsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		argvPath := filepath.Join(temp, "argv-clamp.txt")
+		recordPath := filepath.Join(temp, "record-clamp.json")
+		mcpConfig := json.RawMessage(`{"mcpServers":{"computer":{"type":"http","url":"http://127.0.0.1:4321/mcp/warmup"}}}`)
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:       "prefix-warmup-clamp",
+				piFakeArgvEnv:   argvPath,
+				piFakeRecordEnv: recordPath,
+			},
+		}
+		opts := PiPrefixWarmupOptions{
+			ScratchDir: scratchDir,
+			WorkDir:    workDir,
+			SkillsDir:  skillsDir,
+		}
+		tokens, err := WarmupPiPrefixWithResult(t.Context(), profile, opts, instructionsPath, "localmodels-byok/Qwen4-35B-A3B", "medium", pin, mcpConfig)
+		if err != nil {
+			t.Fatalf("WarmupPiPrefixWithResult(clamp): %v", err)
+		}
+		if tokens != 100 {
+			t.Fatalf("tokens = %d, want 100", tokens)
+		}
+
+		rawArgv, err := os.ReadFile(argvPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		argv := strings.Split(strings.TrimSpace(string(rawArgv)), "\n")
+		thinkingIdx := slices.Index(argv, "--thinking")
+		skillIdx := slices.Index(argv, "--skill")
+		extIdx := slices.Index(argv, "--extension")
+		if thinkingIdx < 0 || thinkingIdx+1 >= len(argv) || argv[thinkingIdx+1] != "medium" {
+			t.Fatalf("missing --thinking medium in argv %q", argv)
+		}
+		if skillIdx < 0 || skillIdx+1 >= len(argv) || argv[skillIdx+1] != skillsDir {
+			t.Fatalf("missing --skill %s in argv %q", skillsDir, argv)
+		}
+		if !(thinkingIdx < skillIdx && skillIdx < extIdx) {
+			t.Fatalf("expected --skill after --thinking and before --extension in argv %q", argv)
+		}
+
+		rawRecord, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			CWD               string   `json:"cwd"`
+			MCPConfigPath     string   `json:"mcp_config_path"`
+			SetThinkingLevels []string `json:"set_thinking_levels"`
+		}
+		if err := json.Unmarshal(rawRecord, &record); err != nil {
+			t.Fatal(err)
+		}
+		wantCWD, err := filepath.EvalSymlinks(workDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCWD, err := filepath.EvalSymlinks(record.CWD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotCWD != wantCWD {
+			t.Fatalf("Pi cwd = %q, want %q", gotCWD, wantCWD)
+		}
+		wantMCPPath := filepath.Join(scratchDir, piMCPConfigName)
+		if record.MCPConfigPath != wantMCPPath {
+			t.Fatalf("MCP config path = %q, want %q inside scratchDir", record.MCPConfigPath, wantMCPPath)
+		}
+		if _, err := os.Stat(wantMCPPath); !os.IsNotExist(err) {
+			t.Fatalf("expected MCP config %s removed, stat err = %v", wantMCPPath, err)
+		}
+		// Room workspace must remain untouched (only the pre-created .agents directory).
+		entries, err := os.ReadDir(workDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != ".agents" {
+			t.Fatalf("workDir entries = %v, want only pre-existing .agents", entries)
+		}
+		if !slices.Equal(record.SetThinkingLevels, []string{"low"}) {
+			t.Fatalf("set_thinking_level calls = %v, want [low]", record.SetThinkingLevels)
+		}
+	})
+
+	t.Run("skips_apply_thinking_level_when_get_state_omits_model", func(t *testing.T) {
+		recordPath := filepath.Join(temp, "record-empty-state.json")
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:       "prefix-warmup-empty-state",
+				piFakeRecordEnv: recordPath,
+			},
+		}
+		tokens, err := WarmupPiPrefixWithResult(t.Context(), profile, PiPrefixWarmupOptions{ScratchDir: temp}, instructionsPath, "localmodels/test-qwen", "medium", pin, nil)
+		if err != nil {
+			t.Fatalf("WarmupPiPrefixWithResult(empty state): %v", err)
+		}
+		if tokens != 100 {
+			t.Fatalf("tokens = %d, want 100", tokens)
+		}
+		rawRecord, err := os.ReadFile(recordPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record struct {
+			SetThinkingLevels []string `json:"set_thinking_levels"`
+		}
+		if err := json.Unmarshal(rawRecord, &record); err != nil {
+			t.Fatal(err)
+		}
+		if len(record.SetThinkingLevels) != 0 {
+			t.Fatalf("set_thinking_level calls = %v, want none for empty state", record.SetThinkingLevels)
+		}
+	})
+}

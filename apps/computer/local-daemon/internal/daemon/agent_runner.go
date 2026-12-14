@@ -161,6 +161,7 @@ func (d *Daemon) stopAgentOperations(ctx context.Context, agentID, reason string
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
+	d.cancelRoomPrefixWarmupForAgent(agentID)
 	// A parked process of the Agent is a live writer. An unconfirmed stop keeps
 	// the command failing so the Runner is not reported stopped or removed
 	// while it may still write.

@@ -1181,3 +1181,185 @@ func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
 		t.Fatalf("post-fingerprint applyPinnedMinimalSkills failed: SkillsIndexed=%t prompt=%q", wantSpec.SkillsIndexed, wantSpec.SystemPrompt)
 	}
 }
+
+func TestPrefixWarmupRunnerWarmupEphemeralSystemPrompt(t *testing.T) {
+	tempBase := filepath.Join(t.TempDir(), "op-tmp")
+	roomWorkDir := t.TempDir()
+	roomSkillsDir := filepath.Join(roomWorkDir, ".agents", "skills")
+	if err := os.MkdirAll(roomSkillsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const wantPrompt = "Static Layer-1 prefix\n\n<identity>Agent A</identity>\n\n## Current context\nRoom 1\n"
+	wantMCP := json.RawMessage(`{"mcpServers":{"computer":{"type":"http","url":"http://127.0.0.1:4321/mcp/warmup"}}}`)
+
+	var (
+		opens          atomic.Int32
+		closes         atomic.Int32
+		seenOpts       native.PiPrefixWarmupOptions
+		seenPromptPath string
+		seenPrompt     string
+		seenProfile    native.Profile
+		seenModel      string
+		seenEffort     string
+		seenPin        native.StrataPinSpec
+		seenMCP        string
+		runCalls       atomic.Int32
+		returnTokens   = 5120
+		gitBashEnabled = true
+		gitBashReport  = &gitBashEnabled
+	)
+
+	runner := &PrefixWarmupRunner{
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{
+				ExecutablePath: "/usr/local/bin/pi",
+				Environment:    map[string]string{"PI_CODING_AGENT_DIR": "/tmp/pi-agent"},
+			}, true
+		},
+		ManagedMCPExtension:  "/opt/tools/pi-mcp.mjs",
+		WindowsGitBashPath:   `C:\Linger\git-bash\bin\bash.exe`,
+		WindowsGitBashReport: func() *bool { return gitBashReport },
+		TempBase:             tempBase,
+		WarmupMCPServers: func(context.Context) (json.RawMessage, func(), error) {
+			opens.Add(1)
+			return wantMCP, func() { closes.Add(1) }, nil
+		},
+		RunWarmupWithResult: func(_ context.Context, profile native.Profile, opts native.PiPrefixWarmupOptions, instructionsFile, model, effort string, pin native.StrataPinSpec, mcpConfig json.RawMessage) (int, error) {
+			runCalls.Add(1)
+			if closes.Load() != opens.Load()-1 {
+				t.Fatalf("MCP server closed before WarmupEphemeralSystemPrompt finished (opens=%d closes=%d)", opens.Load(), closes.Load())
+			}
+			raw, err := os.ReadFile(instructionsFile)
+			if err != nil {
+				return 0, err
+			}
+			seenOpts = opts
+			seenPromptPath = instructionsFile
+			seenPrompt = string(raw)
+			seenProfile = profile
+			seenModel = model
+			seenEffort = effort
+			seenPin = pin
+			seenMCP = string(mcpConfig)
+			return returnTokens, nil
+		},
+	}
+
+	req := RoomPrefixWarmupRequest{
+		Model:        "localmodels-lib-qwen4/Qwen4-24K",
+		Effort:       "none",
+		Engine:       "polystrata",
+		WorkingDir:   roomWorkDir,
+		SkillsDir:    roomSkillsDir,
+		SystemPrompt: wantPrompt,
+	}
+	gotTokens, err := runner.WarmupEphemeralSystemPrompt(t.Context(), req)
+	if err != nil {
+		t.Fatalf("WarmupEphemeralSystemPrompt: %v", err)
+	}
+	if gotTokens != 5120 {
+		t.Fatalf("tokens = %d, want 5120", gotTokens)
+	}
+	if opens.Load() != 1 || closes.Load() != 1 {
+		t.Fatalf("WarmupMCPServers opens=%d closes=%d, want 1/1", opens.Load(), closes.Load())
+	}
+	if filepath.Base(seenPromptPath) != "linger-room-warm.md" || filepath.Dir(seenPromptPath) != seenOpts.ScratchDir {
+		t.Fatalf("instructions path = %q, want linger-room-warm.md inside scratchDir %q", seenPromptPath, seenOpts.ScratchDir)
+	}
+	if seenPrompt != wantPrompt {
+		t.Fatalf("instructions = %q, want verbatim %q", seenPrompt, wantPrompt)
+	}
+	if seenOpts.WorkDir != roomWorkDir || seenOpts.WorkDir == seenOpts.ScratchDir {
+		t.Fatalf("opts = %+v, want WorkDir=%q distinct from ScratchDir", seenOpts, roomWorkDir)
+	}
+	if seenOpts.SkillsDir != roomSkillsDir {
+		t.Fatalf("SkillsDir = %q, want %q", seenOpts.SkillsDir, roomSkillsDir)
+	}
+	if seenModel != "localmodels-lib-qwen4/Qwen4-24K" || seenEffort != "none" {
+		t.Fatalf("model/effort = (%q, %q)", seenModel, seenEffort)
+	}
+	wantPin := native.StrataPinSpec{
+		Name:        "linger-room-warm",
+		PrefillOnly: true,
+		Resident:    "cache",
+	}
+	if seenPin != wantPin {
+		t.Fatalf("pin = %+v, want %+v", seenPin, wantPin)
+	}
+	if seenMCP != string(wantMCP) {
+		t.Fatalf("mcpConfig = %q, want %q", seenMCP, wantMCP)
+	}
+	if seenProfile.Program != "/usr/local/bin/pi" ||
+		seenProfile.ManagedMCPExtension != "/opt/tools/pi-mcp.mjs" ||
+		seenProfile.LocalEngine != "polystrata" ||
+		seenProfile.WindowsGitBashPath != runner.WindowsGitBashPath ||
+		seenProfile.Env["PI_CODING_AGENT_DIR"] != "/tmp/pi-agent" {
+		t.Fatalf("unexpected profile: %+v", seenProfile)
+	}
+	if !strings.HasPrefix(filepath.Base(seenOpts.ScratchDir), "prefix-room-warm-") {
+		t.Fatalf("scratchDir = %q, want prefix-room-warm-*", seenOpts.ScratchDir)
+	}
+	if _, err := os.Stat(seenOpts.ScratchDir); !os.IsNotExist(err) {
+		t.Fatalf("expected scratch temp dir %s removed, stat err = %v", seenOpts.ScratchDir, err)
+	}
+	// Room workspace must still exist and stay untouched.
+	if info, err := os.Stat(roomWorkDir); err != nil || !info.IsDir() {
+		t.Fatalf("roomWorkDir should stay intact, stat err = %v", err)
+	}
+
+	// Skipped (0 tokens) propagates (0, nil) and honors disabled Git Bash report.
+	returnTokens = 0
+	gitBashDisabled := false
+	gitBashReport = &gitBashDisabled
+	req.Effort = ""
+	gotTokens, err = runner.WarmupEphemeralSystemPrompt(t.Context(), req)
+	if err != nil || gotTokens != 0 {
+		t.Fatalf("skipped WarmupEphemeralSystemPrompt = (%d, %v), want (0, nil)", gotTokens, err)
+	}
+	if seenProfile.WindowsGitBashPath != "" {
+		t.Fatalf("WindowsGitBashPath = %q, want empty when report=false", seenProfile.WindowsGitBashPath)
+	}
+
+	// Validation errors fail fast without opening MCP servers or launching Pi.
+	opensBefore := opens.Load()
+	runsBefore := runCalls.Load()
+	var nilRunner *PrefixWarmupRunner
+	if _, err := nilRunner.WarmupEphemeralSystemPrompt(t.Context(), req); err == nil {
+		t.Fatal("nil runner should fail validation")
+	}
+	missingExt := *runner
+	missingExt.ManagedMCPExtension = ""
+	if _, err := missingExt.WarmupEphemeralSystemPrompt(t.Context(), req); err == nil {
+		t.Fatal("empty ManagedMCPExtension should fail validation")
+	}
+	emptyModelReq := req
+	emptyModelReq.Model = ""
+	if _, err := runner.WarmupEphemeralSystemPrompt(t.Context(), emptyModelReq); err == nil {
+		t.Fatal("empty model should fail validation")
+	}
+	emptyPromptReq := req
+	emptyPromptReq.SystemPrompt = "   "
+	if _, err := runner.WarmupEphemeralSystemPrompt(t.Context(), emptyPromptReq); err == nil {
+		t.Fatal("empty systemPrompt should fail validation")
+	}
+	emptyWorkDirReq := req
+	emptyWorkDirReq.WorkingDir = ""
+	if _, err := runner.WarmupEphemeralSystemPrompt(t.Context(), emptyWorkDirReq); err == nil {
+		t.Fatal("empty WorkingDir should fail validation")
+	}
+	missingWorkDirReq := req
+	missingWorkDirReq.WorkingDir = filepath.Join(roomWorkDir, "does-not-exist")
+	if _, err := runner.WarmupEphemeralSystemPrompt(t.Context(), missingWorkDirReq); err == nil {
+		t.Fatal("nonexistent WorkingDir should fail validation")
+	}
+	unreadyPi := *runner
+	unreadyPi.PiInstallation = func() (lingercontext.ProviderInstallation, bool) {
+		return lingercontext.ProviderInstallation{}, false
+	}
+	if _, err := unreadyPi.WarmupEphemeralSystemPrompt(t.Context(), req); err == nil {
+		t.Fatal("unready Pi installation should fail validation")
+	}
+	if opens.Load() != opensBefore || runCalls.Load() != runsBefore {
+		t.Fatalf("validation failures invoked MCP or Pi: opens=%d/%d runs=%d/%d", opens.Load(), opensBefore, runCalls.Load(), runsBefore)
+	}
+}

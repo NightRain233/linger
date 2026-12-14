@@ -225,6 +225,7 @@ func run(args []string) (resultErr error) {
 	// full Runtime discovery.
 	runtimeRefresh := make(chan struct{}, 1)
 	var localDaemon *daemon.Daemon
+	var activeDaemon atomic.Pointer[daemon.Daemon]
 	var controller *controlController
 	var localModelsTool *localmodels.Tool
 	if tool := computer.LocalModels; tool != nil {
@@ -251,9 +252,10 @@ func run(args []string) (resultErr error) {
 	invalidatePinnedMinimalSkills := func(piModel string) {
 		if strings.TrimSpace(piModel) == "" {
 			pinnedMinimalSkills.InvalidateAll()
-			return
+		} else {
+			pinnedMinimalSkills.Invalidate(piModel)
 		}
-		pinnedMinimalSkills.Invalidate(piModel)
+		activeDaemon.Load().InvalidateRoomPrefixWarmups()
 	}
 	localModels := localmodels.New(localmodels.Options{
 		ToolHandle: localModelsToolHandle, Environment: baseProviderEnvironment,
@@ -529,12 +531,12 @@ func run(args []string) (resultErr error) {
 	if toolManager != nil && resolver.ToolGuide != "" {
 		warmupMCPServers = localtools.OpenWarmupComputerMCP
 	}
-	warmupPrefixFn = (&daemon.PrefixWarmupRunner{
+	prefixWarmupRunner := &daemon.PrefixWarmupRunner{
 		ContentURL: func() string {
-			if localDaemon == nil {
-				return ""
+			if d := activeDaemon.Load(); d != nil {
+				return d.ContentURL()
 			}
-			return localDaemon.ContentURL()
+			return ""
 		},
 		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
 			return prefixWarmupPiInstallation(providerCatalog, localModelsStateDir)
@@ -546,17 +548,18 @@ func run(args []string) (resultErr error) {
 		TeamHubCLI:           teamhubBin != "",
 		WindowsGitBashPath:   resolvedGitBashPath,
 		WindowsGitBashReport: func() *bool {
-			if localDaemon == nil {
-				return nil
+			if d := activeDaemon.Load(); d != nil {
+				return d.WindowsGitBashReport()
 			}
-			return localDaemon.WindowsGitBashReport()
+			return nil
 		},
 		ContextViewsDir:    filepath.Join(computer.StateDirectory, "context-views"),
 		DisableMicroPrefix: !computer.UIFeatures.MicroPrefix,
 		PinnedSkills:       pinnedMinimalSkills,
 		TempBase:           operationTempBase,
 		WarmupMCPServers:   warmupMCPServers,
-	}).Warmup
+	}
+	warmupPrefixFn = prefixWarmupRunner.Warmup
 	localSpeech := localmodels.NewSpeech(localmodels.SpeechOptions{
 		ToolHandle:   localModelsToolHandle,
 		Environment:  baseProviderEnvironment,
@@ -715,6 +718,7 @@ func run(args []string) (resultErr error) {
 		ModelSource:              modelSource,
 		RuntimeSetup:             runtimeSetup,
 		PinnedMinimalSkills:      pinnedMinimalSkills,
+		WarmupRoomPrefix:         prefixWarmupRunner.WarmupEphemeralSystemPrompt,
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),
@@ -737,6 +741,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	activeDaemon.Store(localDaemon)
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(signalCtx)

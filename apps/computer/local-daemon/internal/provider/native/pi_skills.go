@@ -235,6 +235,13 @@ func usesMinimalSkillIndex(spec RunSpec) bool {
 	return UsesMinimalSkillIndexForModel(spec.Model, spec.DefaultModel, spec.ContextWindow, spec.DisableMicroPrefix)
 }
 
+// EffectivePiSystemPrompt returns spec.SystemPrompt with the compact skill
+// index appended at the end for minimal-tier models unless the caller already
+// placed a pinned minimal skill index into spec.SystemPrompt.
+func EffectivePiSystemPrompt(spec RunSpec) string {
+	return piEffectiveSystemPrompt(spec)
+}
+
 // piEffectiveSystemPrompt returns spec.SystemPrompt with the compact skill
 // index appended at the end for minimal-tier models unless the caller already
 // placed a pinned minimal skill index into spec.SystemPrompt.

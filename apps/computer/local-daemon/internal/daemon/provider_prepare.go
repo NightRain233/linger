@@ -71,6 +71,7 @@ func (d *Daemon) handleProviderPrepare(ctx context.Context, stream transport.Str
 	if request.PrepareID == "" || command.ExecutionContextKey == "" {
 		return errors.New("provider preparation is incomplete")
 	}
+	d.recordRoomPresencePrepare(command.ExecutionContextKey)
 	if !d.runtimeEnabled(command.RuntimeType) {
 		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Runtime is not enabled on this Computer", 0)
 	}
@@ -219,6 +220,7 @@ func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Co
 		return "failed", redact.Text(err.Error())
 	}
 	if result.PreparedParked {
+		d.maybeScheduleRoomPrefixWarmup(command, spec)
 		return "ready", ""
 	}
 	return "already_ready", "Provider process is already parked for this Context"

@@ -2595,6 +2595,8 @@ it("injects strata_pin and Bifrost passthrough headers during prefix warm-up", a
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: true, resident: "ram", persist: true })), /Unsupported strata_pin field/);
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "../bad", prefill_only: true })), /Invalid strata_pin\\.name/);
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: "yes" })), /Invalid strata_pin\\.prefill_only/);
+      assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: true, resident: "disk" })), /Invalid strata_pin\\.resident/);
+      assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: true, resident: "" })), /Invalid strata_pin\\.resident/);
 
       const parsed = mod.parseStrataPinConfig(JSON.stringify({
         name: "meta",
@@ -2608,6 +2610,18 @@ it("injects strata_pin and Bifrost passthrough headers during prefix warm-up", a
         resident: "ram",
         anchor: "<!-- LINGER_STATIC_PREFIX_END -->",
       });
+
+      const cacheParsed = mod.parseStrataPinConfig(JSON.stringify({
+        name: "linger-room-warm",
+        prefill_only: true,
+        resident: "cache",
+      }));
+      assert.deepEqual(cacheParsed, {
+        name: "linger-room-warm",
+        prefill_only: true,
+        resident: "cache",
+      });
+      assert.equal("anchor" in cacheParsed, false);
 
       const handlers = new Map();
       const pi = {
@@ -2650,6 +2664,60 @@ it("injects strata_pin and Bifrost passthrough headers during prefix warm-up", a
     },
   );
   expect(result.stdout).toContain("strata pin hooks passed");
+}, 30_000);
+
+it("injects ephemeral resident=cache strata_pin without anchor during room warm-up", async () => {
+  const result = await run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      import assert from "node:assert/strict";
+      const mod = await import(${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)});
+      assert.equal(process.env.LINGER_PI_STRATA_PIN, undefined);
+
+      const handlers = new Map();
+      const pi = {
+        on: (event, handler) => handlers.set(event, handler),
+      };
+      await mod.default(pi);
+      assert.ok(handlers.has("before_provider_headers"));
+      assert.ok(handlers.has("before_provider_request"));
+
+      const headers = { Authorization: "Bearer test" };
+      await handlers.get("before_provider_headers")({ headers });
+      assert.equal(headers["x-bf-passthrough-extra-params"], "true");
+
+      const originalPayload = { model: "localmodels/m", messages: [] };
+      const mutatedPayload = await handlers.get("before_provider_request")({ payload: originalPayload });
+      assert.equal("strata_pin" in originalPayload, false);
+      assert.deepEqual(mutatedPayload, {
+        model: "localmodels/m",
+        messages: [],
+        strata_pin: {
+          name: "linger-room-warm",
+          prefill_only: true,
+          resident: "cache",
+        },
+      });
+      assert.equal("anchor" in mutatedPayload.strata_pin, false);
+      console.log("ephemeral cache strata pin passed");
+      `,
+    ],
+    {
+      timeout: 20_000,
+      env: {
+        ...process.env,
+        LINGER_PI_STRATA_PIN: JSON.stringify({
+          name: "linger-room-warm",
+          prefill_only: true,
+          resident: "cache",
+        }),
+      },
+    },
+  );
+  expect(result.stdout).toContain("ephemeral cache strata pin passed");
 }, 30_000);
 
 it("waits for direct MCP servers including computer during prefix warm-up and sorts MCP tools lexicographically", async () => {

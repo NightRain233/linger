@@ -12,6 +12,7 @@ import (
 )
 
 func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stream, command protocol.Command) error {
+	d.cancelRoomPrefixWarmup()
 	// Bring the Context to its View before admission, outside admissionMu so
 	// other Contexts keep starting. Commands of one Context run in order, so
 	// only a retained Operation of this Context can hold it; its View stays.
@@ -78,6 +79,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, err.Error())
 	}
 	spec = bindOperationSpec(command, spec)
+	d.recordRoomCustomMCPRelays(command.ExecutionContextKey, hasCustomMCPRelays(spec.MCPRelays))
 	if !d.runtimeEnabled(spec.Provider) {
 		return d.finishFailure(ctx, stream, command, operationCodeRuntimeNotEnabled, "Runtime is not enabled on this Computer")
 	}
@@ -122,6 +124,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	d.activeMu.Lock()
 	d.activeOperations[command.OperationID] = active
 	d.activeMu.Unlock()
+	d.cancelRoomPrefixWarmup()
 	slog.Info("runner.operation.accepted", "operation_id", command.OperationID, "command_id", command.CommandID,
 		"runner_id", command.RunnerID, "agent_id", command.AgentID, "kind", command.OperationKind,
 		"accepted_at_unix_ms", time.Now().UnixMilli())

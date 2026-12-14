@@ -105,6 +105,7 @@ func (d *Daemon) handleModelInvoke(ctx context.Context, stream transport.Stream,
 	if entry == nil {
 		return d.sendModelInvoked(ctx, stream, command, request.InvokeID, result, time.Since(receivedAt))
 	}
+	d.cancelRoomPrefixWarmup()
 	d.preparationWG.Add(1)
 	go func() {
 		defer d.preparationWG.Done()

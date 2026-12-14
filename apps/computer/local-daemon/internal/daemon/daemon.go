@@ -101,6 +101,17 @@ type Options struct {
 	// by prefix warm-up so matching Runs align their <skills> block before the
 	// static-prefix boundary.
 	PinnedMinimalSkills *native.PinnedMinimalSkillsCache
+	// WarmupRoomPrefix runs one best-effort, prefill-only Pi warm-up for a
+	// fresh single-Agent PolyStrata Room's dynamic system prompt and returns
+	// the number of prompt tokens warmed (0 when PolyStrata skipped it).
+	WarmupRoomPrefix func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
+	// RoomWarmupDebounce delays Layer-2 Room warm-up after provider.prepare so
+	// multi-Agent Room fan-out or an immediate turn cancels it before spawning
+	// Pi. Defaults to 300ms when non-positive.
+	RoomWarmupDebounce time.Duration
+	// RoomWarmupTimeout bounds a single Layer-2 Room warm-up turn. Defaults to
+	// 25s when non-positive.
+	RoomWarmupTimeout time.Duration
 }
 
 type OperationResolver interface {
@@ -306,6 +317,19 @@ type Daemon struct {
 	dialNetwork         func(ctx context.Context, network, address string) error
 	runtimeSetup        RuntimeSetupManager
 	pinnedMinimalSkills *native.PinnedMinimalSkillsCache
+	warmupRoomPrefix    func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
+	roomWarmupDebounce  time.Duration
+	roomWarmupTimeout   time.Duration
+	roomWarmupMu        sync.Mutex
+	roomPrepareAgents   map[string]roomPrepareRecord
+	roomWarmupWarmed    map[string]time.Time
+	roomCustomMCPRelays map[string]time.Time
+	roomWarmupCancel    context.CancelFunc
+	roomWarmupGen       uint64
+	roomWarmupRoomID    string
+	roomWarmupAgentID   string
+	roomWarmupClosed    bool
+	roomWarmupWG        sync.WaitGroup
 	// localModelsMu orders runner.local_models sends with their revision.
 	localModelsMu       sync.Mutex
 	localModelsRevision uint64
@@ -422,6 +446,14 @@ func New(options Options) (*Daemon, error) {
 		enabled := *options.WindowsGitBash
 		windowsGitBash = &enabled
 	}
+	roomWarmupDebounce := options.RoomWarmupDebounce
+	if roomWarmupDebounce <= 0 {
+		roomWarmupDebounce = defaultRoomWarmupDebounce
+	}
+	roomWarmupTimeout := options.RoomWarmupTimeout
+	if roomWarmupTimeout <= 0 {
+		roomWarmupTimeout = defaultRoomWarmupTimeout
+	}
 	d := &Daemon{
 		controlPlane:             options.ControlPlane,
 		identityStore:            options.IdentityStore,
@@ -447,6 +479,12 @@ func New(options Options) (*Daemon, error) {
 		downloadSourceEnv:        options.DownloadSourceEnv,
 		runtimeSetup:             options.RuntimeSetup,
 		pinnedMinimalSkills:      options.PinnedMinimalSkills,
+		warmupRoomPrefix:         options.WarmupRoomPrefix,
+		roomWarmupDebounce:       roomWarmupDebounce,
+		roomWarmupTimeout:        roomWarmupTimeout,
+		roomPrepareAgents:        make(map[string]roomPrepareRecord),
+		roomWarmupWarmed:         make(map[string]time.Time),
+		roomCustomMCPRelays:      make(map[string]time.Time),
 		welcomeRefreshStagger:    defaultWelcomeRefreshStagger,
 		contextDispatchLimit:     defaultContextDispatchLimit,
 		retryDelay:               defaultRetryDelay(options.RetryDelay),
@@ -511,6 +549,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		native.ConfigureAntigravityHookTempBase(base)
 	}
 	defer func() {
+		d.cancelRoomPrefixWarmup()
 		_, _ = native.StopAllParkedResidents()
 		_ = native.CloseAntigravitySharedHookEndpoint()
 		if d.stateDirectory != "" {
@@ -671,7 +710,6 @@ func (d *Daemon) ContentURL() string {
 
 func (d *Daemon) DrainIfIdle() int {
 	d.admissionMu.Lock()
-	defer d.admissionMu.Unlock()
 	d.activeMu.Lock()
 	activeCount := len(d.activeOperations)
 	d.activeMu.Unlock()
@@ -681,9 +719,12 @@ func (d *Daemon) DrainIfIdle() int {
 	// Queued and executing Context commands are work a self-update must not cut
 	// off, and unacknowledged events live only in this process's memory.
 	if active := activeCount + preparationCount + d.dispatcher.Load().activeCount() + d.ledger.Unacknowledged(); active > 0 {
+		d.admissionMu.Unlock()
 		return active
 	}
 	d.draining = true
+	d.admissionMu.Unlock()
+	d.cancelRoomPrefixWarmup()
 	return 0
 }
 
@@ -723,12 +764,14 @@ func (d *Daemon) Drain() {
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
+	d.closeRoomPrefixWarmup()
 }
 
 func (d *Daemon) WaitForOperations() {
 	// Workers may start Operations and preparations, so they finish first.
 	d.dispatcher.Load().waitWorkers()
 	d.preparationWG.Wait()
+	d.roomWarmupWG.Wait()
 	d.operationWG.Wait()
 	d.inputWG.Wait()
 	d.cleanupWG.Wait()

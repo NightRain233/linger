@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"os"
 	"runtime"
 	"strings"
 )
@@ -23,6 +25,20 @@ type StrataPinSpec struct {
 	Anchor      string `json:"anchor,omitempty"`
 }
 
+// PiPrefixWarmupOptions configures one-shot Pi prefix warm-up execution.
+type PiPrefixWarmupOptions struct {
+	// ScratchDir is a private temporary directory for ephemeral warm-up
+	// files such as linger-mcp.json. Required.
+	ScratchDir string
+	// WorkDir is the Pi process working directory (cmd.Dir) embedded in
+	// Pi's <cwd> system prompt block. When empty, defaults to ScratchDir.
+	WorkDir string
+	// SkillsDir is an optional Room .agents/skills directory passed via
+	// --skill when the active context window does not use the inline
+	// minimal skill index.
+	SkillsDir string
+}
+
 // WarmupPiPrefix runs one tool-0-matching Pi RPC turn with prefill-only KV
 // pinning enabled through the managed Pi extension, without writing a session
 // file on disk. When mcpConfig configures managed MCP servers, Pi loads them
@@ -36,39 +52,56 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 // --thinking off) so warmed KV prefixes match real Pi turns regardless of
 // settings.json defaults.
 func WarmupPiPrefixWithEffort(ctx context.Context, profile Profile, dir, instructionsFile, model, effort string, pin StrataPinSpec, mcpConfig json.RawMessage) error {
+	_, err := WarmupPiPrefixWithResult(ctx, profile, PiPrefixWarmupOptions{ScratchDir: dir}, instructionsFile, model, effort, pin, mcpConfig)
+	return err
+}
+
+// WarmupPiPrefixWithResult behaves like WarmupPiPrefixWithEffort and also
+// returns the number of prompt tokens warmed (sum of Input and CacheRead
+// across reported usage entries). Returning 0 with nil error indicates that
+// PolyStrata skipped an ephemeral warm-up because the engine was busy or
+// preempted.
+func WarmupPiPrefixWithResult(ctx context.Context, profile Profile, opts PiPrefixWarmupOptions, instructionsFile, model, effort string, pin StrataPinSpec, mcpConfig json.RawMessage) (int, error) {
 	if err := piCheckExtension(profile.ManagedMCPExtension); err != nil {
-		return err
+		return 0, err
 	}
 	if strings.TrimSpace(instructionsFile) == "" {
-		return errors.New("Pi prefix warm-up requires an instructions file")
+		return 0, errors.New("Pi prefix warm-up requires an instructions file")
 	}
 	if strings.TrimSpace(model) == "" || model == piDefaultModel {
-		return errors.New("Pi prefix warm-up requires a resolved model")
+		return 0, errors.New("Pi prefix warm-up requires a resolved model")
 	}
 	thinking, err := piThinkingLevel(effort)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if strings.TrimSpace(pin.Name) == "" {
-		return errors.New("Pi prefix warm-up requires a pin name")
+		return 0, errors.New("Pi prefix warm-up requires a pin name")
 	}
-	if strings.TrimSpace(dir) == "" {
-		return errors.New("Pi prefix warm-up requires a working directory")
+	scratchDir := strings.TrimSpace(opts.ScratchDir)
+	if scratchDir == "" {
+		return 0, errors.New("Pi prefix warm-up requires a scratch directory")
+	}
+	workDir := strings.TrimSpace(opts.WorkDir)
+	if workDir == "" {
+		workDir = scratchDir
+	} else if info, statErr := os.Stat(workDir); statErr != nil || !info.IsDir() {
+		return 0, errors.New("Pi prefix warm-up working directory is unavailable")
 	}
 	pinJSON, err := json.Marshal(pin)
 	if err != nil {
-		return fmt.Errorf("encode Pi strata_pin payload: %w", err)
+		return 0, fmt.Errorf("encode Pi strata_pin payload: %w", err)
 	}
 	var mcp piMCPWiring
 	if len(bytes.TrimSpace(mcpConfig)) > 0 {
-		if mcp, err = piPrepareMCP(mcpConfig, profile.ManagedMCPExtension, dir); err != nil {
-			return err
+		if mcp, err = piPrepareMCP(mcpConfig, profile.ManagedMCPExtension, scratchDir); err != nil {
+			return 0, err
 		}
 		defer mcp.remove()
 	}
 	program, err := piResolveProgram(profile.Program)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if profile.Logger == nil {
 		profile.Logger = slog.Default()
@@ -95,20 +128,25 @@ func WarmupPiPrefixWithEffort(ctx context.Context, profile Profile, dir, instruc
 	if thinking != "" {
 		args = append(args, "--thinking", thinking)
 	}
+	if skillsDir := strings.TrimSpace(opts.SkillsDir); skillsDir != "" {
+		if info, statErr := os.Stat(skillsDir); statErr == nil && info.IsDir() {
+			args = append(args, "--skill", skillsDir)
+		}
+	}
 	args = append(args, "--extension", profile.ManagedMCPExtension, "--tools", tools)
 
 	procCtx, stop := context.WithCancel(context.Background())
 	defer stop()
 	cmd := ownedCommand(procCtx, profileInvocation(program, nil, env), args...)
-	cmd.Dir, cmd.WaitDelay = dir, piChildPipeDrain
+	cmd.Dir, cmd.WaitDelay = workDir, piChildPipeDrain
 	proc, err := piLaunch(profile, cmd)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	proc.sessionDir, proc.cancel = dir, stop
+	proc.sessionDir, proc.cancel = scratchDir, stop
 	proc.strataPinActive = true
 	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
-	proc.res.bind(dir, profile)
+	proc.res.bind(scratchDir, profile)
 	proc.run()
 	defer func() {
 		if proc.stop() {
@@ -119,10 +157,18 @@ func WarmupPiPrefixWithEffort(ctx context.Context, profile Profile, dir, instruc
 	}()
 
 	probeCtx, cancelProbe := context.WithTimeout(ctx, piStartupBudget)
-	_, err = proc.call(probeCtx, "get_state", nil, nil)
+	reply, err := proc.call(probeCtx, "get_state", nil, nil)
+	if err != nil {
+		cancelProbe()
+		return 0, fmt.Errorf("Pi prefix warm-up state could not be read: %w", err)
+	}
+	var state piState
+	if len(bytes.TrimSpace(reply.Data)) > 0 && json.Unmarshal(reply.Data, &state) == nil && state.Model.ID != "" {
+		err = proc.applyThinkingLevel(probeCtx, state, thinking)
+	}
 	cancelProbe()
 	if err != nil {
-		return fmt.Errorf("Pi prefix warm-up state could not be read: %w", err)
+		return 0, err
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -137,7 +183,7 @@ func WarmupPiPrefixWithEffort(ctx context.Context, profile Profile, dir, instruc
 	// prefix, so backends may legitimately emit stopReason="length".
 	turn.prefillOnly = pin.PrefillOnly
 	if err := proc.bind(turn); err != nil {
-		return err
+		return 0, err
 	}
 	go turn.drive(".")
 	for range turn.events {
@@ -145,9 +191,18 @@ func WarmupPiPrefixWithEffort(ctx context.Context, profile Profile, dir, instruc
 	outcome := <-turn.outcome
 	if outcome.Status != statusCompleted {
 		if outcome.Error != "" {
-			return fmt.Errorf("Pi prefix warm-up %s: %s", outcome.Status, outcome.Error)
+			return 0, fmt.Errorf("Pi prefix warm-up %s: %s", outcome.Status, outcome.Error)
 		}
-		return fmt.Errorf("Pi prefix warm-up finished with status %s", outcome.Status)
+		return 0, fmt.Errorf("Pi prefix warm-up finished with status %s", outcome.Status)
 	}
-	return nil
+	var promptTokens int64
+	for _, count := range outcome.Usage {
+		if count.Input > 0 {
+			promptTokens = piSaturatingAddInt64(promptTokens, count.Input)
+		}
+		if count.CacheRead > 0 {
+			promptTokens = piSaturatingAddInt64(promptTokens, count.CacheRead)
+		}
+	}
+	return int(min(promptTokens, int64(math.MaxInt))), nil
 }

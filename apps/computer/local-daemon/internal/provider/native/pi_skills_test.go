@@ -611,3 +611,24 @@ func TestReadAndDiscoverMinimalSkillsRejectSymlinks(t *testing.T) {
 		t.Fatalf("DiscoverCommonMinimalSkills with symlinked views/workspace = %#v, want nil", got)
 	}
 }
+
+func TestEffectivePiSystemPrompt(t *testing.T) {
+	ws := t.TempDir()
+	writeSkillFixture(t, ws, "alpha", "Alpha workflow.", time.Time{})
+	spec := RunSpec{
+		Dir:           ws,
+		Model:         "localmodels-lib-qwen4/Qwen4-24K",
+		ContextWindow: 24 * 1024,
+		SystemPrompt:  "Static prefix\n\nDynamic tail",
+	}
+	got := EffectivePiSystemPrompt(spec)
+	want := "Static prefix\n\nDynamic tail\n\n" + FormatPiMinimalSkillIndex([]PiSkillEntry{{Name: "alpha", Hint: "Alpha workflow"}})
+	if got != want {
+		t.Fatalf("EffectivePiSystemPrompt = %q, want %q", got, want)
+	}
+
+	spec.SkillsIndexed = true
+	if gotIndexed := EffectivePiSystemPrompt(spec); gotIndexed != spec.SystemPrompt {
+		t.Fatalf("EffectivePiSystemPrompt(SkillsIndexed=true) = %q, want %q", gotIndexed, spec.SystemPrompt)
+	}
+}
