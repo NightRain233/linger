@@ -438,10 +438,13 @@ func (projection *eventProjection) projectNonRetry(message native.Event) []any {
 
 func (projection *eventProjection) projectActivity(message native.Event) []any {
 	if message.Kind == native.EventToolProgress {
-		if _, active := projection.tools[message.InvocationID]; !active || projection.quiet[message.InvocationID] {
-			return nil
+		if _, active := projection.tools[message.InvocationID]; active && !projection.quiet[message.InvocationID] {
+			return []any{map[string]any{"type": "activity.updated", "activity_id": stableEventID("activity", projection.operationID+"\x00"+message.InvocationID), "detail": message.Body}}
 		}
-		return []any{map[string]any{"type": "activity.updated", "activity_id": stableEventID("activity", projection.operationID+"\x00"+message.InvocationID), "detail": message.Body}}
+		if message.CompositionKey != "" {
+			return projection.updateComposition(message)
+		}
+		return nil
 	}
 	if message.Kind == native.EventLog || message.Kind == native.EventError {
 		return nil

@@ -32,6 +32,7 @@ type piShape struct {
 	projectSettings string
 	mcp             string
 	contextWindow   int
+	localPolicy     string
 }
 
 // differs names the baked-in fields that keep a parked process from serving
@@ -57,6 +58,7 @@ func (s *piShape) differs(want *piShape, checkMCP bool) []string {
 		add(s.mcp != want.mcp, "mcp")
 	}
 	add(s.contextWindow != want.contextWindow, "context_window")
+	add(s.localPolicy != want.localPolicy, "local_policy")
 	return fields
 }
 
@@ -114,6 +116,7 @@ func piShapeFor(program string, args []string, profile Profile, spec RunSpec, ef
 		projectSettings: project,
 		mcp:             mcpShape,
 		contextWindow:   spec.ContextWindow,
+		localPolicy:     piLocalPolicyFor(spec, piGuardsShellText(profile, spec)).fingerprint(),
 	}, nil
 }
 

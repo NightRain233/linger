@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -23,13 +24,74 @@ const (
 	// Per-text-part character budget for tool results, set only for managed
 	// local models; the managed Pi extension reads it once at load.
 	piToolOutputMaxCharsEnvKey = "LINGER_PI_TOOL_OUTPUT_MAX_CHARS"
+	// Local-model fast-stop policy switch consumed by the managed Pi extension.
+	piFastStopEnvKey = "LINGER_PI_FAST_STOP"
+	// Local-model AST-verified safe send rewrite switch consumed by the managed
+	// Pi extension when shell-text-hook is wired.
+	piSafeSendRewriteEnvKey = "LINGER_PI_SAFE_SEND_REWRITE"
+	// Local-model zero-LLM compaction switch consumed by the managed Pi
+	// extension for compact local context windows (<= 64K).
+	piZeroLLMCompactionEnvKey = "LINGER_PI_ZERO_LLM_COMPACTION"
 )
 
-// piLocalToolOutputMaxChars is a fixed first-step tool-output budget for
-// managed local models. The final formula will combine the context window and
-// measured prefill speed; until then one constant keeps large tool output from
-// filling a small local context.
-const piLocalToolOutputMaxChars = 4000
+const piConstrainedLocalMemoryMaxBytes uint64 = 16 << 30
+
+// piHostTotalMemoryBytes is a test seam over hostTotalMemoryBytes so local
+// policy tests stay deterministic across machines.
+var piHostTotalMemoryBytes = hostTotalMemoryBytes
+
+// piLocalToolOutputMaxCharsFor scales the per-text-part tool-output character
+// budget for managed local models from host memory and context window size.
+func piLocalToolOutputMaxCharsFor(contextWindow int, hostMemoryBytes uint64) int {
+	if (hostMemoryBytes > 0 && hostMemoryBytes <= piConstrainedLocalMemoryMaxBytes) || (contextWindow > 0 && contextWindow <= 24*1024) {
+		return 3000
+	}
+	if contextWindow <= 0 || contextWindow <= 32*1024 {
+		return 4000
+	}
+	return min(8000, max(4000, contextWindow/6))
+}
+
+// piLocalPolicy captures the managed-extension optimizations enabled only for
+// Linger-managed local models.
+type piLocalPolicy struct {
+	toolOutputMaxChars int
+	fastStop           bool
+	safeSendRewrite    bool
+	zeroLLMCompaction  bool
+}
+
+func piLocalPolicyFor(spec RunSpec, guardsShellText bool) piLocalPolicy {
+	if !piIsManagedLocalModel(spec) {
+		return piLocalPolicy{}
+	}
+	return piLocalPolicy{
+		toolOutputMaxChars: piLocalToolOutputMaxCharsFor(spec.ContextWindow, piHostTotalMemoryBytes()),
+		fastStop:           true,
+		safeSendRewrite:    guardsShellText,
+		zeroLLMCompaction:  spec.ContextWindow == 0 || spec.ContextWindow <= piLocalMinimalSkillsMaxContextWindow,
+	}
+}
+
+func (p piLocalPolicy) applyEnv(env map[string]string) {
+	if p.toolOutputMaxChars > 0 {
+		env[piToolOutputMaxCharsEnvKey] = strconv.Itoa(p.toolOutputMaxChars)
+	}
+	if p.fastStop {
+		env[piFastStopEnvKey] = "1"
+	}
+	if p.safeSendRewrite {
+		env[piSafeSendRewriteEnvKey] = "1"
+	}
+	if p.zeroLLMCompaction {
+		env[piZeroLLMCompactionEnvKey] = "1"
+	}
+}
+
+func (p piLocalPolicy) fingerprint() string {
+	return fmt.Sprintf("max=%d;fast_stop=%t;safe_send=%t;zero_llm_compact=%t",
+		p.toolOutputMaxChars, p.fastStop, p.safeSendRewrite, p.zeroLLMCompaction)
+}
 
 // piMCPWiring is the managed MCP set prepared for one Pi process. A zero
 // value wires nothing.

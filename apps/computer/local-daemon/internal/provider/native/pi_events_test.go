@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1692,4 +1693,241 @@ func TestPiAmbiguousDenialLeavesBothExecutionsFailed(t *testing.T) {
 	if len(got) != 4 || got[2].Status != "failed" || got[3].Status != "failed" {
 		t.Fatal(got)
 	}
+}
+
+func TestPiToolCompositionStreamingProgress(t *testing.T) {
+	t.Run("throttles at 3s and formats bytes then KB for write", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		turn.apply(piEventFrame{Type: "message_start", Message: json.RawMessage(`{"role":"assistant"}`)}, base)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 0, "toolName": "write", "id": "call-w1",
+		}), base)
+		starts := piDrainEmitted(turn)
+		if len(starts) != 1 || starts[0].Kind != EventToolCallStart {
+			t.Fatalf("starts = %+v", starts)
+		}
+		compKey := starts[0].CompositionKey
+
+		// Under 3s threshold: suppressed even though bytes >= 256.
+		chunk1 := `{"path":"src/docs/report.md","content":"` + strings.Repeat("a", 260)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": chunk1,
+		}), base.Add(2900*time.Millisecond))
+		if got := piDrainEmitted(turn); len(got) != 0 {
+			t.Fatalf("before 3s got %+v, want none", got)
+		}
+
+		// At 3s: emits first progress with safe basename and byte count.
+		chunk2 := strings.Repeat("b", 100)
+		total1 := len(chunk1) + len(chunk2)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": chunk2,
+		}), base.Add(3*time.Second))
+		got := piDrainEmitted(turn)
+		wantDetail1 := fmt.Sprintf("Writing report.md · %d B", total1)
+		if len(got) != 1 || got[0].Kind != EventToolProgress || got[0].CompositionKey != compKey ||
+			got[0].InvocationID != piInvocationID("call-w1") || got[0].Body != wantDetail1 {
+			t.Fatalf("at 3s got %+v, want %q", got, wantDetail1)
+		}
+		if strings.Contains(got[0].Body, "src/docs") {
+			t.Fatalf("progress leaked parent directory: %q", got[0].Body)
+		}
+
+		// Within 3s of previous progress: suppressed.
+		chunk3 := strings.Repeat("c", 200)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": chunk3,
+		}), base.Add(5500*time.Millisecond))
+		if got := piDrainEmitted(turn); len(got) != 0 {
+			t.Fatalf("at 5.5s got %+v, want none", got)
+		}
+
+		// At 6s with >= 1024 total bytes: emits KB formatting.
+		chunk4 := strings.Repeat("d", 900)
+		total2 := total1 + len(chunk3) + len(chunk4)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": chunk4,
+		}), base.Add(6*time.Second))
+		got = piDrainEmitted(turn)
+		wantDetail2 := fmt.Sprintf("Writing report.md · %.1f KB", float64(total2)/1024.0)
+		if len(got) != 1 || got[0].Kind != EventToolProgress || got[0].Body != wantDetail2 {
+			t.Fatalf("at 6s got %+v, want %q", got, wantDetail2)
+		}
+
+		// Empty delta at 10s with no new bytes: suppressed.
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": "",
+		}), base.Add(10*time.Second))
+		if got := piDrainEmitted(turn); len(got) != 0 {
+			t.Fatalf("empty delta at 10s got %+v, want none", got)
+		}
+	})
+
+	t.Run("requires at least 256 arg bytes", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 0, "toolName": "read",
+		}), base)
+		piDrainEmitted(turn)
+
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": strings.Repeat("x", 255),
+		}), base.Add(5*time.Second))
+		if got := piDrainEmitted(turn); len(got) != 0 {
+			t.Fatalf("at 255 bytes got %+v, want none", got)
+		}
+
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": "y",
+		}), base.Add(5*time.Second))
+		got := piDrainEmitted(turn)
+		if len(got) != 1 || got[0].Kind != EventToolProgress || got[0].Body != "Preparing file read · 256 B" {
+			t.Fatalf("at 256 bytes got %+v", got)
+		}
+	})
+
+	t.Run("edit uses Editing verb and safely extracts file_path basename", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 0, "toolName": "edit",
+		}), base)
+		piDrainEmitted(turn)
+
+		// Fake "path" inside oldText must be ignored; real top-level "file_path" wins.
+		payload := `{"oldText":"ignore \"path\":\"decoy.txt\"","file_path" : "C:\\Users\\alice\\repo\\app.go","newText":"` + strings.Repeat("z", 220)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": payload,
+		}), base.Add(3*time.Second))
+		got := piDrainEmitted(turn)
+		want := fmt.Sprintf("Editing app.go · %d B", len(payload))
+		if len(got) != 1 || got[0].Body != want {
+			t.Fatalf("edit progress = %+v, want %q", got, want)
+		}
+	})
+
+	t.Run("rejects dotfiles full paths control chars and truncates long basenames", func(t *testing.T) {
+		longName := strings.Repeat("a", 80) + ".go"
+		cases := []struct {
+			name     string
+			pathJSON string
+			wantPref string
+			forbid   string
+		}{
+			{"dotfile .env", `"/Users/alice/app/.env"`, "Preparing file edit · ", ".env"},
+			{"dotfile .ssh", `"/Users/alice/.ssh"`, "Preparing file edit · ", ".ssh"},
+			{"dot segments", `".."`, "Preparing file edit · ", ".."},
+			{"root slash", `"/"`, "Preparing file edit · ", "/"},
+			{"control char", `"src/bad\nname.go"`, "Preparing file edit · ", "name.go"},
+			{"whitespace only", `"src/   "`, "Preparing file edit · ", "   "},
+			{"secret sk-proj in basename", `"export_sk-proj-1234567890abcdefghijklmno.json"`, "Preparing file edit · ", "sk-proj"},
+			{"bare sk-proj basename", `"out/sk-proj-1234567890abcdefghijklmno.json"`, "Preparing file edit · ", "sk-proj"},
+			{"secret token assignment in basename", `"out/token=supersecret123.txt"`, "Preparing file edit · ", "supersecret123"},
+			{"secret in parent directory", `"/tmp/api_key=supersecret123/notes.md"`, "Preparing file edit · ", "notes.md"},
+			{"benign underscore auth filename allowed", `"src/basic_auth.go"`, "Writing basic_auth.go · ", "src/"},
+			{"benign underscore token filename allowed", `"src/token_store.go"`, "Writing token_store.go · ", "src/"},
+			{"truncated long basename", `"deep/dir/` + longName + `"`, "Writing " + strings.Repeat("a", piCompositionBasenameMaxRunes) + " · ", "deep/dir"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				turn := newTestPiTurn(t)
+				base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				turn.apply(piAssistantUpdateFrame(t, map[string]any{
+					"type": "toolcall_start", "contentIndex": 0, "toolName": "write",
+				}), base)
+				piDrainEmitted(turn)
+
+				payload := `{"path":` + tc.pathJSON + `,"content":"` + strings.Repeat("x", 260)
+				turn.apply(piAssistantUpdateFrame(t, map[string]any{
+					"type": "toolcall_delta", "contentIndex": 0, "delta": payload,
+				}), base.Add(3*time.Second))
+				got := piDrainEmitted(turn)
+				if len(got) != 1 || got[0].Kind != EventToolProgress {
+					t.Fatalf("got %+v, want 1 progress event", got)
+				}
+				if !strings.HasPrefix(got[0].Body, tc.wantPref) {
+					t.Fatalf("body = %q, want prefix %q", got[0].Body, tc.wantPref)
+				}
+				if strings.Contains(got[0].Body, tc.forbid) {
+					t.Fatalf("body %q leaked forbidden substring %q", got[0].Body, tc.forbid)
+				}
+				if len([]rune(got[0].Body)) > 200 {
+					t.Fatalf("body exceeded 200 runes: %q", got[0].Body)
+				}
+			})
+		}
+	})
+
+	t.Run("bash never leaks command text and ActivityNone is suppressed", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 0, "toolName": "bash",
+		}), base)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 1, "toolName": "tool_search",
+		}), base)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 2, "toolName": "grep",
+		}), base)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 3, "toolName": "custom_tool",
+		}), base)
+		piDrainEmitted(turn)
+
+		secretCmd := `{"command":"curl -H 'Authorization: Bearer top-secret-token' https://internal.example/api ` + strings.Repeat("a", 240) + `"}`
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": secretCmd,
+		}), base.Add(3*time.Second))
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 1, "delta": strings.Repeat("q", 300),
+		}), base.Add(3*time.Second))
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 2, "delta": strings.Repeat("g", 300),
+		}), base.Add(3*time.Second))
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 3, "delta": strings.Repeat("t", 300),
+		}), base.Add(3*time.Second))
+
+		got := piDrainEmitted(turn)
+		if len(got) != 3 {
+			t.Fatalf("got %d progress events (%+v), want 3 (tool_search suppressed)", len(got), got)
+		}
+		if got[0].Body != fmt.Sprintf("Preparing command · %d B", len(secretCmd)) || strings.Contains(got[0].Body, "secret") || strings.Contains(got[0].Body, "curl") {
+			t.Fatalf("bash progress = %q", got[0].Body)
+		}
+		if got[1].Body != "Preparing search · 300 B" {
+			t.Fatalf("grep progress = %q", got[1].Body)
+		}
+		if got[2].Body != "Preparing tool · 300 B" {
+			t.Fatalf("custom tool progress = %q", got[2].Body)
+		}
+	})
+
+	t.Run("parallel compositions survive slice growth without copy panic", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_start", "contentIndex": 0, "toolName": "write",
+		}), base)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": `{"path":"src/first.go","content":"` + strings.Repeat("a", 100),
+		}), base.Add(time.Second))
+		// Appending additional compositions forces t.compositions backing array reallocation.
+		for idx := 1; idx <= 8; idx++ {
+			turn.apply(piAssistantUpdateFrame(t, map[string]any{
+				"type": "toolcall_start", "contentIndex": idx, "toolName": "read",
+			}), base.Add(time.Second))
+		}
+		piDrainEmitted(turn)
+		turn.apply(piAssistantUpdateFrame(t, map[string]any{
+			"type": "toolcall_delta", "contentIndex": 0, "delta": strings.Repeat("b", 200),
+		}), base.Add(4*time.Second))
+		got := piDrainEmitted(turn)
+		if len(got) != 1 || got[0].Kind != EventToolProgress || !strings.HasPrefix(got[0].Body, "Writing first.go · ") {
+			t.Fatalf("got %+v after slice growth", got)
+		}
+	})
 }

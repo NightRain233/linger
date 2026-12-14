@@ -151,6 +151,17 @@ func piFake(mode string, args []string) int {
 			toolOutputMax = "<unset>"
 		}
 		_ = os.WriteFile(path+".tool_output_max_chars", []byte(toolOutputMax), 0o600)
+		for suffix, key := range map[string]string{
+			".fast_stop":           piFastStopEnvKey,
+			".safe_send_rewrite":   piSafeSendRewriteEnvKey,
+			".zero_llm_compaction": piZeroLLMCompactionEnvKey,
+		} {
+			val, found := os.LookupEnv(key)
+			if !found {
+				val = "<unset>"
+			}
+			_ = os.WriteFile(path+suffix, []byte(val), 0o600)
+		}
 	}
 	reader := bufio.NewReader(os.Stdin)
 	for {

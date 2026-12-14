@@ -1832,28 +1832,168 @@ func TestPiMinimalSkillIndexHonorsDisableMicroPrefix(t *testing.T) {
 	}
 }
 
+func TestPiLocalToolOutputMaxCharsFor(t *testing.T) {
+	t.Parallel()
+	const (
+		gib8  uint64 = 8 << 30
+		gib16 uint64 = 16 << 30
+		gib32 uint64 = 32 << 30
+	)
+	cases := []struct {
+		name          string
+		contextWindow int
+		hostMemory    uint64
+		want          int
+	}{
+		{"constrained 8GiB RAM overrides large window", 128 * 1024, gib8, 3000},
+		{"constrained 16GiB boundary overrides window", 64 * 1024, gib16, 3000},
+		{"small 16K window on 32GiB", 16 * 1024, gib32, 3000},
+		{"24K boundary on 32GiB", 24 * 1024, gib32, 3000},
+		{"24K boundary with unknown RAM", 24 * 1024, 0, 3000},
+		{"unknown window on 32GiB", 0, gib32, 4000},
+		{"unknown window and unknown RAM", 0, 0, 4000},
+		{"32K window on 32GiB", 32 * 1024, gib32, 4000},
+		{"36K window scales by contextWindow/6", 36 * 1024, gib32, 6144},
+		{"48K window capped at 8000", 48 * 1024, gib32, 8000},
+		{"64K window capped at 8000", 64 * 1024, gib32, 8000},
+		{"128K window capped at 8000", 128 * 1024, gib32, 8000},
+	}
+	for _, tc := range cases {
+		if got := piLocalToolOutputMaxCharsFor(tc.contextWindow, tc.hostMemory); got != tc.want {
+			t.Errorf("%s: piLocalToolOutputMaxCharsFor(%d, %d) = %d, want %d", tc.name, tc.contextWindow, tc.hostMemory, got, tc.want)
+		}
+	}
+}
+
+func TestPiLocalPolicyFor(t *testing.T) {
+	prevMem := piHostTotalMemoryBytes
+	t.Cleanup(func() { piHostTotalMemoryBytes = prevMem })
+	piHostTotalMemoryBytes = func() uint64 { return 32 << 30 }
+
+	cloud := piLocalPolicyFor(RunSpec{Model: piDefaultModel, ContextWindow: 32 * 1024}, true)
+	if cloud != (piLocalPolicy{}) {
+		t.Fatalf("cloud policy = %+v, want zero", cloud)
+	}
+
+	local32 := piLocalPolicyFor(RunSpec{Model: "localmodels-byok/Qwen4-35B", ContextWindow: 32 * 1024}, true)
+	want32 := piLocalPolicy{toolOutputMaxChars: 4000, fastStop: true, safeSendRewrite: true, zeroLLMCompaction: true}
+	if local32 != want32 {
+		t.Fatalf("local32 = %+v, want %+v", local32, want32)
+	}
+
+	local64NoHook := piLocalPolicyFor(RunSpec{Model: "localmodels-lib-qwen/qwen3.5", ContextWindow: 64 * 1024}, false)
+	want64 := piLocalPolicy{toolOutputMaxChars: 8000, fastStop: true, safeSendRewrite: false, zeroLLMCompaction: true}
+	if local64NoHook != want64 {
+		t.Fatalf("local64NoHook = %+v, want %+v", local64NoHook, want64)
+	}
+
+	local128 := piLocalPolicyFor(RunSpec{Model: "localmodels-lib-qwen/qwen3.5", ContextWindow: 128 * 1024}, true)
+	want128 := piLocalPolicy{toolOutputMaxChars: 8000, fastStop: true, safeSendRewrite: true, zeroLLMCompaction: false}
+	if local128 != want128 {
+		t.Fatalf("local128 = %+v, want %+v", local128, want128)
+	}
+
+	localDefault := piLocalPolicyFor(RunSpec{Model: piDefaultModel, DefaultModel: "localmodels-byok/Qwen4-35B"}, false)
+	wantDefault := piLocalPolicy{toolOutputMaxChars: 4000, fastStop: true, safeSendRewrite: false, zeroLLMCompaction: true}
+	if localDefault != wantDefault {
+		t.Fatalf("localDefault = %+v, want %+v", localDefault, wantDefault)
+	}
+
+	if local32.fingerprint() == local128.fingerprint() || local32.fingerprint() == cloud.fingerprint() || local64NoHook.fingerprint() == local128.fingerprint() {
+		t.Fatalf("policy fingerprints collided: cloud=%q 32k=%q 64k=%q 128k=%q",
+			cloud.fingerprint(), local32.fingerprint(), local64NoHook.fingerprint(), local128.fingerprint())
+	}
+}
+
 func TestPiToolOutputBudgetEnvOnlyForManagedLocalModels(t *testing.T) {
+	prevMem := piHostTotalMemoryBytes
+	t.Cleanup(func() { piHostTotalMemoryBytes = prevMem })
+
 	argv := filepath.Join(t.TempDir(), "argv")
+	extension := filepath.Join(t.TempDir(), "extensions", "pi-mcp.mjs")
+	if err := os.MkdirAll(filepath.Dir(extension), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extension, []byte("// fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
-	budget := func(spec RunSpec) string {
+	h.runtime.(*piRuntime).profile.ManagedMCPExtension = extension
+
+	type observedPolicyEnv struct {
+		toolOutputMax     string
+		fastStop          string
+		safeSendRewrite   string
+		zeroLLMCompaction string
+	}
+	capture := func(spec RunSpec) observedPolicyEnv {
 		t.Helper()
 		_, outcome := piCollect(t, h.start(t.Context(), "go", spec))
 		if outcome.Status != statusCompleted {
 			t.Fatalf("run outcome = %+v", outcome)
 		}
-		data, err := os.ReadFile(argv + ".tool_output_max_chars")
-		if err != nil {
-			t.Fatal(err)
+		readField := func(suffix string) string {
+			t.Helper()
+			data, err := os.ReadFile(argv + suffix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(data)
 		}
-		return string(data)
+		return observedPolicyEnv{
+			toolOutputMax:     readField(".tool_output_max_chars"),
+			fastStop:          readField(".fast_stop"),
+			safeSendRewrite:   readField(".safe_send_rewrite"),
+			zeroLLMCompaction: readField(".zero_llm_compaction"),
+		}
 	}
-	if got := budget(RunSpec{Model: "localmodels-byok/Qwen4-35B-A3B"}); got != "4000" {
-		t.Fatalf("%s for managed local model = %q, want 4000", piToolOutputMaxCharsEnvKey, got)
+
+	piHostTotalMemoryBytes = func() uint64 { return 32 << 30 }
+	if got, want := capture(RunSpec{
+		Model:         "localmodels-byok/Qwen4-35B-A3B",
+		ContextWindow: 32 * 1024,
+		ShellTextHook: "/opt/linger/linger-computer-daemon",
+	}), (observedPolicyEnv{
+		toolOutputMax: "4000", fastStop: "1", safeSendRewrite: "1", zeroLLMCompaction: "1",
+	}); got != want {
+		t.Fatalf("32K local model with shell hook = %+v, want %+v", got, want)
 	}
-	if got := budget(RunSpec{Model: piDefaultModel, DefaultModel: "localmodels-byok/Qwen4-35B-A3B"}); got != "4000" {
-		t.Fatalf("%s for pi-default resolving to a local model = %q, want 4000", piToolOutputMaxCharsEnvKey, got)
+
+	if got, want := capture(RunSpec{
+		Model:         "localmodels-byok/Qwen4-35B-A3B",
+		ContextWindow: 128 * 1024,
+	}), (observedPolicyEnv{
+		toolOutputMax: "8000", fastStop: "1", safeSendRewrite: "<unset>", zeroLLMCompaction: "<unset>",
+	}); got != want {
+		t.Fatalf("128K local model without shell hook = %+v, want %+v", got, want)
 	}
-	if got := budget(RunSpec{Model: piDefaultModel}); got != "<unset>" {
-		t.Fatalf("%s for default cloud model = %q, want unset", piToolOutputMaxCharsEnvKey, got)
+
+	if got, want := capture(RunSpec{
+		Model:        piDefaultModel,
+		DefaultModel: "localmodels-byok/Qwen4-35B-A3B",
+	}), (observedPolicyEnv{
+		toolOutputMax: "4000", fastStop: "1", safeSendRewrite: "<unset>", zeroLLMCompaction: "1",
+	}); got != want {
+		t.Fatalf("pi-default resolving to local model = %+v, want %+v", got, want)
+	}
+
+	piHostTotalMemoryBytes = func() uint64 { return 16 << 30 }
+	if got, want := capture(RunSpec{
+		Model:         "localmodels-byok/Qwen4-35B-A3B",
+		ContextWindow: 64 * 1024,
+	}), (observedPolicyEnv{
+		toolOutputMax: "3000", fastStop: "1", safeSendRewrite: "<unset>", zeroLLMCompaction: "1",
+	}); got != want {
+		t.Fatalf("16GiB constrained host local model = %+v, want %+v", got, want)
+	}
+
+	if got, want := capture(RunSpec{
+		Model:         piDefaultModel,
+		ContextWindow: 32 * 1024,
+		ShellTextHook: "/opt/linger/linger-computer-daemon",
+	}), (observedPolicyEnv{
+		toolOutputMax: "<unset>", fastStop: "<unset>", safeSendRewrite: "<unset>", zeroLLMCompaction: "<unset>",
+	}); got != want {
+		t.Fatalf("default cloud model = %+v, want %+v", got, want)
 	}
 }

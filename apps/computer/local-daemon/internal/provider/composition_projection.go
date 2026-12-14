@@ -2,8 +2,10 @@ package provider
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
 type composition struct{ key, invocationID, activityID, title string }
@@ -69,6 +71,22 @@ func (projection *eventProjection) startComposition(message native.Event) []any 
 
 func (slot composition) finish(outcome string) any {
 	return map[string]any{"type": "activity.finished", "activity_id": slot.activityID, "outcome": outcome}
+}
+
+func (projection *eventProjection) updateComposition(message native.Event) []any {
+	i := projection.compositionIndex(message)
+	if i < 0 || projection.compositions[i].activityID == "" {
+		return nil
+	}
+	detail := strings.TrimSpace(redact.Text(message.Body))
+	if detail == "" {
+		return nil
+	}
+	return []any{map[string]any{
+		"type":        "activity.updated",
+		"activity_id": projection.compositions[i].activityID,
+		"detail":      detail,
+	}}
 }
 
 func (projection *eventProjection) finishComposition(message native.Event, outcome string) []any {

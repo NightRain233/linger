@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -954,4 +955,57 @@ func TestPiSteerDrainsConsumedAndSettledOnCloseAndCancel(t *testing.T) {
 	t.Run("settled_and_closed", func(t *testing.T) { runCase(t, "settled_and_closed") })
 	t.Run("consumed_and_canceled", func(t *testing.T) { runCase(t, "consumed_and_canceled") })
 	t.Run("settled_and_canceled", func(t *testing.T) { runCase(t, "settled_and_canceled") })
+}
+
+func TestPiShapeDiffersOnLocalPolicy(t *testing.T) {
+	prevMem := piHostTotalMemoryBytes
+	t.Cleanup(func() { piHostTotalMemoryBytes = prevMem })
+	piHostTotalMemoryBytes = func() uint64 { return 32 << 30 }
+
+	dir := t.TempDir()
+	profile := Profile{ManagedMCPExtension: "/opt/linger/extensions/pi-mcp.mjs"}
+	baseArgs := []string{"--mode", "rpc"}
+
+	localWithoutHook, err := piShapeFor("/usr/bin/pi", baseArgs, profile, RunSpec{
+		Dir:           dir,
+		Model:         "localmodels-byok/Qwen4-35B",
+		ContextWindow: 32 * 1024,
+	}, "sys", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localWithHook, err := piShapeFor("/usr/bin/pi", baseArgs, profile, RunSpec{
+		Dir:           dir,
+		Model:         "localmodels-byok/Qwen4-35B",
+		ContextWindow: 32 * 1024,
+		ShellTextHook: "/opt/linger/linger-computer-daemon",
+	}, "sys", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diffs := localWithoutHook.differs(localWithHook, false); !slices.Equal(diffs, []string{"local_policy"}) {
+		t.Fatalf("local hook toggle diffs = %v, want [local_policy]", diffs)
+	}
+
+	// Non-local models keep an empty local policy regardless of ShellTextHook.
+	cloudWithoutHook, err := piShapeFor("/usr/bin/pi", baseArgs, profile, RunSpec{
+		Dir:           dir,
+		Model:         piDefaultModel,
+		ContextWindow: 32 * 1024,
+	}, "sys", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloudWithHook, err := piShapeFor("/usr/bin/pi", baseArgs, profile, RunSpec{
+		Dir:           dir,
+		Model:         piDefaultModel,
+		ContextWindow: 32 * 1024,
+		ShellTextHook: "/opt/linger/linger-computer-daemon",
+	}, "sys", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diffs := cloudWithoutHook.differs(cloudWithHook, false); len(diffs) != 0 {
+		t.Fatalf("cloud hook toggle diffs = %v, want empty", diffs)
+	}
 }

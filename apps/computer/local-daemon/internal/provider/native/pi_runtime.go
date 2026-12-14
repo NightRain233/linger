@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -322,9 +321,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	if strings.TrimSpace(spec.UIFeaturesJSON) != "" && p.profile.ManagedMCPExtension != "" {
 		env[piUIFeaturesEnvKey] = strings.TrimSpace(spec.UIFeaturesJSON)
 	}
-	if piIsManagedLocalModel(spec) {
-		env[piToolOutputMaxCharsEnvKey] = strconv.Itoa(piLocalToolOutputMaxChars)
-	}
+	piLocalPolicyFor(spec, p.guardsShellText(spec)).applyEnv(env)
 	if p.profile.RetainProcessTemp != nil {
 		if releaseTemp, err = p.profile.RetainProcessTemp(); err != nil {
 			return nil, fmt.Errorf("Pi process temp directory could not be retained: %w", err)
@@ -430,11 +427,18 @@ func (p *piRuntime) canSyncMCP() bool {
 	return p.profile.ManagedMCPExtension != "" && piResidents.enabled()
 }
 
+// piGuardsShellText reports whether the managed extension runs the
+// shell-text-hook before the Run's shell calls (both POSIX bash and Windows
+// PowerShell).
+func piGuardsShellText(profile Profile, spec RunSpec) bool {
+	return strings.TrimSpace(spec.ShellTextHook) != "" && profile.ManagedMCPExtension != ""
+}
+
 // guardsShellText reports whether the managed extension runs the
 // shell-text-hook before the Run's shell calls (both POSIX bash and Windows
 // PowerShell).
 func (p *piRuntime) guardsShellText(spec RunSpec) bool {
-	return spec.ShellTextHook != "" && p.profile.ManagedMCPExtension != ""
+	return piGuardsShellText(p.profile, spec)
 }
 
 // piResolveProgram finds the Pi executable on the Daemon's own search path.

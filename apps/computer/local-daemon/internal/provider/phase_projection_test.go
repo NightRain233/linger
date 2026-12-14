@@ -360,3 +360,85 @@ func TestInterruptedResponsePhaseUsesRunOutcome(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestCompositionProgressProjection(t *testing.T) {
+	p := eventProjection{operationID: "op-1"}
+
+	start := p.project(native.Event{
+		Kind:           native.EventToolCallStart,
+		CompositionKey: "0:index:0",
+		ToolName:       "write",
+		ActivityKind:   native.ActivityFileChange,
+	})
+	if len(start) != 1 {
+		t.Fatalf("start = %+v", start)
+	}
+	phaseID := start[0].(map[string]any)["activity_id"].(string)
+
+	// Streaming progress projects onto the open composition's activity_id.
+	got := p.project(native.Event{
+		Kind:           native.EventToolProgress,
+		CompositionKey: "0:index:0",
+		Body:           "Writing app.go · 1.2 KB",
+	})
+	if len(got) != 1 {
+		t.Fatalf("progress = %+v", got)
+	}
+	upd := got[0].(map[string]any)
+	if upd["type"] != "activity.updated" || upd["activity_id"] != phaseID || upd["detail"] != "Writing app.go · 1.2 KB" {
+		t.Fatalf("unexpected progress event: %+v", upd)
+	}
+
+	// Empty body and unknown composition key are ignored.
+	if got := p.project(native.Event{Kind: native.EventToolProgress, CompositionKey: "0:index:0", Body: "   "}); len(got) != 0 {
+		t.Fatalf("blank body emitted %+v", got)
+	}
+	if got := p.project(native.Event{Kind: native.EventToolProgress, CompositionKey: "missing", Body: "Preparing tool · 300 B"}); len(got) != 0 {
+		t.Fatalf("unknown composition emitted %+v", got)
+	}
+
+	// Defense-in-depth: composition progress details are redacted before leaving projection.
+	secretGot := p.project(native.Event{
+		Kind:           native.EventToolProgress,
+		CompositionKey: "0:index:0",
+		Body:           "Writing sk-proj-1234567890abcdefghijklmno.json token=supersecret123 · 1.2 KB",
+	})
+	if len(secretGot) != 1 {
+		t.Fatalf("secret progress = %+v", secretGot)
+	}
+	secretDetail := secretGot[0].(map[string]any)["detail"].(string)
+	if strings.Contains(secretDetail, "sk-proj-1234567890abcdefghijklmno") || strings.Contains(secretDetail, "supersecret123") {
+		t.Fatalf("secret leaked in projected composition detail: %q", secretDetail)
+	}
+
+	// Starting tool execution closes the composition and opens the execution activity.
+	called := p.project(native.Event{
+		Kind:           native.EventToolCall,
+		CompositionKey: "0:index:0",
+		InvocationID:   "call-1",
+		ToolName:       "write",
+		ActivityKind:   native.ActivityFileChange,
+	})
+	if len(called) != 3 || called[0].(map[string]any)["activity_id"] != phaseID || called[0].(map[string]any)["type"] != "activity.finished" {
+		t.Fatalf("called = %+v", called)
+	}
+	execActivityID := called[2].(map[string]any)["activity_id"].(string)
+	if execActivityID == phaseID {
+		t.Fatalf("execution activity reused phase id %q", phaseID)
+	}
+
+	// Once composition finished, composition-only progress stops emitting.
+	if got := p.project(native.Event{Kind: native.EventToolProgress, CompositionKey: "0:index:0", Body: "Writing app.go · 2.0 KB"}); len(got) != 0 {
+		t.Fatalf("post-finish composition progress emitted %+v", got)
+	}
+
+	// Execution progress still targets the active tool's activity_id.
+	execProgress := p.project(native.Event{Kind: native.EventToolProgress, InvocationID: "call-1", Body: "Applying patch"})
+	if len(execProgress) != 1 {
+		t.Fatalf("exec progress = %+v", execProgress)
+	}
+	execUpd := execProgress[0].(map[string]any)
+	if execUpd["type"] != "activity.updated" || execUpd["activity_id"] != execActivityID || execUpd["detail"] != "Applying patch" {
+		t.Fatalf("unexpected exec progress: %+v", execUpd)
+	}
+}

@@ -798,10 +798,26 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
 - Codex runs `linger-computer-daemon shell-text-hook` as a
   PreToolUse hook for every shell command. Codex on Windows runs PowerShell,
   so it gets no hook.
-- Pi loads the managed extension (`extensions/pi-mcp.mjs`) for every Run. On
+- Pi loads the managed extension (`extensions/pi-mcp.mjs`, alongside sibling
+  modules including `pi-local-compaction.mjs`) for every Run. For Linger-managed
+  local models, the Daemon computes a resident-shape-tracked local policy
+  (`piLocalPolicy`) and injects `LINGER_PI_TOOL_OUTPUT_MAX_CHARS` (scaled from
+  host RAM and context window, with encoded-blob spill guards, bounded
+  `playground/.tool-output/*` read caps, and outline-preserving `SKILL.md`
+  excerpts), `LINGER_PI_FAST_STOP=1` (terminating the Pi turn loop cleanly on a
+  standalone successful final `teamhub message send` without `--continuing`),
+  `LINGER_PI_SAFE_SEND_REWRITE=1` (allowing `shell-text-hook` to rewrite simple
+  double-quoted `teamhub message send --content "..."` containing `$1`..`$9` or
+  backticks into `--file - <<'LINGER_MSG_...'` via AST-verified
+  `RewriteSimpleTeamHubSend`), and for compact local windows (`<= 64K`)
+  `LINGER_PI_ZERO_LLM_COMPACTION=1` (deterministic zero-LLM fallback for
+  automatic compactions); non-local models keep default behavior. While Pi
+  streams `toolcall_delta` frames, the Daemon also emits throttled public-safe
+  `activity.updated` progress (with redacted basenames for file edits) on the
+  active composition activity. On
   POSIX, before a `bash` call runs, it runs the shell text check (for calls
   naming `teamhub` with `$` or a backquote) and permission review on the
-  original command, then prepends `pipefail` for bash and zsh (skipping
+  original (or safely rewritten) command, then prepends `pipefail` for bash and zsh (skipping
   unsupported POSIX `sh` fallbacks) only after the call is allowed. Under
   `pipefail`, a producer killed by `SIGPIPE` when a downstream reader closes
   early (such as `| head`, exit `141`) or a non-zero upstream stage (such as
