@@ -47,6 +47,16 @@ export class ModelPlaces {
     return earliest;
   }
 
+  get foregroundWarmUntil(): number {
+    let latest = 0;
+    for (const { state } of this.#places) {
+      if (state.kind === "warm" && state.ownerRank <= INTERACTIVE_PRIORITY) {
+        latest = Math.max(latest, state.until);
+      }
+    }
+    return latest;
+  }
+
   select(
     owner: PlaceOwner,
     capacity: number,

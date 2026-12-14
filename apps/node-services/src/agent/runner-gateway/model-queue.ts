@@ -1082,11 +1082,35 @@ export class ModelQueue {
     now: number,
     probeCap?: number,
   ) {
+    const constrained = state.locality.foregroundHoldMs > 0;
+    const activeBackground = state.active - state.activeNonBackground;
+    const canPreemptBackground =
+      constrained &&
+      activeBackground > 0 &&
+      Boolean(this.onInteractiveWait) &&
+      this.canYieldBackground(state.endpoint);
+    const hasWaitingNonBackground =
+      constrained &&
+      state.waiting.some(
+        (waiter) =>
+          !isWaiterAborted(waiter) && !isBackgroundModelCall(waiter.kind),
+      );
+    const foregroundWarmUntil = constrained
+      ? state.places.foregroundWarmUntil
+      : 0;
     let earliestTakeoverDeadline = Infinity;
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
+      if (
+        (constrained &&
+          isBackgroundModelCall(waiter.kind) &&
+          state.activeNonBackground > 0) ||
+        (canPreemptBackground && !isBackgroundModelCall(waiter.kind))
+      ) {
+        continue;
+      }
       earliestTakeoverDeadline = Math.min(
         earliestTakeoverDeadline,
         this.#waiterLocalityDeadlineAt(state, waiter),
@@ -1096,6 +1120,15 @@ export class ModelQueue {
       if (isWaiterAborted(waiter)) continue;
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
+      if (constrained && isBackgroundModelCall(waiter.kind)) {
+        if (state.activeNonBackground > 0 || hasWaitingNonBackground) continue;
+        if (foregroundWarmUntil > now && now < earliestTakeoverDeadline) {
+          continue;
+        }
+      }
+      if (canPreemptBackground && !isBackgroundModelCall(waiter.kind)) {
+        continue;
+      }
       const place = state.places.select(
         waiter,
         Math.max(limit.value, cap),
@@ -1571,12 +1604,24 @@ export class ModelQueue {
 
   #requestYield(state: EndpointState, limit: AdaptiveLimit): void {
     if (!this.onInteractiveWait) return;
+    const constrained = state.locality.foregroundHoldMs > 0;
+    const activeBackground = state.active - state.activeNonBackground;
+    const yieldAllBackground =
+      constrained &&
+      activeBackground > 0 &&
+      this.canYieldBackground(state.endpoint);
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       const priority = waiter.priority();
       const excess = state.active - waiterCap(limit, waiter);
       if (priority <= INTERACTIVE_PRIORITY && excess >= 0) {
-        this.onInteractiveWait(state.endpoint, priority, excess + 1);
+        this.onInteractiveWait(
+          state.endpoint,
+          priority,
+          yieldAllBackground
+            ? Math.max(excess + 1, activeBackground)
+            : excess + 1,
+        );
         return;
       }
       if (
@@ -1584,7 +1629,15 @@ export class ModelQueue {
         state.activeNonBackground === 0 &&
         excess > 0
       ) {
-        this.onInteractiveWait(state.endpoint, priority, excess);
+        this.onInteractiveWait(
+          state.endpoint,
+          priority,
+          yieldAllBackground ? Math.max(excess, activeBackground) : excess,
+        );
+        return;
+      }
+      if (yieldAllBackground && !isBackgroundModelCall(waiter.kind)) {
+        this.onInteractiveWait(state.endpoint, priority, activeBackground);
         return;
       }
     }

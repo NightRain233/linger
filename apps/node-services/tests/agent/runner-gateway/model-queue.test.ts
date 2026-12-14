@@ -255,28 +255,375 @@ describe("ModelQueue", () => {
       },
     );
 
-    it.each([task, call("memory")])(
-      "admits $kind to a cold place and preserves the warm conversation",
-      async (work) => {
-        const queue = createQueue(undefined, 2);
-        const conversation = { ...run(), affinity: "chat-session" };
-        const first = await queue.acquire(pi, conversation, signal);
-        first.release(done);
-        const cold = track(queue.acquire(pi, work, signal));
-        const switching = track(queue.acquire(pi, task, signal));
+    it("admits task to a cold place and preserves the warm conversation", async () => {
+      const queue = createQueue(undefined, 2);
+      const conversation = { ...run(), affinity: "chat-session" };
+      const first = await queue.acquire(pi, conversation, signal);
+      first.release(done);
+      const cold = track(queue.acquire(pi, task, signal));
+      const switching = track(queue.acquire(pi, task, signal));
+      await flush();
+      expect(cold.value).toBeDefined();
+      expect(switching.value).toBeUndefined();
+      const same = track(queue.acquire(pi, conversation, signal));
+      await flush();
+      expect(same.value).toBeDefined();
+      same.value!.release(done);
+      cold.value!.release(done);
+      await flush();
+      expect(switching.value).toBeDefined();
+      switching.value!.release(done);
+    });
+
+    it.each([2, 3])(
+      "blocks background calls from entering a free cold slot while a foreground chat is active on a constrained %d-slot endpoint",
+      async (capacity) => {
+        const queue = createQueue(undefined, capacity);
+        const chat = await queue.acquire(pi, run(), signal);
+        const memory = track(queue.acquire(pi, call("memory"), signal));
+        const agentMemory = track(
+          queue.acquire(pi, call("agent_memory"), signal),
+        );
         await flush();
-        expect(cold.value).toBeDefined();
-        expect(switching.value).toBeUndefined();
-        const same = track(queue.acquire(pi, conversation, signal));
-        await flush();
-        expect(same.value).toBeDefined();
-        same.value!.release(done);
-        cold.value!.release(done);
-        await flush();
-        expect(switching.value).toBeDefined();
-        switching.value!.release(done);
+        expect(memory.value).toBeUndefined();
+        expect(agentMemory.value).toBeUndefined();
+
+        chat.release(done);
+        await vi.advanceTimersByTimeAsync(quietMs - 1);
+        expect(agentMemory.value).toBeUndefined();
+        expect(memory.value).toBeUndefined();
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(agentMemory.value).toBeDefined();
+        if (capacity === 2) {
+          expect(memory.value).toBeUndefined();
+          agentMemory.value!.release(done);
+          await flush();
+        } else {
+          agentMemory.value!.release(done);
+        }
+        expect(memory.value).toBeDefined();
+        memory.value!.release(done);
       },
     );
+
+    it("does not let an older blocked background waiter trigger early warm-slot takeover on a constrained 3-slot endpoint", async () => {
+      const queue = createQueue(undefined, 3);
+      const chat1 = await queue.acquire(
+        pi,
+        { ...run("chat-1"), affinity: "chat-1" },
+        signal,
+      );
+      const chat2 = await queue.acquire(
+        pi,
+        { ...run("chat-2"), affinity: "chat-2" },
+        signal,
+      );
+      const chat3 = await queue.acquire(
+        pi,
+        { ...run("chat-3"), affinity: "chat-3" },
+        signal,
+      );
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      chat2.release(done);
+      chat3.release(done);
+
+      // Advance past memory's own deadline while chat1 stays active and chat2/chat3 stay warm.
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(memory.value).toBeUndefined();
+      const pendingTask = track(queue.acquire(pi, task, signal));
+      await flush();
+      expect(pendingTask.value).toBeUndefined();
+
+      // Task waits until chat2/chat3 warm windows expire at t=35s rather than evicting early.
+      await vi.advanceTimersByTimeAsync(13_999);
+      expect(pendingTask.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pendingTask.value).toBeDefined();
+      expect(memory.value).toBeUndefined();
+
+      chat1.release(done);
+      await flush();
+      expect(memory.value).toBeUndefined();
+      pendingTask.value!.release(done);
+      await flush();
+      expect(memory.value).toBeDefined();
+      memory.value!.release(done);
+    });
+
+    it("blocks background calls across all slots during foreground quiet windows, including staggered expiries", async () => {
+      const queue = createQueue(undefined, 2);
+      const chat = await queue.acquire(
+        pi,
+        { ...run(), affinity: "chat-1" },
+        signal,
+      );
+      chat.release(done);
+
+      const agentMemory = track(
+        queue.acquire(pi, call("agent_memory"), signal),
+      );
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+      await vi.advanceTimersByTimeAsync(quietMs - 1);
+      expect(agentMemory.value).toBeUndefined();
+      expect(memory.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(agentMemory.value).toBeDefined();
+      expect(memory.value).toBeUndefined();
+      agentMemory.value!.release(done);
+      await flush();
+      expect(memory.value).toBeDefined();
+      memory.value!.release(done);
+
+      // Staggered warm expiry across two foreground chats: waits until the later expiry.
+      const a = await queue.acquire(pi, { ...run(), affinity: "a" }, signal);
+      const b = await queue.acquire(pi, { ...run(), affinity: "b" }, signal);
+      a.release(done);
+      await vi.advanceTimersByTimeAsync(5_000);
+      b.release(done);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const deferred = track(queue.acquire(pi, call("memory"), signal));
+
+      // Place a expires at t=20s leaving a free cold slot, but place b is still warm until t=25s.
+      await vi.advanceTimersByTimeAsync(quietMs - 10_000);
+      expect(deferred.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(deferred.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(deferred.value).toBeDefined();
+      deferred.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("bounds starvation for a waiting background call into the cold slot without evicting the warm conversation", async () => {
+      const queue = createQueue(undefined, 2);
+      const conversation = { ...run(), affinity: "chat-session" };
+      const first = await queue.acquire(pi, conversation, signal);
+      first.release(done);
+      const memory = track(queue.acquire(pi, call("memory"), signal));
+
+      for (let turn = 1; turn <= 3; turn++) {
+        await vi.advanceTimersByTimeAsync(5_000);
+        const turnLease = await queue.acquire(pi, conversation, signal);
+        expect(memory.value).toBeUndefined();
+        turnLease.release(done);
+        expect(memory.value).toBeUndefined();
+      }
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(memory.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(memory.value).toBeDefined();
+
+      // The warm conversation stays protected on slot 1 while memory runs in the cold slot.
+      const switching = track(queue.acquire(pi, task, signal));
+      await flush();
+      expect(switching.value).toBeUndefined();
+      const same = track(queue.acquire(pi, conversation, signal));
+      await flush();
+      expect(same.value).toBeDefined();
+      same.value!.release(done);
+      memory.value!.release(done);
+      await flush();
+      expect(switching.value).toBeDefined();
+      switching.value!.release(done);
+
+      // If foreground stays active past memory's own deadline, memory waits until foreground is idle.
+      const heldChat = await queue.acquire(pi, conversation, signal);
+      const deferred = track(queue.acquire(pi, call("memory"), signal));
+      await vi.advanceTimersByTimeAsync(quietMs + 1);
+      expect(deferred.value).toBeUndefined();
+      heldChat.release(done);
+      await flush();
+      expect(deferred.value).toBeDefined();
+      deferred.value!.release(done);
+    });
+
+    it.each([1, 2])(
+      "preserves background priority order when an older lower-priority background waiter expires during a foreground quiet window on a constrained %d-slot endpoint",
+      async (capacity) => {
+        const queue = createQueue(undefined, capacity);
+        const chatA = await queue.acquire(
+          pi,
+          { ...run("chat-a"), affinity: "room-a" },
+          signal,
+        );
+        // wiki (rank 70) queues at t=0 -> deadline = 20s.
+        const wiki = track(queue.acquire(pi, call("wiki", "wiki-1"), signal));
+        await flush();
+        expect(wiki.value).toBeUndefined();
+
+        // agent_memory (rank 30) queues at t=15s -> deadline = 35s.
+        await vi.advanceTimersByTimeAsync(15_000);
+        const agentMemory = track(
+          queue.acquire(pi, call("agent_memory", "am-1"), signal),
+        );
+        await flush();
+        expect(agentMemory.value).toBeUndefined();
+
+        // chatA releases at t=25s leaving a warm slot until 45s.
+        // wiki's deadline (20s) has expired, so agent_memory (rank 30) must admit ahead of wiki (rank 70).
+        await vi.advanceTimersByTimeAsync(10_000);
+        chatA.release(done);
+        await flush();
+        expect(agentMemory.value).toBeDefined();
+        expect(wiki.value).toBeUndefined();
+
+        agentMemory.value!.release(done);
+        await flush();
+        expect(wiki.value).toBeDefined();
+        wiki.value!.release(done);
+      },
+    );
+
+    it.each([run(), task])(
+      "requests yielding all active background calls in one pass during a constrained probe wave for $kind",
+      async (foregroundWork) => {
+        const asked = vi.fn();
+        const queue = new ModelQueue(
+          () => ({ initial: 2, max: 8 }),
+          Date.now,
+          asked,
+          undefined,
+          () => true,
+          () => quietMs,
+        );
+        for (let i = 0; i < 3; i++) {
+          const sample = await queue.acquire(
+            pi,
+            call("memory", `seed-${i}`),
+            signal,
+          );
+          await vi.advanceTimersByTimeAsync(2_000);
+          queue.observe(pi, callLatency(500));
+          sample.release(done);
+        }
+
+        const b1 = await queue.acquire(pi, call("memory", "b1"), signal);
+        const b2 = track(queue.acquire(pi, call("wiki", "b2"), signal));
+        const b3 = track(queue.acquire(pi, call("wiki", "b3"), signal));
+        await flush();
+        expect(b2.value).toBeDefined();
+        expect(b3.value).toBeDefined();
+
+        const fg = track(queue.acquire(pi, foregroundWork, signal));
+        await flush();
+        expect(fg.value).toBeUndefined();
+        expect(asked).toHaveBeenCalledTimes(1);
+        expect(asked).toHaveBeenCalledWith(pi, foregroundWork.priority, 3);
+
+        b1.release({ outcome: "yielded" });
+        await flush();
+        expect(fg.value).toBeUndefined();
+        b2.value!.release({ outcome: "yielded" });
+        await flush();
+        expect(fg.value).toBeUndefined();
+        b3.value!.release({ outcome: "yielded" });
+        await flush();
+        expect(fg.value).toBeDefined();
+        fg.value!.release(done);
+      },
+    );
+
+    it.each([run(), task])(
+      "preempts active background work for $kind on a constrained 2-slot endpoint when yieldable, and falls back to the cold slot when not",
+      async (foregroundWork) => {
+        const asked = vi.fn();
+        const preemptingQueue = new ModelQueue(
+          () => ({ ...fixed(2), pinned: true }),
+          Date.now,
+          asked,
+          undefined,
+          () => true,
+          () => quietMs,
+        );
+        const bg = await preemptingQueue.acquire(
+          pi,
+          call("agent_memory"),
+          signal,
+        );
+        const fg = track(preemptingQueue.acquire(pi, foregroundWork, signal));
+        await flush();
+        expect(fg.value).toBeUndefined();
+        expect(asked).toHaveBeenCalledWith(pi, foregroundWork.priority, 1);
+
+        bg.release({ outcome: "yielded" });
+        await flush();
+        expect(fg.value).toBeDefined();
+        fg.value!.release(done);
+
+        const nonYieldAsked = vi.fn();
+        const fallbackQueue = new ModelQueue(
+          () => ({ ...fixed(2), pinned: true }),
+          Date.now,
+          nonYieldAsked,
+          undefined,
+          () => false,
+          () => quietMs,
+        );
+        const uncancelableBg = await fallbackQueue.acquire(
+          pi,
+          call("agent_memory"),
+          signal,
+        );
+        const fallbackFg = track(
+          fallbackQueue.acquire(pi, foregroundWork, signal),
+        );
+        await flush();
+        expect(fallbackFg.value).toBeDefined();
+        expect(nonYieldAsked).not.toHaveBeenCalled();
+        uncancelableBg.release(done);
+        fallbackFg.value!.release(done);
+      },
+    );
+
+    it("runs memory and chat concurrently on an unconstrained 2-slot endpoint", async () => {
+      const asked = vi.fn();
+      const queue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        asked,
+        undefined,
+        () => true,
+        () => 0,
+      );
+      const memory = await queue.acquire(pi, call("memory"), signal);
+      const chat = track(queue.acquire(pi, run(), signal));
+      await flush();
+      expect(chat.value).toBeDefined();
+      expect(asked).not.toHaveBeenCalled();
+      chat.value!.release(done);
+      memory.release(done);
+    });
+
+    it("advances background chain steps normally on an idle constrained 2-slot endpoint", async () => {
+      const queue = createQueue(undefined, 2);
+      const chain = new AbortController();
+      const step1 = await queue.acquire(
+        pi,
+        { ...call("memory", "s1"), chain: chain.signal },
+        signal,
+      );
+      step1.release(done);
+      const step2 = track(
+        queue.acquire(
+          pi,
+          { ...call("memory", "s2"), chain: chain.signal },
+          signal,
+        ),
+      );
+      await flush();
+      expect(step2.value).toBeDefined();
+      step2.value!.release(done);
+
+      // A background chain warm hold does not contribute to foregroundWarmUntil.
+      const other = track(queue.acquire(pi, call("wiki"), signal));
+      await flush();
+      expect(other.value).toBeDefined();
+      other.value!.release(done);
+      chain.abort();
+    });
 
     it("wakes each place at its own expiry using one endpoint timer", async () => {
       const queue = createQueue(undefined, 2);
