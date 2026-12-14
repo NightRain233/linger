@@ -247,11 +247,18 @@ func WithRequestAuthorization(ctx context.Context, authorize func(context.Contex
 	return context.WithValue(ctx, requestAuthorizationKey{}, authorize)
 }
 
+// AuthorizeRequest invokes the authorization hook attached by
+// WithRequestAuthorization, returning nil when none is attached.
+func AuthorizeRequest(ctx context.Context) error {
+	if authorize, ok := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error); ok && authorize != nil {
+		return authorize(ctx)
+	}
+	return nil
+}
+
 func reserveProviderAttempt(ctx context.Context) error {
-	if authorize, ok := ctx.Value(requestAuthorizationKey{}).(func(context.Context) error); ok {
-		if err := authorize(ctx); err != nil {
-			return err
-		}
+	if err := AuthorizeRequest(ctx); err != nil {
+		return err
 	}
 	if reserve := providerAttemptReservationFromContext(ctx); reserve != nil {
 		return reserve(ctx)
@@ -427,10 +434,10 @@ func (c *Client) CreateConnectionLink(ctx context.Context, authConfigID, account
 	}
 	body := map[string]string{"auth_config_id": authConfigID, "user_id": c.UserIDForAccount(accountID)}
 	callback := c.callbackURL
-	if desktop, ok := ctx.Value(desktopCallbackKey{}).(string); ok {
+	if desktop, ok := DesktopOAuthCallback(ctx); ok {
 		callback = desktop
 	}
-	if omit, _ := ctx.Value(omitLoopbackCallbackKey{}).(bool); omit && isLoopbackCallbackURL(callback) {
+	if OmitLoopbackOAuthCallback(ctx) && IsLoopbackCallbackURL(callback) {
 		callback = ""
 	}
 	if callback != "" {

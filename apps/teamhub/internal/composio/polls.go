@@ -2,6 +2,7 @@ package composio
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -500,6 +501,41 @@ type GoogleCalendarChange struct {
 	Location    string
 }
 
+// DecodeGoogleCalendarChanges decodes and normalizes an incremental Google
+// Calendar events.list response body and rejects a repeated page token.
+func DecodeGoogleCalendarChanges(body []byte, prevPageToken string) ([]GoogleCalendarChange, string, error) {
+	var wire googleCalendarEventsWire
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil, "", errors.New("Google Calendar changes response was invalid")
+	}
+	return normalizeGoogleCalendarChanges(wire, prevPageToken)
+}
+
+func normalizeGoogleCalendarChanges(wire googleCalendarEventsWire, prevPageToken string) ([]GoogleCalendarChange, string, error) {
+	if prevPageToken != "" && prevPageToken == wire.NextPageToken {
+		return nil, "", errors.New("Google Calendar returned a repeated page token")
+	}
+	out := make([]GoogleCalendarChange, 0, len(wire.Items))
+	for _, item := range wire.Items {
+		change := GoogleCalendarChange{ID: item.ID, Summary: item.Summary, Status: item.Status}
+		if t, err := time.Parse(time.RFC3339Nano, item.Updated); err == nil {
+			change.Updated = t
+		}
+		if t, err := time.Parse(time.RFC3339Nano, item.Created); err == nil {
+			change.Created = t
+		}
+		change.Start = googleCalendarTime(item.Start, item.OriginalStartTime)
+		change.End = googleCalendarTime(item.End, googleCalendarDateWire{})
+		change.Organizer = item.Organizer.Email
+		change.Description = pollTextBody(htmlText(item.Description), false)
+		change.Location = item.Location
+		out = append(out, change)
+	}
+	return out, wire.NextPageToken, nil
+}
+
+// ListGoogleCalendarChanges reads one incremental page of Google Calendar
+// event changes since updatedMin through the Composio proxy.
 func (c *Client) ListGoogleCalendarChanges(ctx context.Context, connectedAccountID, calendarID string, updatedMin time.Time, pageToken string) ([]GoogleCalendarChange, string, error) {
 	parameters := []proxyParameter{
 		{Name: "maxResults", Value: "50", Type: "query"},
@@ -521,26 +557,7 @@ func (c *Client) ListGoogleCalendarChanges(ctx context.Context, connectedAccount
 		}
 		return nil, "", err
 	}
-	if pageToken != "" && pageToken == wire.NextPageToken {
-		return nil, "", errors.New("Google Calendar returned a repeated page token")
-	}
-	out := make([]GoogleCalendarChange, 0, len(wire.Items))
-	for _, item := range wire.Items {
-		change := GoogleCalendarChange{ID: item.ID, Summary: item.Summary, Status: item.Status}
-		if t, err := time.Parse(time.RFC3339Nano, item.Updated); err == nil {
-			change.Updated = t
-		}
-		if t, err := time.Parse(time.RFC3339Nano, item.Created); err == nil {
-			change.Created = t
-		}
-		change.Start = googleCalendarTime(item.Start, item.OriginalStartTime)
-		change.End = googleCalendarTime(item.End, googleCalendarDateWire{})
-		change.Organizer = item.Organizer.Email
-		change.Description = pollTextBody(htmlText(item.Description), false)
-		change.Location = item.Location
-		out = append(out, change)
-	}
-	return out, wire.NextPageToken, nil
+	return normalizeGoogleCalendarChanges(wire, pageToken)
 }
 
 func googleCalendarTime(primary, fallback googleCalendarDateWire) string {

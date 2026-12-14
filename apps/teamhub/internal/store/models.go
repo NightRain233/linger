@@ -845,6 +845,34 @@ type GmailCanvasDraftLease struct {
 	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
 }
 
+type GoogleOauthCredential struct {
+	UpstreamID      string             `json:"upstream_id"`
+	AccountID       string             `json:"account_id"`
+	AuthMode        string             `json:"auth_mode"`
+	GrantedScopes   []string           `json:"granted_scopes"`
+	TokenCiphertext []byte             `json:"token_ciphertext"`
+	GoogleSub       pgtype.Text        `json:"google_sub"`
+	Email           pgtype.Text        `json:"email"`
+	RevokedAt       pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+type GoogleOauthState struct {
+	StateHash              []byte             `json:"state_hash"`
+	UpstreamID             string             `json:"upstream_id"`
+	AccountID              string             `json:"account_id"`
+	PkceVerifierCiphertext []byte             `json:"pkce_verifier_ciphertext"`
+	RedirectUri            string             `json:"redirect_uri"`
+	PostAuthRedirectUrl    pgtype.Text        `json:"post_auth_redirect_url"`
+	RequestedScopes        []string           `json:"requested_scopes"`
+	ExpiresAt              pgtype.Timestamptz `json:"expires_at"`
+	ConsumedAt             pgtype.Timestamptz `json:"consumed_at"`
+	FailedAt               pgtype.Timestamptz `json:"failed_at"`
+	ErrorCode              pgtype.Text        `json:"error_code"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+}
+
 type ImChannelBinding struct {
 	ID                string             `json:"id"`
 	TenantID          string             `json:"tenant_id"`

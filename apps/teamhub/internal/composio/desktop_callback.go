@@ -39,6 +39,26 @@ func WithoutLoopbackOAuthCallback(ctx context.Context) context.Context {
 	return context.WithValue(ctx, omitLoopbackCallbackKey{}, true)
 }
 
+// DesktopOAuthCallback returns the validated one-time desktop loopback callback
+// URL attached by WithDesktopOAuthCallback, if any.
+func DesktopOAuthCallback(ctx context.Context) (string, bool) {
+	callback, ok := ctx.Value(desktopCallbackKey{}).(string)
+	return callback, ok && callback != ""
+}
+
+// OmitLoopbackOAuthCallback reports whether loopback OAuth callbacks should be
+// omitted for this request.
+func OmitLoopbackOAuthCallback(ctx context.Context) bool {
+	omit, _ := ctx.Value(omitLoopbackCallbackKey{}).(bool)
+	return omit
+}
+
+// IsLoopbackCallbackURL reports whether raw is a URL whose host is a loopback
+// address or localhost.
+func IsLoopbackCallbackURL(raw string) bool {
+	return isLoopbackCallbackURL(raw)
+}
+
 func isLoopbackCallbackURL(raw string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {

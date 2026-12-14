@@ -144,8 +144,14 @@ type ExternalAppsConfig struct {
 	// an optional Composio-compatible API origin, so a deployment can run
 	// connected apps against a self-hosted provider instead of the Composio
 	// API. Empty is the Composio API; tests point it at a fake provider.
-	ComposioBaseURL             string
-	ComposioAPIKey              string
+	ComposioBaseURL string
+	ComposioAPIKey  string
+	// GoogleOAuthClientID is GOOGLE_OAUTH_CLIENT_ID: the OAuth 2.0 client ID
+	// for native BYO Google Calendar connections.
+	GoogleOAuthClientID string
+	// GoogleOAuthClientSecret is GOOGLE_OAUTH_CLIENT_SECRET: the OAuth 2.0
+	// client secret paired with GoogleOAuthClientID.
+	GoogleOAuthClientSecret     string
 	SecretEncryptionKey         string // base64 32-byte key; encrypts the Composio API key saved in the product
 	MaxRetryAfter               time.Duration
 	AppImportProviderCallBudget int
@@ -388,6 +394,8 @@ func applyEnvironment(cfg *Config) {
 	setNonemptyEnvironment(&cfg.ExternalApps.ComposioEnvironmentKey, "TEAMHUB_COMPOSIO_ENVIRONMENT_KEY")
 	setNonemptyEnvironment(&cfg.ExternalApps.ComposioAPIKey, "COMPOSIO_API_KEY")
 	setNonemptyEnvironment(&cfg.ExternalApps.ComposioBaseURL, "TEAMHUB_COMPOSIO_BASE_URL")
+	setNonemptyEnvironment(&cfg.ExternalApps.GoogleOAuthClientID, "GOOGLE_OAUTH_CLIENT_ID")
+	setNonemptyEnvironment(&cfg.ExternalApps.GoogleOAuthClientSecret, "GOOGLE_OAUTH_CLIENT_SECRET")
 	setNonemptyEnvironment(&cfg.ExternalApps.SecretEncryptionKey, "TEAMHUB_SECRET_ENCRYPTION_KEY")
 	setNonemptyEnvironment(&cfg.LocalIdentityKey, "TEAMHUB_LOCAL_IDENTITY_KEY")
 	setNonemptyEnvironment(&cfg.WriteFenceFile, "TEAMHUB_WRITE_FENCE_FILE")

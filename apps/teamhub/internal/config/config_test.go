@@ -24,6 +24,8 @@ var teamhubEnvironment = []string{
 	"TEAMHUB_ARTIFACT_STORAGE_ROOT",
 	"TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN",
 	"COMPOSIO_API_KEY",
+	"GOOGLE_OAUTH_CLIENT_ID",
+	"GOOGLE_OAUTH_CLIENT_SECRET",
 	"TEAMHUB_LOCAL_IDENTITY_KEY",
 	"TEAMHUB_COMPOSIO_ENVIRONMENT_KEY",
 	"WEB_PUBLIC_ORIGIN",
@@ -400,6 +402,8 @@ func TestLoadAllExistingEnvironmentOverrides(t *testing.T) {
 		"TEAMHUB_ARTIFACT_STORAGE_ROOT":          "environment-artifacts",
 		"TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN": "https://preview.environment.test",
 		"COMPOSIO_API_KEY":                       "test-composio-key",
+		"GOOGLE_OAUTH_CLIENT_ID":                 "test-google-client-id",
+		"GOOGLE_OAUTH_CLIENT_SECRET":             "test-google-client-secret",
 		"TEAMHUB_COMPOSIO_ENVIRONMENT_KEY":       "ci",
 	}
 	for name, value := range values {
@@ -422,6 +426,9 @@ func TestLoadAllExistingEnvironmentOverrides(t *testing.T) {
 	}
 	if cfg.ExternalApps.ComposioAPIKey != "test-composio-key" || cfg.ExternalApps.ComposioEnvironmentKey != "ci" {
 		t.Fatalf("unexpected Composio environment config: %+v", cfg)
+	}
+	if cfg.ExternalApps.GoogleOAuthClientID != "test-google-client-id" || cfg.ExternalApps.GoogleOAuthClientSecret != "test-google-client-secret" {
+		t.Fatalf("unexpected Google OAuth environment config: %+v", cfg.ExternalApps)
 	}
 	if !reflect.DeepEqual(cfg.CORSAllowedOrigins, []string{"https://teamhub.environment.test"}) {
 		t.Fatalf("unexpected CORS environment config: %+v", cfg)

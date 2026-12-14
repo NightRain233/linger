@@ -3,11 +3,52 @@ package composio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 )
+
+func TestGoogleCalendarDecodersAndAuthorizeRequest(t *testing.T) {
+	if err := AuthorizeRequest(context.Background()); err != nil {
+		t.Fatalf("AuthorizeRequest(empty) = %v", err)
+	}
+	sentinel := errors.New("denied")
+	ctx := WithRequestAuthorization(context.Background(), func(context.Context) error { return sentinel })
+	if err := AuthorizeRequest(ctx); !errors.Is(err, sentinel) {
+		t.Fatalf("AuthorizeRequest() = %v, want %v", err, sentinel)
+	}
+
+	identity, err := DecodeGoogleCalendarIdentity([]byte(`{"id":"alice@example.com","summary":"","timeZone":"UTC","primary":true}`))
+	if err != nil || identity.CalendarID != "alice@example.com" || identity.Label != "alice@example.com" {
+		t.Fatalf("DecodeGoogleCalendarIdentity() = (%+v, %v)", identity, err)
+	}
+	if _, err := DecodeGoogleCalendarIdentity([]byte(`{"id":"alice@example.com","primary":false}`)); err == nil {
+		t.Fatal("non-primary calendar accepted as identity")
+	}
+
+	list, err := DecodeGoogleCalendarList([]byte(`{"items":[{"id":"cal1","summary":"Work","timeZone":"UTC","accessRole":"owner","primary":true,"selected":true}],"nextPageToken":"p2"}`))
+	if err != nil || len(list.Calendars) != 1 || list.NextPageToken != "p2" {
+		t.Fatalf("DecodeGoogleCalendarList() = (%+v, %v)", list, err)
+	}
+	if _, err := DecodeGoogleCalendarList([]byte(`{"items":[{"id":"cal1","summary":"FreeBusy","accessRole":"freeBusyReader"}]}`)); err == nil {
+		t.Fatal("unreadable calendar role accepted")
+	}
+
+	events, err := DecodeGoogleCalendarEvents([]byte(`{"items":[{"id":"e1","status":"confirmed","summary":"Standup","start":{"dateTime":"2026-06-01T09:00:00Z"},"end":{"dateTime":"2026-06-01T09:30:00Z"}}],"nextPageToken":"ep2"}`))
+	if err != nil || len(events.Events) != 1 || events.NextPageToken != "ep2" {
+		t.Fatalf("DecodeGoogleCalendarEvents() = (%+v, %v)", events, err)
+	}
+
+	changes, next, err := DecodeGoogleCalendarChanges([]byte(`{"items":[{"id":"e1","status":"confirmed","summary":"Standup","description":"<p>Hello <b>world</b></p>","start":{"dateTime":"2026-06-01T09:00:00Z"}}],"nextPageToken":"cp2"}`), "cp1")
+	if err != nil || len(changes) != 1 || next != "cp2" || changes[0].Description != "Hello world" {
+		t.Fatalf("DecodeGoogleCalendarChanges() = (%+v, %q, %v)", changes, next, err)
+	}
+	if _, _, err := DecodeGoogleCalendarChanges([]byte(`{"items":[],"nextPageToken":"same"}`), "same"); err == nil {
+		t.Fatal("repeated pageToken accepted")
+	}
+}
 
 func TestGoogleCalendarImportsExplicitlyZonedLocalTimes(t *testing.T) {
 	for _, tc := range []struct {

@@ -12,6 +12,24 @@ func TestDesktopOAuthCallbackAllowsOnlyOneTimeLoopbackAddresses(t *testing.T) {
 	if err != nil || ctx.Value(desktopCallbackKey{}) != valid {
 		t.Fatalf("valid callback rejected: %v", err)
 	}
+	if got, ok := DesktopOAuthCallback(ctx); !ok || got != valid {
+		t.Fatalf("DesktopOAuthCallback() = (%q, %v), want (%q, true)", got, ok, valid)
+	}
+	if _, ok := DesktopOAuthCallback(context.Background()); ok {
+		t.Fatal("DesktopOAuthCallback(empty) = true, want false")
+	}
+	if OmitLoopbackOAuthCallback(context.Background()) {
+		t.Fatal("OmitLoopbackOAuthCallback(empty) = true, want false")
+	}
+	if !OmitLoopbackOAuthCallback(WithoutLoopbackOAuthCallback(context.Background())) {
+		t.Fatal("OmitLoopbackOAuthCallback(WithoutLoopbackOAuthCallback) = false, want true")
+	}
+	if !IsLoopbackCallbackURL("http://localhost:3000/callback") || !IsLoopbackCallbackURL("http://127.0.0.1:8080/cb") {
+		t.Fatal("expected loopback URLs to be recognized")
+	}
+	if IsLoopbackCallbackURL("https://app.example.test/callback") {
+		t.Fatal("non-loopback URL misclassified as loopback")
+	}
 	for _, url := range []string{
 		strings.Replace(valid, "127.0.0.1", "localhost", 1),
 		strings.Replace(valid, "127.0.0.1", "example.test", 1),

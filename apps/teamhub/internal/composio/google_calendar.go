@@ -2,6 +2,7 @@ package composio
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -54,16 +55,24 @@ type GoogleCalendarEventPage struct {
 	NextPageToken string
 }
 
-func (c *Client) IdentifyGoogleCalendar(ctx context.Context, connectedAccountID string) (GoogleCalendarIdentity, error) {
-	var wire struct {
-		ID       string `json:"id"`
-		Summary  string `json:"summary"`
-		TimeZone string `json:"timeZone"`
-		Primary  bool   `json:"primary"`
+type googleCalendarIdentityWire struct {
+	ID       string `json:"id"`
+	Summary  string `json:"summary"`
+	TimeZone string `json:"timeZone"`
+	Primary  bool   `json:"primary"`
+}
+
+// DecodeGoogleCalendarIdentity decodes and validates a Google Calendar primary
+// calendarList entry response body.
+func DecodeGoogleCalendarIdentity(body []byte) (GoogleCalendarIdentity, error) {
+	var wire googleCalendarIdentityWire
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return GoogleCalendarIdentity{}, errors.New("Google Calendar identity response was invalid")
 	}
-	if err := c.proxy(ctx, proxyRequest{ConnectedAccountID: connectedAccountID, Endpoint: "/users/me/calendarList/primary", Method: http.MethodGet}, &wire, "identify Google Calendar account"); err != nil {
-		return GoogleCalendarIdentity{}, err
-	}
+	return normalizeGoogleCalendarIdentity(wire)
+}
+
+func normalizeGoogleCalendarIdentity(wire googleCalendarIdentityWire) (GoogleCalendarIdentity, error) {
 	if wire.ID == "" || !wire.Primary {
 		return GoogleCalendarIdentity{}, errors.New("Google Calendar identity response was incomplete")
 	}
@@ -74,6 +83,51 @@ func (c *Client) IdentifyGoogleCalendar(ctx context.Context, connectedAccountID 
 	return GoogleCalendarIdentity{CalendarID: wire.ID, Label: label, TimeZone: wire.TimeZone}, nil
 }
 
+// IdentifyGoogleCalendar fetches the connected account's primary Google
+// Calendar metadata through the Composio proxy.
+func (c *Client) IdentifyGoogleCalendar(ctx context.Context, connectedAccountID string) (GoogleCalendarIdentity, error) {
+	var wire googleCalendarIdentityWire
+	if err := c.proxy(ctx, proxyRequest{ConnectedAccountID: connectedAccountID, Endpoint: "/users/me/calendarList/primary", Method: http.MethodGet}, &wire, "identify Google Calendar account"); err != nil {
+		return GoogleCalendarIdentity{}, err
+	}
+	return normalizeGoogleCalendarIdentity(wire)
+}
+
+type googleCalendarListWire struct {
+	Items []struct {
+		ID         string `json:"id"`
+		Summary    string `json:"summary"`
+		TimeZone   string `json:"timeZone"`
+		AccessRole string `json:"accessRole"`
+		Primary    bool   `json:"primary"`
+		Selected   bool   `json:"selected"`
+	} `json:"items"`
+	NextPageToken string `json:"nextPageToken"`
+}
+
+// DecodeGoogleCalendarList decodes and validates a Google Calendar
+// calendarList.list response body.
+func DecodeGoogleCalendarList(body []byte) (GoogleCalendarPage, error) {
+	var wire googleCalendarListWire
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return GoogleCalendarPage{}, errors.New("Google Calendar list response was invalid")
+	}
+	return normalizeGoogleCalendarList(wire)
+}
+
+func normalizeGoogleCalendarList(wire googleCalendarListWire) (GoogleCalendarPage, error) {
+	page := GoogleCalendarPage{NextPageToken: wire.NextPageToken}
+	for _, item := range wire.Items {
+		if item.ID == "" || strings.TrimSpace(item.Summary) == "" || !readableGoogleCalendarRole(item.AccessRole) {
+			return GoogleCalendarPage{}, errors.New("Google Calendar list response was incomplete")
+		}
+		page.Calendars = append(page.Calendars, GoogleCalendar{ID: item.ID, Summary: item.Summary, TimeZone: item.TimeZone, AccessRole: item.AccessRole, Primary: item.Primary, Selected: item.Selected})
+	}
+	return page, nil
+}
+
+// ListGoogleCalendars lists readable Google Calendars through the Composio
+// proxy.
 func (c *Client) ListGoogleCalendars(ctx context.Context, connectedAccountID, pageToken string, limit int) (GoogleCalendarPage, error) {
 	if limit < 1 || limit > 250 {
 		return GoogleCalendarPage{}, errors.New("invalid Google Calendar list request")
@@ -87,34 +141,41 @@ func (c *Client) ListGoogleCalendars(ctx context.Context, connectedAccountID, pa
 	if pageToken != "" {
 		parameters = append(parameters, proxyParameter{Name: "pageToken", Value: pageToken, Type: "query"})
 	}
-	var wire struct {
-		Items []struct {
-			ID         string `json:"id"`
-			Summary    string `json:"summary"`
-			TimeZone   string `json:"timeZone"`
-			AccessRole string `json:"accessRole"`
-			Primary    bool   `json:"primary"`
-			Selected   bool   `json:"selected"`
-		} `json:"items"`
-		NextPageToken string `json:"nextPageToken"`
-	}
+	var wire googleCalendarListWire
 	if err := c.proxy(ctx, proxyRequest{ConnectedAccountID: connectedAccountID, Endpoint: "/users/me/calendarList", Method: http.MethodGet, Parameters: parameters}, &wire, "list Google calendars"); err != nil {
 		return GoogleCalendarPage{}, err
 	}
-	page := GoogleCalendarPage{NextPageToken: wire.NextPageToken}
-	for _, item := range wire.Items {
-		if item.ID == "" || strings.TrimSpace(item.Summary) == "" || !readableGoogleCalendarRole(item.AccessRole) {
-			return GoogleCalendarPage{}, errors.New("Google Calendar list response was incomplete")
-		}
-		page.Calendars = append(page.Calendars, GoogleCalendar{ID: item.ID, Summary: item.Summary, TimeZone: item.TimeZone, AccessRole: item.AccessRole, Primary: item.Primary, Selected: item.Selected})
-	}
-	return page, nil
+	return normalizeGoogleCalendarList(wire)
 }
 
 func readableGoogleCalendarRole(role string) bool {
 	return role == "reader" || role == "writer" || role == "owner"
 }
 
+// DecodeGoogleCalendarEvents decodes and normalizes a Google Calendar
+// events.list response body.
+func DecodeGoogleCalendarEvents(body []byte) (GoogleCalendarEventPage, error) {
+	var wire googleCalendarEventsWire
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return GoogleCalendarEventPage{}, errors.New("Google Calendar event response was invalid")
+	}
+	return normalizeGoogleCalendarEvents(wire)
+}
+
+func normalizeGoogleCalendarEvents(wire googleCalendarEventsWire) (GoogleCalendarEventPage, error) {
+	page := GoogleCalendarEventPage{NextPageToken: wire.NextPageToken}
+	for _, item := range wire.Items {
+		event, err := normalizeGoogleCalendarEvent(item)
+		if err != nil {
+			return GoogleCalendarEventPage{}, err
+		}
+		page.Events = append(page.Events, event)
+	}
+	return page, nil
+}
+
+// ListGoogleCalendarEvents lists Google Calendar events in [start, end)
+// through the Composio proxy.
 func (c *Client) ListGoogleCalendarEvents(ctx context.Context, connectedAccountID, calendarID, pageToken string, start, end time.Time, limit int) (GoogleCalendarEventPage, error) {
 	if calendarID == "" || limit < 1 || limit > 2500 || !start.Before(end) {
 		return GoogleCalendarEventPage{}, errors.New("invalid Google Calendar event request")
@@ -135,15 +196,7 @@ func (c *Client) ListGoogleCalendarEvents(ctx context.Context, connectedAccountI
 	if err := c.proxy(ctx, proxyRequest{ConnectedAccountID: connectedAccountID, Endpoint: endpoint, Method: http.MethodGet, Parameters: parameters}, &wire, "list Google Calendar events"); err != nil {
 		return GoogleCalendarEventPage{}, err
 	}
-	page := GoogleCalendarEventPage{NextPageToken: wire.NextPageToken}
-	for _, item := range wire.Items {
-		event, err := normalizeGoogleCalendarEvent(item)
-		if err != nil {
-			return GoogleCalendarEventPage{}, err
-		}
-		page.Events = append(page.Events, event)
-	}
-	return page, nil
+	return normalizeGoogleCalendarEvents(wire)
 }
 
 type googleCalendarEventsWire struct {
