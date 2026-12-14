@@ -10,7 +10,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubExternalApp } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubExternalApp,
+  TeamHubExternalConnection,
+} from "@/features/teamhub/teamhub-types";
 import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
@@ -18,13 +21,19 @@ import {
 
 import { ConnectAppStatus, useConnectAppFlow } from "./connect-app-flow";
 
-function ConnectFlowHarness({ app }: { app: TeamHubExternalApp }) {
+function ConnectFlowHarness({
+  app,
+  pending,
+}: {
+  app: TeamHubExternalApp;
+  pending?: TeamHubExternalConnection;
+}) {
   const flow = useConnectAppFlow();
   return (
     <div>
       <button
         disabled={!flow.canStart(app)}
-        onClick={() => flow.start(app)}
+        onClick={() => flow.start(app, pending)}
         type="button"
       >
         Start connect
@@ -297,22 +306,139 @@ describe("ConnectAppStatus", () => {
       }
     },
   );
+
+  it("starts OAuth directly when provider_configured is false and google_calendar is available", async () => {
+    const { app, runtime } = await setupRuntime({
+      appKey: "google_calendar",
+      availability: "available",
+      canSave: true,
+      configured: false,
+    });
+    const pending = {
+      ...(await runtime.client.listExternalConnections()).connections[0]!,
+      connect_url: "https://accounts.google.com/o/oauth2/v2/auth?state=native",
+      id: "external-connection-google-calendar",
+      provider: "google_calendar" as const,
+      status: "pending" as const,
+    };
+    const createConnection = vi
+      .spyOn(runtime.client, "createExternalConnection")
+      .mockResolvedValue(pending);
+    const open = vi.spyOn(window, "open").mockReturnValue({
+      close: vi.fn(),
+      opener: window,
+    } as unknown as Window);
+
+    mount(runtime, app);
+
+    const startButton = screen.getByRole("button", { name: "Start connect" });
+    await waitFor(() => expect(startButton).toBeEnabled());
+    fireEvent.click(startButton);
+
+    await waitFor(() =>
+      expect(createConnection).toHaveBeenCalledWith("google_calendar"),
+    );
+    expect(open).toHaveBeenCalledWith(
+      "https://accounts.google.com/o/oauth2/v2/auth?state=native",
+      "linger_composio_oauth",
+      expect.any(String),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("resumes a pending google_calendar connection when provider_configured is false and the app is available", async () => {
+    const { app, runtime } = await setupRuntime({
+      appKey: "google_calendar",
+      availability: "available",
+      canSave: true,
+      configured: false,
+    });
+    const pending: TeamHubExternalConnection = {
+      ...(await runtime.client.listExternalConnections()).connections[0]!,
+      connect_expires_at: "2999-01-01T00:00:00Z",
+      connect_url: "https://accounts.google.com/o/oauth2/v2/auth?state=resume",
+      id: "external-connection-google-calendar-pending",
+      provider: "google_calendar",
+      status: "pending",
+    };
+    const createConnection = vi.spyOn(
+      runtime.client,
+      "createExternalConnection",
+    );
+    const open = vi.spyOn(window, "open").mockReturnValue({
+      close: vi.fn(),
+      opener: window,
+    } as unknown as Window);
+
+    mount(runtime, app, pending);
+
+    const startButton = screen.getByRole("button", { name: "Start connect" });
+    await waitFor(() => expect(startButton).toBeEnabled());
+    fireEvent.click(startButton);
+
+    await waitFor(() =>
+      expect(open).toHaveBeenCalledWith(
+        "https://accounts.google.com/o/oauth2/v2/auth?state=resume",
+        "linger_composio_oauth",
+        expect.any(String),
+      ),
+    );
+    expect(createConnection).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("opens the Composio key dialog without creating a connection when provider_configured is false and gmail is unavailable", async () => {
+    const { app, runtime } = await setupRuntime({
+      appKey: "gmail",
+      availability: "unavailable",
+      canSave: true,
+      configured: false,
+    });
+    const createConnection = vi.spyOn(
+      runtime.client,
+      "createExternalConnection",
+    );
+
+    mount(runtime, app);
+
+    const startButton = screen.getByRole("button", { name: "Start connect" });
+    await waitFor(() => expect(startButton).toBeEnabled());
+    fireEvent.click(startButton);
+
+    const dialog = await screen.findByRole("dialog", { name: "Connect Gmail" });
+    expect(within(dialog).getByLabelText("Composio API key")).toBeVisible();
+    expect(createConnection).not.toHaveBeenCalled();
+  });
 });
 
 async function setupRuntime({
+  appKey = "gmail",
+  availability,
   canSave,
   configured,
 }: {
+  appKey?: TeamHubExternalApp["key"];
+  availability?: TeamHubExternalApp["availability"];
   canSave: boolean;
   configured: boolean;
 }) {
   const runtime = createTestTeamHubRuntime();
   const catalog = await runtime.client.listExternalApps();
-  const app = catalog.apps.find((entry) => entry.key === "gmail")!;
+  const apps = catalog.apps.map((entry) => ({
+    ...entry,
+    availability:
+      entry.key === appKey && availability !== undefined
+        ? availability
+        : configured
+          ? ("available" as const)
+          : ("unavailable" as const),
+  }));
+  const app = apps.find((entry) => entry.key === appKey)!;
   const listApps = vi
     .spyOn(runtime.client, "listExternalApps")
     .mockResolvedValue({
       ...catalog,
+      apps,
       provider_configured: configured,
       provider_key: {
         can_save: canSave,
@@ -322,7 +448,11 @@ async function setupRuntime({
   return { app, listApps, runtime };
 }
 
-function mount(runtime: TestTeamHubRuntime, app: TeamHubExternalApp) {
+function mount(
+  runtime: TestTeamHubRuntime,
+  app: TeamHubExternalApp,
+  pending?: TeamHubExternalConnection,
+) {
   return render(
     <QueryClientProvider
       client={
@@ -330,7 +460,7 @@ function mount(runtime: TestTeamHubRuntime, app: TeamHubExternalApp) {
       }
     >
       <TeamHubRuntimeProvider runtime={runtime}>
-        <ConnectFlowHarness app={app} />
+        <ConnectFlowHarness app={app} pending={pending} />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );

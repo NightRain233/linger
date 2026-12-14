@@ -141,6 +141,53 @@ describe("Connected apps", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("connects an available native app directly without a Composio key while still prompting for unavailable apps", async () => {
+    const runtime = await testRuntime();
+    const unconfigured = await unconfiguredCatalog(runtime, true);
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...unconfigured,
+      apps: unconfigured.apps.map((app) =>
+        app.key === "google_calendar"
+          ? { ...app, availability: "available" as const }
+          : app,
+      ),
+    });
+    const pending = {
+      ...(await runtime.client.listExternalConnections()).connections[0]!,
+      connect_url: "https://accounts.google.com/o/oauth2/v2/auth?state=native",
+      id: "external-connection-google-calendar",
+      provider: "google_calendar" as const,
+      status: "pending" as const,
+    };
+    const createConnection = vi
+      .spyOn(runtime.client, "createExternalConnection")
+      .mockResolvedValue(pending);
+    const open = vi.spyOn(window, "open").mockReturnValue({
+      close: vi.fn(),
+      opener: window,
+    } as unknown as Window);
+
+    renderPage(runtime);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect Google Calendar" }),
+    );
+    await waitFor(() =>
+      expect(createConnection).toHaveBeenCalledWith("google_calendar"),
+    );
+    expect(open).toHaveBeenCalledWith(
+      "https://accounts.google.com/o/oauth2/v2/auth?state=native",
+      "linger_composio_oauth",
+      expect.any(String),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect Slack" }));
+    const dialog = await screen.findByRole("dialog", { name: "Connect Slack" });
+    expect(within(dialog).getByLabelText("Composio API key")).toBeVisible();
+    expect(createConnection).toHaveBeenCalledTimes(1);
+  });
+
   it("shows a one-line summary on the card and keeps the description out of the dialog", async () => {
     const runtime = await testRuntime();
     const description =

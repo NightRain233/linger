@@ -5,6 +5,7 @@ import type { TeamHubExternalConnection } from "@/features/teamhub/teamhub-types
 import {
   accountIdentityText,
   activeExternalConnections,
+  canResumePendingExternalConnection,
   connectLinkOpen,
   establishedExternalConnections,
   externalConnectionUnconfirmed,
@@ -120,6 +121,34 @@ describe("Connect Link reuse", () => {
     expect(
       openPendingExternalConnection([pendingFeishu], "feishu_mail"),
     ).toEqual(pendingFeishu);
+  });
+
+  it("disables resuming google_calendar on desktop connector OAuth while allowing it in browsers and keeping feishu_mail resumable", () => {
+    const pendingGoogleCalendar = {
+      ...connection("pending-gcal", "pending"),
+      provider: "google_calendar" as const,
+    };
+
+    vi.stubGlobal("window", {});
+    expect(canResumePendingExternalConnection("google_calendar")).toBe(true);
+    expect(canResumePendingExternalConnection("feishu_mail")).toBe(true);
+    expect(
+      openPendingExternalConnection([pendingGoogleCalendar], "google_calendar"),
+    ).toEqual(pendingGoogleCalendar);
+
+    vi.stubGlobal("window", {
+      lingerDesktop: {
+        connectorOAuth: {
+          prepare: vi.fn(),
+          onReturn: vi.fn(() => () => {}),
+        },
+      },
+    });
+    expect(canResumePendingExternalConnection("google_calendar")).toBe(false);
+    expect(canResumePendingExternalConnection("feishu_mail")).toBe(true);
+    expect(
+      openPendingExternalConnection([pendingGoogleCalendar], "google_calendar"),
+    ).toBeUndefined();
   });
 });
 

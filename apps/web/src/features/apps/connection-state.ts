@@ -21,10 +21,11 @@ export function externalConnectionNeedsAttention(
 
 /**
  * Whether an app's pending authorization link can be resumed in the current
- * environment. Composio-managed links bake in a single-use Desktop loopback
- * callback bound to an ephemeral port, so Desktop starts a fresh connection
- * instead of reusing an older link. Self-authorized apps such as Feishu Mail
- * use a device-login page with no loopback callback.
+ * environment. Both Composio-managed and native OAuth links (such as Google
+ * Calendar) bake a single-use Desktop loopback callback bound to an ephemeral
+ * port into the authorization state, so Desktop starts a fresh connection
+ * instead of reusing an older link. Device-login apps such as Feishu Mail have
+ * no loopback callback and remain resumable.
  */
 export function canResumePendingExternalConnection(appKey: string) {
   return !desktopConnectorOAuth() || appKey === "feishu_mail";
