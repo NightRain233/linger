@@ -61,8 +61,9 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	}
 	// No Composio app can be connected without the deployment's Composio key,
 	// so the user is asked for the key first; the Agent then asks again.
-	// Feishu Mail connects through the owner's lark-cli instead.
-	if !a.externalSources.ProviderConfigured() && input.AppKey != externalsource.FeishuMailAppKey {
+	// Feishu Mail and configured native connectors connect without a Composio
+	// key.
+	if !a.externalSources.ProviderConfigured() && input.AppKey != externalsource.FeishuMailAppKey && !a.externalSources.NativeAppConfigured(input.AppKey) {
 		if !slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == input.AppKey }) {
 			a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Unsupported application")
 			return

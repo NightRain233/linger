@@ -191,8 +191,8 @@ func toolkitForApp(key string) string {
 	switch key {
 	case "discord":
 		return "discordbot"
-	case "google_calendar":
-		return "googlecalendar"
+	case GoogleCalendarAppKey:
+		return googleCalendarToolkit
 	case "google_meet":
 		return "googlemeet"
 	case "higgsfield":

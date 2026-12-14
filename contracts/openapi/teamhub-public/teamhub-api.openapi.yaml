@@ -3041,6 +3041,67 @@ paths:
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/oauth/google/callback:
+    get:
+      tags: [External Sources]
+      operationId: completeGoogleOAuthCallback
+      summary: Complete a native Google OAuth authorization callback.
+      description: >-
+        Google redirects the user's browser here after consent or denial. TeamHub
+        consumes the one-time OAuth state, exchanges the authorization code with
+        PKCE, persists sealed credentials, wakes connection reconciliation, and
+        either redirects to the recorded post-auth completion URL or renders a
+        static HTML completion page.
+      security: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: code
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: error
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Static HTML completion page when no redirect target is recorded.
+          content:
+            text/html:
+              schema:
+                type: string
+        '302':
+          description: Redirect to the recorded post-auth completion URL.
+        '400':
+          description: Invalid, expired, or rejected OAuth callback.
+          content:
+            text/html:
+              schema:
+                type: string
+        '409':
+          description: Authorization state was already consumed.
+          content:
+            text/html:
+              schema:
+                type: string
+        '502':
+          description: Upstream Google OAuth token exchange failed.
+          content:
+            text/html:
+              schema:
+                type: string
+        '503':
+          description: Native Google OAuth is not configured on this deployment.
+          content:
+            text/html:
+              schema:
+                type: string
   /v0/external-connections/{externalConnectionId}:
     parameters:
       - name: externalConnectionId

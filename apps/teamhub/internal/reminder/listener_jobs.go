@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -607,11 +608,32 @@ func fetchOutlook(ctx context.Context, provider *composio.Client, ca string, spe
 	return read, nil
 }
 
+// GoogleCalendarFeed reads incremental Google Calendar event changes for a
+// calendar listener, allowing native Google OAuth and legacy Composio
+// connections to share one polling loop.
+type GoogleCalendarFeed interface {
+	ListGoogleCalendarChanges(ctx context.Context, upstreamID, calendarID string, updatedMin time.Time, pageToken string) ([]composio.GoogleCalendarChange, string, error)
+}
+
+// SetGoogleCalendarFeed lets Google Calendar listeners poll through feed
+// instead of calling Composio directly.
+func (s *Service) SetGoogleCalendarFeed(feed GoogleCalendarFeed) { s.googleCalendar = feed }
+
 // GCal: events.list with updatedMin+showDeleted. Kind is derived per change:
 // cancelled status wins; created==updated means a creation. Cursor advances
 // to the max Updated seen so boundary events reappear once and dedup absorbs
 // the repeat.
 func fetchGCal(ctx context.Context, provider *composio.Client, ca string, spec ListenerSpec, cursor pollCursor) (pollRead, error) {
+	if provider == nil {
+		return pollRead{}, errors.New("Google Calendar listeners are not configured")
+	}
+	return fetchGCalWithFeed(ctx, provider, ca, spec, cursor)
+}
+
+func fetchGCalWithFeed(ctx context.Context, feed GoogleCalendarFeed, ca string, spec ListenerSpec, cursor pollCursor) (pollRead, error) {
+	if feed == nil {
+		return pollRead{}, errors.New("Google Calendar listeners are not configured")
+	}
 	calendarID := spec.CalendarID
 	if calendarID == "" {
 		calendarID = "primary"
@@ -624,7 +646,7 @@ func fetchGCal(ctx context.Context, provider *composio.Client, ca string, spec L
 	if err != nil {
 		return pollRead{}, err
 	}
-	changes, next, err := provider.ListGoogleCalendarChanges(ctx, ca, calendarID, updatedMin, cursor.PageToken)
+	changes, next, err := feed.ListGoogleCalendarChanges(ctx, ca, calendarID, updatedMin, cursor.PageToken)
 	if errors.Is(err, composio.ErrCalendarPageTokenInvalid) {
 		cursor.PageToken, cursor.Newest = "", ""
 		return pollRead{cursor: cursor, nextPoll: time.Minute}, nil
@@ -835,6 +857,9 @@ func (s *Service) fetchListenerPoll(ctx context.Context, provider *composio.Clie
 		}
 		return fetchFeishuMail(ctx, s.feishuMail, ca, cursor)
 	}
+	if spec.Type == ListenerGCal && s.googleCalendar != nil {
+		return fetchGCalWithFeed(ctx, s.googleCalendar, ca, spec, cursor)
+	}
 	fetch := pollFetchers[spec.Type]
 	if fetch == nil {
 		return pollRead{}, fmt.Errorf("no poller for kind %q", spec.Type)
@@ -846,6 +871,10 @@ func pollFailureDelay(interval time.Duration, cause error) time.Duration {
 	var limited *composio.RateLimitError
 	if errors.As(cause, &limited) {
 		return max(time.Minute, limited.RetryAfter)
+	}
+	var googleLimited *googleauth.RateLimitError
+	if errors.As(cause, &googleLimited) {
+		return max(time.Minute, googleLimited.RetryAfter)
 	}
 	return interval + listenerErrorBackoff*time.Second
 }

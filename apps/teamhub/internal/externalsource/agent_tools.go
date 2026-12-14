@@ -80,7 +80,9 @@ func (s *Service) ListGrantedAgentToolConnectionsInTx(
 			continue
 		}
 		connection.AgentActorID = agentActorID
-		connection.UserID = s.managed.client.UserIDForAccount(connection.AccountID)
+		if s.managed != nil && s.managed.client != nil {
+			connection.UserID = s.managed.client.UserIDForAccount(connection.AccountID)
+		}
 		connection.DisplayName = app.DisplayName
 		connections = append(connections, connection)
 	}
@@ -150,7 +152,9 @@ func (s *Service) LockGrantedAgentToolConnectionInTx(
 		return AgentToolConnection{}, ErrNotActive
 	}
 	connection.AgentActorID = agentActorID
-	connection.UserID = s.managed.client.UserIDForAccount(connection.AccountID)
+	if s.managed != nil && s.managed.client != nil {
+		connection.UserID = s.managed.client.UserIDForAccount(connection.AccountID)
+	}
 	connection.DisplayName = app.DisplayName
 	return connection, nil
 }

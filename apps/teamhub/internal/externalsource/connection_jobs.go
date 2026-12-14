@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 )
 
@@ -117,6 +118,10 @@ func connectionReconcileWorkResult(err error) error {
 	var limited *composio.RateLimitError
 	if errors.As(err, &limited) && limited.RetryAfter > 0 {
 		return river.JobSnooze(max(limited.RetryAfter, persistedWait))
+	}
+	var googleLimited *googleauth.RateLimitError
+	if errors.As(err, &googleLimited) && googleLimited.RetryAfter > 0 {
+		return river.JobSnooze(max(googleLimited.RetryAfter, persistedWait))
 	}
 	if failure != nil && failure.code == "discord_guild_required" {
 		return river.JobSnooze(persistedWait)

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/feishu"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 )
@@ -355,7 +356,11 @@ func connectionStatusFailurePolicy(err error, firstAttempt bool) (code string, r
 	if errors.As(err, &feishuLimited) {
 		return "provider_rate_limited", max(time.Minute, feishuLimited.RetryAfter), false
 	}
-	if errors.Is(err, composio.ErrConnectionScope) || feishu.IsAuthFailure(err) {
+	var googleLimited *googleauth.RateLimitError
+	if errors.As(err, &googleLimited) {
+		return "provider_rate_limited", max(time.Minute, googleLimited.RetryAfter), false
+	}
+	if errors.Is(err, composio.ErrConnectionScope) || feishu.IsAuthFailure(err) || googleauth.IsAuthFailure(err) {
 		return "provider_auth_failed", 6 * time.Hour, true
 	}
 	if upstreamGone(err) {
@@ -378,7 +383,11 @@ func connectionIdentityFailurePolicy(provider string, err error) (code string, r
 	if errors.As(err, &feishuLimited) {
 		return "provider_rate_limited", max(time.Minute, feishuLimited.RetryAfter), false
 	}
-	if feishu.IsAuthFailure(err) {
+	var googleLimited *googleauth.RateLimitError
+	if errors.As(err, &googleLimited) {
+		return "provider_rate_limited", max(time.Minute, googleLimited.RetryAfter), false
+	}
+	if feishu.IsAuthFailure(err) || googleauth.IsAuthFailure(err) {
 		return "provider_auth_failed", 6 * time.Hour, true
 	}
 	if provider == "discord" && errors.Is(err, composio.ErrDiscordGuildRequired) {

@@ -23,9 +23,10 @@ import (
 )
 
 type Service struct {
-	pool       *pgxpool.Pool
-	now        func() time.Time
-	feishuMail FeishuMailFeed
+	pool           *pgxpool.Pool
+	now            func() time.Time
+	feishuMail     FeishuMailFeed
+	googleCalendar GoogleCalendarFeed
 }
 
 func New(pool *pgxpool.Pool) *Service {

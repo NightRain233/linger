@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 )
 
@@ -260,11 +261,15 @@ func (s *Service) retryImport(ctx context.Context, job *importRun, cause error) 
 // importRetryPolicy maps a provider failure to its error code. Only a rate
 // limit is not terminal: the caller retries it.
 func importRetryPolicy(cause error) (code string, terminal bool) {
-	if composio.IsAuthFailure(cause) {
+	if composio.IsAuthFailure(cause) || googleauth.IsAuthFailure(cause) {
 		return "provider_auth_failed", true
 	}
 	var limited *composio.RateLimitError
 	if errors.As(cause, &limited) {
+		return "provider_rate_limited", false
+	}
+	var googleLimited *googleauth.RateLimitError
+	if errors.As(cause, &googleLimited) {
 		return "provider_rate_limited", false
 	}
 	return "provider_unavailable", true

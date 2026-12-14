@@ -145,13 +145,13 @@ func (s *Service) ListNotionResources(ctx context.Context, accountID, connection
 
 // ImportGoogleCalendar fetches the selected Google Calendar events for its caller.
 func (s *Service) ImportGoogleCalendar(ctx context.Context, accountID, tenantID, connectionID string, request GoogleCalendarImportRequest, budget int) (TransientImportResult, error) {
-	if s.provider == nil || len(request.CalendarIDs) == 0 || len(request.CalendarIDs) > 10 || request.Days < 1 || request.Days > 365 || request.MaxEventsPerCalendar < 1 || request.MaxEventsPerCalendar > 1000 || budget < 3 {
+	if (s.provider == nil && !s.GoogleConfigured()) || len(request.CalendarIDs) == 0 || len(request.CalendarIDs) > 10 || request.Days < 1 || request.Days > 365 || request.MaxEventsPerCalendar < 1 || request.MaxEventsPerCalendar > 1000 || budget < 3 {
 		return TransientImportResult{}, ErrInvalid
 	}
 	if !uniqueNonempty(request.CalendarIDs) {
 		return TransientImportResult{}, ErrInvalid
 	}
-	return s.runImport(ctx, accountID, tenantID, connectionID, "google_calendar", request, budget)
+	return s.runImport(ctx, accountID, tenantID, connectionID, GoogleCalendarAppKey, request, budget)
 }
 
 func uniqueNonempty(values []string) bool {
@@ -605,23 +605,60 @@ func (s *Service) executeGoogleCalendarJob(ctx context.Context, job *importRun) 
 		return s.failImport(ctx, job, "invalid_request")
 	}
 	remaining := job.ProviderCallBudget
-	if remaining < 3 || s.provider == nil {
+	if remaining < 3 {
 		return s.failImport(ctx, job, "provider_call_budget_exhausted")
+	}
+	native, err := s.isNativeGoogleUpstream(ctx, job.UpstreamConnectionID)
+	if err != nil {
+		return err
+	}
+	var (
+		callProvider any
+		identifyFn   func(context.Context) (composio.GoogleCalendarIdentity, error)
+		listCalFn    func(context.Context, string) (composio.GoogleCalendarPage, error)
+		listEventsFn func(context.Context, string, string, time.Time, time.Time, int) (composio.GoogleCalendarEventPage, error)
+	)
+	if native {
+		if !s.GoogleConfigured() {
+			return s.failImport(ctx, job, "provider_unavailable")
+		}
+		callProvider = s.google.calendar
+		identifyFn = func(callCtx context.Context) (composio.GoogleCalendarIdentity, error) {
+			return s.google.calendar.Identify(callCtx, job.UpstreamConnectionID)
+		}
+		listCalFn = func(callCtx context.Context, pageToken string) (composio.GoogleCalendarPage, error) {
+			return s.google.calendar.ListCalendars(callCtx, job.UpstreamConnectionID, pageToken, 250)
+		}
+		listEventsFn = func(callCtx context.Context, calendarID, pageToken string, start, end time.Time, limit int) (composio.GoogleCalendarEventPage, error) {
+			return s.google.calendar.ListEvents(callCtx, job.UpstreamConnectionID, calendarID, pageToken, start, end, limit)
+		}
+	} else {
+		if s.provider == nil {
+			return s.failImport(ctx, job, "provider_unavailable")
+		}
+		callProvider = s.provider
+		identifyFn = func(callCtx context.Context) (composio.GoogleCalendarIdentity, error) {
+			return s.provider.IdentifyGoogleCalendar(callCtx, job.UpstreamConnectionID)
+		}
+		listCalFn = func(callCtx context.Context, pageToken string) (composio.GoogleCalendarPage, error) {
+			return s.provider.ListGoogleCalendars(callCtx, job.UpstreamConnectionID, pageToken, 250)
+		}
+		listEventsFn = func(callCtx context.Context, calendarID, pageToken string, start, end time.Time, limit int) (composio.GoogleCalendarEventPage, error) {
+			return s.provider.ListGoogleCalendarEvents(callCtx, job.UpstreamConnectionID, calendarID, pageToken, start, end, limit)
+		}
 	}
 	if err := s.requireCurrentImport(ctx, job); err != nil {
 		return err
 	}
 	contentBudget := composio.NewAppImportAccumulator(s.appImportLimits)
-	identity, err := appProviderCall(ctx, s, job, s.provider, func(callCtx context.Context) (composio.GoogleCalendarIdentity, error) {
-		return s.provider.IdentifyGoogleCalendar(callCtx, job.UpstreamConnectionID)
-	})
+	identity, err := appProviderCall(ctx, s, job, callProvider, identifyFn)
 	if err != nil {
 		return s.handleAppProviderError(ctx, job, err)
 	}
 	if err := contentBudget.AddRecord(identity.CalendarID, identity.Label, identity.TimeZone); err != nil {
 		return s.failImport(ctx, job, "content_too_large")
 	}
-	if ok, matchErr := s.importIdentityMatches(ctx, job, "google_calendar:"+identity.CalendarID); matchErr != nil || !ok {
+	if ok, matchErr := s.importIdentityMatches(ctx, job, GoogleCalendarAppKey+":"+identity.CalendarID); matchErr != nil || !ok {
 		return ErrStaleRevision
 	}
 	available := map[string]composio.GoogleCalendar{}
@@ -630,8 +667,8 @@ func (s *Service) executeGoogleCalendarJob(ctx context.Context, job *importRun) 
 		if err := s.requireCurrentImport(ctx, job); err != nil {
 			return err
 		}
-		page, pageErr := appProviderCall(ctx, s, job, s.provider, func(callCtx context.Context) (composio.GoogleCalendarPage, error) {
-			return s.provider.ListGoogleCalendars(callCtx, job.UpstreamConnectionID, pageToken, 250)
+		page, pageErr := appProviderCall(ctx, s, job, callProvider, func(callCtx context.Context) (composio.GoogleCalendarPage, error) {
+			return listCalFn(callCtx, pageToken)
 		})
 		if pageErr != nil {
 			return s.handleAppProviderError(ctx, job, pageErr)
@@ -672,8 +709,8 @@ func (s *Service) executeGoogleCalendarJob(ctx context.Context, job *importRun) 
 				return err
 			}
 			limit := min(250, request.MaxEventsPerCalendar-len(events[calendarID]))
-			page, pageErr := appProviderCall(ctx, s, job, s.provider, func(callCtx context.Context) (composio.GoogleCalendarEventPage, error) {
-				return s.provider.ListGoogleCalendarEvents(callCtx, job.UpstreamConnectionID, calendarID, pageToken, windowStart, job.CreatedAt, limit)
+			page, pageErr := appProviderCall(ctx, s, job, callProvider, func(callCtx context.Context) (composio.GoogleCalendarEventPage, error) {
+				return listEventsFn(callCtx, calendarID, pageToken, windowStart, job.CreatedAt, limit)
 			})
 			if pageErr != nil {
 				return s.handleAppProviderError(ctx, job, pageErr)

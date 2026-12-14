@@ -18,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 )
 
 const (
@@ -397,9 +398,17 @@ func (s *Service) execute(ctx context.Context, input ExecuteInput, authorize fun
 		ctx, connection.UpstreamConnectionID, connection.UserID,
 		input.ToolSlug, input.ToolVersion, input.Arguments,
 	)
-	// A native tool refuses malformed arguments, or a connection whose
-	// authorization no longer works, before it calls its provider.
-	if errors.Is(err, externalsource.ErrInvalid) || errors.Is(err, externalsource.ErrNotActive) {
+	// A native tool or provider refuses malformed arguments, unavailable
+	// configuration, unsupported slugs, or broken credentials before acting.
+	if errors.Is(err, externalsource.ErrNotActive) {
+		s.scheduleConnectionReconcile(ctx, connection)
+		return Result{}, mapToolError(err, "execute")
+	}
+	if errors.Is(err, externalsource.ErrInvalid) ||
+		errors.Is(err, externalsource.ErrUnavailable) ||
+		errors.Is(err, googleauth.ErrNotConfigured) ||
+		errors.Is(err, composio.ErrNotConfigured) ||
+		errors.Is(err, errToolNotFound) {
 		return Result{}, mapToolError(err, "execute")
 	}
 	if err != nil {
@@ -422,7 +431,7 @@ func (s *Service) execute(ctx context.Context, input ExecuteInput, authorize fun
 // switch to another version, so a version Composio no longer serves or has
 // deprecated is reported as such: the CLI's version pin needs an upgrade.
 func (s *Service) pinnedTool(ctx context.Context, connection externalsource.AgentToolConnection, slug, version, operation string) (composio.Tool, error) {
-	tool, err := s.fetchTool(ctx, slug, version)
+	tool, err := s.fetchTool(ctx, connection.UpstreamConnectionID, connection.ToolkitSlug, slug, version)
 	if status, ok := composio.ErrorStatus(err); ok && status == http.StatusNotFound {
 		return composio.Tool{}, versionUnavailableError(slug, version, err)
 	}
@@ -439,8 +448,15 @@ func (s *Service) pinnedTool(ctx context.Context, connection externalsource.Agen
 }
 
 // fetchTool reads one tool version, reusing a fetch younger than
-// pinnedToolTTL; failed fetches are not kept.
-func (s *Service) fetchTool(ctx context.Context, slug, version string) (composio.Tool, error) {
+// pinnedToolTTL; failed fetches are not kept. Native toolkits serve in-memory
+// definitions per upstream without sharing Composio's cache.
+func (s *Service) fetchTool(ctx context.Context, upstreamID, toolkit, slug, version string) (composio.Tool, error) {
+	if routed, ok := s.provider.(upstreamToolProvider); ok {
+		tool, isNative, err := routed.GetToolForUpstream(ctx, upstreamID, toolkit, slug, version)
+		if err != nil || isNative {
+			return tool, err
+		}
+	}
 	key := slug + "@" + version
 	if cached, ok := s.pinnedTools.Load(key); ok && time.Since(cached.(fetchedTool).fetched) < pinnedToolTTL {
 		return cached.(fetchedTool).tool, nil
@@ -481,21 +497,44 @@ func (s *Service) authorizeExecution(ctx context.Context, token string, connecti
 	return connection, nil
 }
 
-// searchTools searches once per app, not per toolkit: two apps can share a
-// toolkit (Outlook and Outlook Calendar) yet offer different tools.
+type searchBucketKey struct {
+	appKey string
+	native bool
+}
+
+// searchTools searches once per app and backing provider: two apps can share a
+// toolkit (Outlook and Outlook Calendar) yet offer different tools, and one app
+// can hold both native and legacy Composio connections whose catalogs differ.
 func (s *Service) searchTools(ctx context.Context, connections []externalsource.AgentToolConnection, query string, limit int) ([]AppTool, error) {
-	byApp := make(map[string][]externalsource.AgentToolConnection)
-	apps := make([]string, 0, len(connections))
+	routed, hasRouting := s.provider.(upstreamToolProvider)
+	byBucket := make(map[searchBucketKey][]externalsource.AgentToolConnection)
+	buckets := make([]searchBucketKey, 0, len(connections))
 	for _, connection := range connections {
-		if _, ok := byApp[connection.AppKey]; !ok {
-			apps = append(apps, connection.AppKey)
+		isNative := false
+		if hasRouting {
+			owned, err := routed.OwnsConnection(ctx, connection.UpstreamConnectionID, connection.ToolkitSlug)
+			if err != nil {
+				return nil, mapToolError(err, "search")
+			}
+			isNative = owned
 		}
-		byApp[connection.AppKey] = append(byApp[connection.AppKey], connection)
+		key := searchBucketKey{appKey: connection.AppKey, native: isNative}
+		if _, ok := byBucket[key]; !ok {
+			buckets = append(buckets, key)
+		}
+		byBucket[key] = append(byBucket[key], connection)
 	}
-	sort.Strings(apps)
-	candidates := make(map[string][]AppTool, len(apps))
-	for _, app := range apps {
-		connection := byApp[app][0]
+	sort.Slice(buckets, func(i, j int) bool {
+		if buckets[i].appKey != buckets[j].appKey {
+			return buckets[i].appKey < buckets[j].appKey
+		}
+		return buckets[i].native && !buckets[j].native
+	})
+	candidates := make(map[searchBucketKey][]AppTool, len(buckets))
+	for _, bucket := range buckets {
+		bucketConnections := byBucket[bucket]
+		connection := bucketConnections[0]
+		app := bucket.appKey
 		toolkit := connection.ToolkitSlug
 		searchLimit := limit
 		if _, scoped := appToolScopes[app]; scoped {
@@ -510,18 +549,18 @@ func (s *Service) searchTools(ctx context.Context, connections []externalsource.
 			return nil, mapToolError(err, "search")
 		}
 		for _, tool := range found {
-			if len(candidates[app]) >= limit {
+			if len(candidates[bucket]) >= limit {
 				break
 			}
 			if tool.IsDeprecated || tool.Toolkit.Slug != toolkit || !toolSlugPattern.MatchString(tool.Slug) ||
 				!toolVersionPattern.MatchString(tool.Version) || !appAllowsTool(app, tool.Slug) {
 				continue
 			}
-			available := make([]ConnectedApp, 0, len(byApp[app]))
-			for _, connection := range byApp[app] {
-				available = append(available, publicConnection(connection))
+			available := make([]ConnectedApp, 0, len(bucketConnections))
+			for _, conn := range bucketConnections {
+				available = append(available, publicConnection(conn))
 			}
-			candidates[app] = append(candidates[app], AppTool{
+			candidates[bucket] = append(candidates[bucket], AppTool{
 				ToolSlug: tool.Slug, ToolVersion: tool.Version, Name: tool.Name,
 				Description: tool.Description, AppKey: app,
 				InputSchema:          sanitizeMap(tool.InputParameters),
@@ -532,11 +571,11 @@ func (s *Service) searchTools(ctx context.Context, connections []externalsource.
 	tools := make([]AppTool, 0, limit)
 	for index := 0; len(tools) < limit; index++ {
 		added := false
-		for _, app := range apps {
-			if index >= len(candidates[app]) {
+		for _, bucket := range buckets {
+			if index >= len(candidates[bucket]) {
 				continue
 			}
-			tools = append(tools, candidates[app][index])
+			tools = append(tools, candidates[bucket][index])
 			added = true
 			if len(tools) == limit {
 				break
@@ -572,11 +611,18 @@ func uncertainExecutionError(cause error) *Error {
 // names its reason, since asking for fewer items at a time avoids it.
 func dispatchedError(cause error) *Error {
 	err := uncertainExecutionError(cause)
-	if errors.Is(cause, composio.ErrResponseTooLarge) {
+	if errors.Is(cause, composio.ErrResponseTooLarge) || errors.Is(cause, googleauth.ErrResponseTooLarge) {
 		err.Issues = []Issue{{Path: "provider", Code: "response_too_large",
 			Message: "The connected application's response is larger than TeamHub reads; request fewer items at a time"}}
 	}
 	return err
+}
+
+func providerErrorStatus(err error) (int, bool) {
+	if status, ok := composio.ErrorStatus(err); ok {
+		return status, true
+	}
+	return googleauth.ErrorStatus(err)
 }
 
 func unavailableError(cause error) *Error {
@@ -591,7 +637,10 @@ func mapToolError(err error, operation string) *Error {
 		return &Error{Code: "connection_not_found", Message: "The selected connected app was not found", cause: err}
 	case errors.Is(err, externalsource.ErrNotActive):
 		return &Error{Code: "connection_not_active", Message: "The selected connected app is not active", cause: err}
-	case errors.Is(err, composio.ErrToolDiscovery):
+	case errors.Is(err, composio.ErrToolDiscovery),
+		errors.Is(err, externalsource.ErrUnavailable),
+		errors.Is(err, googleauth.ErrNotConfigured),
+		errors.Is(err, composio.ErrNotConfigured):
 		return unavailableError(err)
 	case errors.Is(err, errToolNotFound):
 		return &Error{Code: "tool_not_found", Message: "The selected connected app tool was not found", cause: err}
@@ -599,13 +648,21 @@ func mapToolError(err error, operation string) *Error {
 	var providerErr *providerOperationError
 	_ = errors.As(err, &providerErr)
 	var rateLimit *composio.RateLimitError
-	if errors.As(err, &rateLimit) {
+	var googleRateLimit *googleauth.RateLimitError
+	if errors.As(err, &rateLimit) || errors.As(err, &googleRateLimit) {
 		return &Error{Code: "provider_rate_limited", Message: "The connected app provider rate limited this request", Retryable: true, cause: err}
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return &Error{Code: "provider_unavailable", Message: "The connected app provider is unavailable", Retryable: true, cause: err}
 	}
-	if status, ok := composio.ErrorStatus(err); ok {
+	var googleAPI *googleauth.APIError
+	if errors.As(err, &googleAPI) && (googleAPI.OAuthError == "invalid_client" || googleAPI.OAuthError == "unauthorized_client") {
+		return unavailableError(err)
+	}
+	if googleauth.IsAuthFailure(err) && ((providerErr != nil && providerErr.phase == "connection_status") || operation == "execute") {
+		return &Error{Code: "provider_auth_failed", Message: "The connected app authorization is no longer valid", cause: err}
+	}
+	if status, ok := providerErrorStatus(err); ok {
 		switch {
 		case providerErr != nil && providerErr.phase == "connection_status" &&
 			(status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound || status == http.StatusGone):

@@ -30,7 +30,7 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
 - Google Calendar imports group events by their start day. A recurring
   instance without a current start uses its original start, including the
   date of an all-day occurrence.
-- Feishu Mail is the one connected app TeamHub runs itself
+- Feishu Mail is a connected app TeamHub runs itself
   (`internal/feishu`, `externalsource/feishu.go`): Composio has no Feishu
   toolkit. Every call runs through the owner's own lark-cli on the online
   Computer that runs their active Another Me
@@ -68,7 +68,7 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   call (`feishu.ErrMailboxChanged`) before anything is read or sent and
   expires the connection at its next check. Its Agent tools (`FEISHU_MAIL_*`) run in
   `externalsource/feishu_mail_tools.go` behind
-  `agentconnectedapps.WithNativeToolkit`, so admission, confirmation cards and
+  `agentconnectedapps.WithNativeToolkits`, so admission, confirmation cards and
   operation IDs match Composio's tools; a confirmed send runs on the Computer
   when the card is approved. A Feishu Mail connection imports no mail from
   before it: its snapshot completes empty and the nightly sync reads the inbox
@@ -83,6 +83,25 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   Graph's empty 202 acknowledges sending without supplying a sent message ID;
   an uncertain send is never replayed automatically. All three share draft
   bindings and delivery receipts.
+- Native Google OAuth and Google Calendar (`internal/googleauth`,
+  `internal/googlecalendar`, `externalsource/google.go`,
+  `externalsource/google_calendar_tools.go`) connect Google Calendar directly
+  without Composio when `GOOGLE_OAUTH_CLIENT_ID`,
+  `GOOGLE_OAUTH_CLIENT_SECRET`, and `TEAMHUB_SECRET_ENCRYPTION_KEY` are
+  configured (missing the encryption key leaves native Google disabled).
+  `googleauth.BYOSource` seals OAuth token payloads and PKCE verifiers with
+  `secretbox` in `google_oauth_credentials` and `google_oauth_states`, stores
+  only the SHA-256 hash of each one-time `state` token, and deduplicates
+  concurrent refreshes per upstream. The unauthenticated public callback
+  `GET /v0/oauth/google/callback` consumes the state, exchanges the code with
+  PKCE, persists sealed credentials, wakes connection reconciliation, and
+  redirects only to the configured `PublicWebURL` origin or a validated
+  one-time desktop loopback callback (falling back to a static HTML page).
+  Runtime operations (status, identity, revoke, calendar selection, Wiki
+  import, listener polling, and `GOOGLECALENDAR_*` tools behind
+  `agentconnectedapps.WithNativeToolkits`) route per upstream via
+  `OwnsGoogleUpstream`, so native Google Calendar upstreams and legacy Composio
+  `google_calendar` upstreams coexist in the same deployment.
 - `internal/urlpreview`: `GET /v0/url-preview/framing` reads a page's
   framing rules (`X-Frame-Options`, CSP `frame-ancestors`) for the Web link
   preview panel, which cannot read a cross-origin frame's headers. It sends

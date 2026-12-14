@@ -222,6 +222,15 @@ func (s *Service) catalogApp(appKey string) (ExternalApp, bool) {
 		return withProactiveReminders(app), true
 	}
 	app.LogoURL = composioLogoBase + toolkitForApp(app.Key)
+	if s.GoogleAppConfigured(app.Key) {
+		app.Availability = AppAvailabilityAvailable
+		app.Capabilities = []string{"connect", "agent_tools"}
+		app.SupportsReauthorization = true
+		if slices.Contains(definition.Capabilities, "personal_wiki_import") {
+			app.Capabilities = append(app.Capabilities, "personal_wiki_import")
+		}
+		return withProactiveReminders(app), true
+	}
 	if s.ProviderConfigured() {
 		app.Availability = AppAvailabilityAvailable
 		app.Capabilities = []string{"connect", "agent_tools"}
@@ -299,17 +308,53 @@ func (s *Service) connectionAdapter(appKey string) (connectionAdapter, error) {
 	if ok && app.selfAuthorized && s.FeishuConfigured() {
 		return feishuConnection{service: s}, nil
 	}
+	if ok && s.GoogleAppConfigured(appKey) {
+		return googleConnection{service: s, appKey: appKey}, nil
+	}
 	if !ok || app.selfAuthorized || !s.ProviderConfigured() {
 		return nil, ErrUnavailable
 	}
-	identify := s.appIdentity(appKey)
+	return s.composioConnectionAdapter(app), nil
+}
+
+func (s *Service) connectionAdapterForUpstream(ctx context.Context, appKey, upstreamID string) (connectionAdapter, error) {
+	app, ok := s.catalogApp(appKey)
+	if !ok {
+		return nil, ErrUnavailable
+	}
+	if isFeishuApp(appKey) {
+		if !s.FeishuConfigured() {
+			return nil, ErrUnavailable
+		}
+		return feishuConnection{service: s}, nil
+	}
+	if appKey == GoogleCalendarAppKey {
+		owned, err := s.isNativeGoogleUpstream(ctx, upstreamID)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			if !s.GoogleConfigured() {
+				return nil, ErrUnavailable
+			}
+			return googleConnection{service: s, appKey: appKey}, nil
+		}
+	}
+	if app.selfAuthorized || !s.ProviderConfigured() {
+		return nil, ErrUnavailable
+	}
+	return s.composioConnectionAdapter(app), nil
+}
+
+func (s *Service) composioConnectionAdapter(app ExternalApp) connectionAdapter {
+	identify := s.appIdentity(app.Key)
 	if identify == nil {
 		// Generic identities cannot inherit an old account's grants.
 		identify = func(_ context.Context, id string) (connectionIdentity, error) {
 			return connectionIdentity{Label: app.DisplayName + " account", PrincipalKey: "composio:" + id}, nil
 		}
 	}
-	return composioConnection{client: s.managed.client, toolkit: toolkitForApp(appKey), identify: identify}, nil
+	return composioConnection{client: s.managed.client, toolkit: toolkitForApp(app.Key), identify: identify}
 }
 
 func (s *Service) agentToolsApp(appKey string) (ExternalApp, bool) {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
@@ -127,6 +128,9 @@ func (s *Service) ExecuteConfirmed(ctx context.Context, decisionID, tenantID, ag
 	execution, err := s.provider.ExecuteTool(ctx, connection.UpstreamConnectionID, connection.UserID,
 		action.ToolSlug, action.ToolVersion, action.Arguments)
 	if err != nil {
+		if errors.Is(err, externalsource.ErrNotActive) {
+			s.scheduleConnectionReconcile(ctx, connection)
+		}
 		status, outcome, value := failedOrUnknown(err)
 		if status == "unknown" {
 			s.recordCanvasSend(ctx, connection, canvas, "unknown", "The Agent's send was not confirmed. Check Sent in Gmail before sending again.")
@@ -160,9 +164,18 @@ func (s *Service) grantedConnection(ctx context.Context, tenantID, agentActorID,
 }
 
 // failedOrUnknown classifies a provider error. A request the provider refused
-// outright did not take effect; anything else may have.
+// outright, or a native pre-dispatch rejection, did not take effect; anything
+// else may have.
 func failedOrUnknown(err error) (string, string, any) {
-	if status, ok := composio.ErrorStatus(err); ok && status >= 400 && status < 500 &&
+	if errors.Is(err, externalsource.ErrNotActive) ||
+		errors.Is(err, externalsource.ErrInvalid) ||
+		errors.Is(err, externalsource.ErrUnavailable) ||
+		errors.Is(err, googleauth.ErrNotConfigured) ||
+		errors.Is(err, composio.ErrNotConfigured) ||
+		errors.Is(err, errToolNotFound) {
+		return "failed", mapToolError(err, "execute").Message + ".", nil
+	}
+	if status, ok := providerErrorStatus(err); ok && status >= 400 && status < 500 &&
 		status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
 		return "failed", mapToolError(err, "execute").Message + ".", nil
 	}

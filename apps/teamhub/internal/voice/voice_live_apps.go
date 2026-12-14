@@ -316,46 +316,50 @@ func (s *Service) runVoiceLiveAppTool(ctx context.Context, session voicelive.Ses
 		}
 		return voicelive.Output(map[string]any{"channel_id": channel, "messages": messages}), nil
 	case voicelive.ToolListCalendar, voicelive.ToolFindFreeTime:
-		from, to, ok := voicelive.AppTimeRange(args.From, args.To, time.Now())
-		if !ok {
-			return voicelive.ErrorDetailOutput("invalid_time_range", "Use local YYYY-MM-DD (to is exclusive) or RFC 3339 timestamps for from and to."), nil
-		}
-		if request.Name == voicelive.ToolFindFreeTime {
-			raw, output, err := call("GOOGLECALENDAR_FREE_BUSY_QUERY", map[string]any{
-				"timeMin": from.Format(time.RFC3339), "timeMax": to.Format(time.RFC3339),
-				"items": []map[string]string{{"id": "primary"}}, "calendarExpansionMax": 1,
-			})
-			if output != "" || err != nil {
-				return output, err
-			}
-			minutes := args.Minutes
-			if minutes <= 0 {
-				minutes = 30
-			}
-			return voicelive.Output(map[string]any{"free": voicelive.FreeSlots(raw, "primary", from, to, minutes)}), nil
-		}
-		arguments := map[string]any{
-			"calendarId": "primary", "maxResults": voicelive.AppResultLimit, "timeMin": from.Format(time.RFC3339),
-			"timeMax": to.Format(time.RFC3339), "singleEvents": true, "orderBy": "startTime", "showDeleted": false,
-		}
-		if query := strings.TrimSpace(args.Query); query != "" {
-			arguments["query"] = query
-		}
-		raw, output, err := call("GOOGLECALENDAR_EVENTS_LIST", arguments)
+		return runVoiceLiveCalendarTool(request.Name, args, call)
+	}
+	return voicelive.ErrorOutput("unknown_tool"), nil
+}
+
+func runVoiceLiveCalendarTool(name string, args voicelive.AppArguments, call func(slug string, arguments map[string]any) (map[string]any, string, error)) (string, error) {
+	from, to, ok := voicelive.AppTimeRange(args.From, args.To, time.Now())
+	if !ok {
+		return voicelive.ErrorDetailOutput("invalid_time_range", "Use local YYYY-MM-DD (to is exclusive) or RFC 3339 timestamps for from and to."), nil
+	}
+	if name == voicelive.ToolFindFreeTime {
+		raw, output, err := call("GOOGLECALENDAR_FREE_BUSY_QUERY", map[string]any{
+			"timeMin": from.Format(time.RFC3339), "timeMax": to.Format(time.RFC3339),
+			"items": []map[string]string{{"id": "primary"}}, "calendarExpansionMax": 1,
+		})
 		if output != "" || err != nil {
 			return output, err
 		}
-		list, ok := voicelive.ListRows(raw, "items", "events")
-		if !ok {
-			return voicelive.ErrorOutput("incomplete_response"), nil
+		minutes := args.Minutes
+		if minutes <= 0 {
+			minutes = 30
 		}
-		events := make([]map[string]any, 0, len(list))
-		for _, event := range list {
-			events = append(events, voicelive.CalendarEvent(event))
-		}
-		return voicelive.Output(map[string]any{"events": events}), nil
+		return voicelive.Output(map[string]any{"free": voicelive.FreeSlots(raw, "primary", from, to, minutes)}), nil
 	}
-	return voicelive.ErrorOutput("unknown_tool"), nil
+	arguments := map[string]any{
+		"calendarId": "primary", "maxResults": voicelive.AppResultLimit, "timeMin": from.Format(time.RFC3339),
+		"timeMax": to.Format(time.RFC3339), "singleEvents": true, "orderBy": "startTime", "showDeleted": false,
+	}
+	if query := strings.TrimSpace(args.Query); query != "" {
+		arguments["query"] = query
+	}
+	raw, output, err := call("GOOGLECALENDAR_EVENTS_LIST", arguments)
+	if output != "" || err != nil {
+		return output, err
+	}
+	list, ok := voicelive.ListRows(raw, "items", "events")
+	if !ok {
+		return voicelive.ErrorOutput("incomplete_response"), nil
+	}
+	events := make([]map[string]any, 0, len(list))
+	for _, event := range list {
+		events = append(events, voicelive.CalendarEvent(event))
+	}
+	return voicelive.Output(map[string]any{"events": events}), nil
 }
 
 func voiceLiveRecord(value any) map[string]any {

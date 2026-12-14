@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 )
 
@@ -56,9 +57,9 @@ func (w *cleanupWorker) Work(ctx context.Context, job *river.Job[CleanupArgs]) e
 	return w.service.runCleanupJob(ctx, job.Args.ConnectionID, job.Args.UpstreamID)
 }
 
-// upstreamGone reports a Composio account that no longer exists.
+// upstreamGone reports an upstream account that no longer exists.
 func upstreamGone(err error) bool {
-	if feishuUpstreamGone(err) {
+	if feishuUpstreamGone(err) || errors.Is(err, googleauth.ErrUpstreamGone) {
 		return true
 	}
 	status, ok := composio.ErrorStatus(err)
@@ -89,7 +90,7 @@ func (s *Service) runCleanupJob(ctx context.Context, connectionID, upstreamID st
 		}
 		return river.JobSnooze(cleanupRetryDelay)
 	}
-	adapter, adapterErr := s.connectionAdapter(provider)
+	adapter, adapterErr := s.connectionAdapterForUpstream(ctx, provider, upstreamID)
 	if adapterErr != nil {
 		return retry("provider_revoke_unavailable", adapterErr)
 	}

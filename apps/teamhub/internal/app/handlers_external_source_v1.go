@@ -3,13 +3,16 @@ package app
 import (
 	"context"
 	"errors"
+	"html"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/feishu"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -309,4 +312,105 @@ func (a *App) disconnectExternalConnection(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusAccepted, externalConnectionModel(connection, false))
+}
+
+func (a *App) completeGoogleOAuthCallback(c *gin.Context) {
+	params := contractParams[httpapi.CompleteGoogleOAuthCallbackParams](c)
+	var state, code, oauthError string
+	if params.State != nil {
+		state = *params.State
+	}
+	if params.Code != nil {
+		code = *params.Code
+	}
+	if params.Error != nil {
+		oauthError = *params.Error
+	}
+
+	c.Header("Cache-Control", "no-store")
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Header("X-Content-Type-Options", "nosniff")
+
+	if a.externalSources == nil {
+		writeGoogleOAuthCallbackHTML(c, http.StatusServiceUnavailable, "Google authorization unavailable", "Google authorization is not configured on this Linger deployment. Return to Linger.")
+		return
+	}
+
+	result, err := a.externalSources.CompleteGoogleOAuthCallback(c.Request.Context(), state, code, oauthError)
+	if err == nil {
+		if target, ok := trustedPostAuthRedirectURL(a.cfg.PublicWebURL, result.PostAuthRedirectURL, result.UpstreamID); ok {
+			c.Redirect(http.StatusFound, target)
+			return
+		}
+		writeGoogleOAuthCallbackHTML(c, http.StatusOK, "Authorization complete", "Your Google account is connected. Return to Linger. You can close this tab.")
+		return
+	}
+
+	switch {
+	case errors.Is(err, externalsource.ErrUnavailable), errors.Is(err, googleauth.ErrNotConfigured):
+		writeGoogleOAuthCallbackHTML(c, http.StatusServiceUnavailable, "Google authorization unavailable", "Google authorization is not configured on this Linger deployment. Return to Linger.")
+	case errors.Is(err, googleauth.ErrStateConsumed):
+		writeGoogleOAuthCallbackHTML(c, http.StatusConflict, "Authorization link already used", "This authorization link has already been used. Return to Linger and start a new connection.")
+	case errors.Is(err, googleauth.ErrStateInvalid), errors.Is(err, googleauth.ErrStateExpired):
+		writeGoogleOAuthCallbackHTML(c, http.StatusBadRequest, "Authorization link expired", "This authorization link is invalid or has expired. Return to Linger and try again.")
+	case errors.Is(err, googleauth.ErrAccessDenied), result.AccessDenied:
+		if target, ok := trustedPostAuthRedirectURL(a.cfg.PublicWebURL, result.PostAuthRedirectURL, result.UpstreamID); ok {
+			c.Redirect(http.StatusFound, target)
+			return
+		}
+		writeGoogleOAuthCallbackHTML(c, http.StatusOK, "Authorization canceled", "Authorization was canceled. Return to Linger. You can close this tab.")
+	case errors.Is(err, googleauth.ErrInsufficientScopes):
+		writeGoogleOAuthCallbackHTML(c, http.StatusBadRequest, "Permissions required", "Required Google permissions were not granted. Return to Linger and approve all requested permissions.")
+	case errors.Is(err, googleauth.ErrMissingRefreshToken):
+		writeGoogleOAuthCallbackHTML(c, http.StatusBadRequest, "Authorization incomplete", "Google did not issue offline access credentials. Return to Linger and try connecting again.")
+	case oauthError != "", result.ErrorCode == "missing_code":
+		writeGoogleOAuthCallbackHTML(c, http.StatusBadRequest, "Authorization failed", "Google authorization could not be completed. Return to Linger and try again.")
+	default:
+		if a.logger != nil {
+			a.logger.Warn("google_oauth.callback_failed", "error_code", result.ErrorCode)
+		}
+		writeGoogleOAuthCallbackHTML(c, http.StatusBadGateway, "Authorization failed", "Could not complete authorization with Google. Return to Linger and try again.")
+	}
+}
+
+func trustedPostAuthRedirectURL(publicWebURL, rawURL, upstreamID string) (string, bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return "", false
+	}
+	trusted := false
+	if origin, originErr := url.Parse(strings.TrimSpace(publicWebURL)); originErr == nil &&
+		(origin.Scheme == "http" || origin.Scheme == "https") &&
+		origin.Host != "" &&
+		strings.EqualFold(parsed.Scheme, origin.Scheme) &&
+		strings.EqualFold(parsed.Host, origin.Host) {
+		trusted = true
+	} else if _, desktopErr := composio.WithDesktopOAuthCallback(context.Background(), &trimmed); desktopErr == nil {
+		trusted = true
+	}
+	if !trusted {
+		return "", false
+	}
+	if upstreamID != "" {
+		query := parsed.Query()
+		query.Set("connected_account_id", upstreamID)
+		parsed.RawQuery = query.Encode()
+	}
+	return parsed.String(), true
+}
+
+func writeGoogleOAuthCallbackHTML(c *gin.Context, statusCode int, title, message string) {
+	c.Header("Content-Security-Policy", "default-src 'none'")
+	body := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" +
+		html.EscapeString(title) +
+		"</title></head><body><h1>" +
+		html.EscapeString(title) +
+		"</h1><p>" +
+		html.EscapeString(message) +
+		"</p></body></html>"
+	c.Data(statusCode, "text/html; charset=utf-8", []byte(body))
 }

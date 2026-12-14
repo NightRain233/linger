@@ -77,9 +77,10 @@ func (s *Service) ConfigureFeishu(computer FeishuComputer, renderer mailRenderer
 func (s *Service) FeishuConfigured() bool { return s.feishu != nil }
 
 // ConnectionProvidersConfigured reports whether any connection provider
-// works: Composio, or Feishu Mail through owners' Computers.
+// works: Composio, Feishu Mail through owners' Computers, or native Google
+// OAuth.
 func (s *Service) ConnectionProvidersConfigured() bool {
-	return s.ProviderConfigured() || s.FeishuConfigured()
+	return s.ProviderConfigured() || s.FeishuConfigured() || s.GoogleConfigured()
 }
 
 // feishuMailbox is upstreamID's mailbox.
@@ -262,11 +263,15 @@ func (c feishuConnection) Revoke(context.Context, string) error { return nil }
 func isFeishuApp(appKey string) bool { return appKey == FeishuMailAppKey }
 
 // createLinkInTx records the upstream a new authorization fills and returns
-// its consent page: a lark-cli login for Feishu, a Composio Connect Link
-// otherwise. managedConfigID is the Composio auth config, unused for Feishu.
+// its consent page: a lark-cli login for Feishu, a native Google OAuth URL for
+// configured native Google apps, or a Composio Connect Link otherwise.
+// managedConfigID is the Composio auth config, unused for native flows.
 func (s *Service) createLinkInTx(ctx context.Context, tx pgx.Tx, accountID, appKey, managedConfigID string) (composio.Link, error) {
 	if isFeishuApp(appKey) {
 		return s.createFeishuLinkInTx(ctx, tx, accountID)
+	}
+	if s.GoogleAppConfigured(appKey) {
+		return s.createGoogleLinkInTx(ctx, tx, accountID, appKey)
 	}
 	return s.createManagedLinkInTx(ctx, tx, accountID, toolkitForApp(appKey), managedConfigID)
 }

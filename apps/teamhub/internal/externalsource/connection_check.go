@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/feishu"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
 )
 
 // The pinned session lock covers status, identity, and the resulting product
@@ -242,10 +243,14 @@ func connectionCheckErrorClass(err error) string {
 	}
 	var limited *composio.RateLimitError
 	var feishuLimited *feishu.RateLimitError
-	if errors.As(err, &limited) || errors.As(err, &feishuLimited) {
+	var googleLimited *googleauth.RateLimitError
+	if errors.As(err, &limited) || errors.As(err, &feishuLimited) || errors.As(err, &googleLimited) {
 		return "http_429"
 	}
 	if status, ok := composio.ErrorStatus(err); ok {
+		return "http_" + strconv.Itoa(status)
+	}
+	if status, ok := googleauth.ErrorStatus(err); ok {
 		return "http_" + strconv.Itoa(status)
 	}
 	var computer *feishu.ComputerError
@@ -265,11 +270,17 @@ func connectionCheckErrorClass(err error) string {
 		}
 		return "connection_scope"
 	}
-	if errors.Is(err, composio.ErrNotConfigured) {
+	if errors.Is(err, composio.ErrNotConfigured) || errors.Is(err, googleauth.ErrNotConfigured) {
 		return "provider_not_configured"
 	}
-	if errors.Is(err, composio.ErrResponseTooLarge) {
+	if errors.Is(err, composio.ErrResponseTooLarge) || errors.Is(err, googleauth.ErrResponseTooLarge) {
 		return "response_too_large"
+	}
+	if errors.Is(err, googleauth.ErrUpstreamGone) {
+		return "upstream_gone"
+	}
+	if googleauth.IsAuthFailure(err) {
+		return "google_auth_failed"
 	}
 	if errors.Is(err, composio.ErrProviderCallBudgetExhausted) {
 		return "call_budget_exhausted"

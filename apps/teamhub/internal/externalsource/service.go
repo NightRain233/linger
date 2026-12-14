@@ -63,6 +63,7 @@ type Provider interface {
 type Service struct {
 	managed             *managedCatalog
 	feishu              *feishuCatalog
+	google              *googleCatalog
 	pool                *pgxpool.Pool
 	provider            Provider
 	contextProvider     *composio.Client
@@ -208,7 +209,7 @@ func (s *Service) CreateConnection(ctx context.Context, accountID, appKey string
 	// Resolve the shared Auth Config before pinning a connection transaction.
 	// The transaction then serializes retries without nested pool acquisition.
 	managedConfigID := ""
-	if !app.selfAuthorized {
+	if !s.usesNativeConnectionCreation(appKey) {
 		var err error
 		if managedConfigID, err = s.ensureAuthConfig(ctx, appKey); err != nil {
 			return Connection{}, classifyConnectionAuthError(err)
@@ -292,7 +293,7 @@ func (s *Service) SetAutoRemindersInTx(ctx context.Context, tx pgx.Tx, accountID
 }
 
 func (s *Service) connectionStatus(ctx context.Context, connection Connection) (composio.ConnectionStatusReport, error) {
-	adapter, err := s.connectionAdapter(connection.Provider)
+	adapter, err := s.connectionAdapterForUpstream(ctx, connection.Provider, connection.UpstreamConnectionID)
 	if err != nil {
 		return composio.ConnectionStatusReport{}, err
 	}

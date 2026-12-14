@@ -48,6 +48,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googlecalendar"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
@@ -249,7 +251,14 @@ type Deps struct {
 	AgentManagement roomagent.AgentManagement
 	LocalComputers  roomagent.LocalComputerManagement
 	// Composio serves every connected app; nil uses the Composio API.
-	Composio               externalsource.Provider
+	Composio externalsource.Provider
+	// GoogleTokens overrides native Google OAuth credential storage and token
+	// minting in tests; nil builds a BYO source from Config when credentials
+	// are configured.
+	GoogleTokens googleauth.TokenSource
+	// GoogleCalendar overrides the native Google Calendar client in tests; nil
+	// builds one backed by GoogleTokens when configured.
+	GoogleCalendar         *googlecalendar.Client
 	WikiCandidates         document.WikiCandidateGenerator
 	DocumentTextNormalizer documenttext.Normalizer
 	VoiceMedia             voicemedia.Plane
@@ -574,11 +583,13 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.urlPreview = urlpreview.New()
 	a.reminders = reminder.New(a.pool)
 	agentAuthorization := a.registerAgentAuthorization()
-	if err := a.registerExternalApps(ctx, cfg.ExternalApps, deps.Composio, agentAuthorization); err != nil {
+	if err := a.registerExternalApps(ctx, cfg.ExternalApps, deps, agentAuthorization); err != nil {
 		return err
 	}
-	// Feishu Mail listeners read their inbox through the connection service.
+	// Feishu Mail and Google Calendar listeners read through the connection
+	// service so native upstreams bypass Composio while legacy ones keep working.
 	a.reminders.SetFeishuMailFeed(a.externalSources)
+	a.reminders.SetGoogleCalendarFeed(a.externalSources)
 	a.registerTasks()
 	a.registerPersonalData(cfg, deps, core.models)
 	if err := a.registerProactive(cfg, deps); err != nil {

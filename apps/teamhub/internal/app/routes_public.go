@@ -102,6 +102,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/local/identity", nil, a.proveLocalIdentity),
 		route(http.MethodPost, "/v0/local/session", nil, a.createLocalSession),
 		route(http.MethodGet, "/v0/me", nil, session, a.getCurrentIdentity),
+		route(http.MethodGet, "/v0/oauth/google/callback", httpapi.CompleteGoogleOAuthCallbackParams{}, a.completeGoogleOAuthCallback),
 		route(http.MethodDelete, "/v0/rooms/:roomId", nil, session, a.deleteRoom),
 		route(http.MethodGet, "/v0/rooms/:roomId", nil, session, a.getRoom),
 		route(http.MethodPatch, "/v0/rooms/:roomId", nil, session, a.updateRoom),

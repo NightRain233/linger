@@ -13235,6 +13235,13 @@ type SearchLibraryDocumentsParams struct {
 	Limit    *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// CompleteGoogleOAuthCallbackParams defines parameters for CompleteGoogleOAuthCallback.
+type CompleteGoogleOAuthCallbackParams struct {
+	State *string `form:"state,omitempty" json:"state,omitempty"`
+	Code  *string `form:"code,omitempty" json:"code,omitempty"`
+	Error *string `form:"error,omitempty" json:"error,omitempty"`
+}
+
 // ListRoomDocumentsParams defines parameters for ListRoomDocuments.
 type ListRoomDocumentsParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`

@@ -75,7 +75,7 @@ func (s *Service) ScheduleConnectionReconcile(ctx context.Context, connectionID 
 }
 
 func (s *Service) identifyConnection(ctx context.Context, provider, upstream string, status composio.ConnectionStatus) (label, principal, teamID, teamName, userID string, err error) {
-	adapter, err := s.connectionAdapter(provider)
+	adapter, err := s.connectionAdapterForUpstream(ctx, provider, upstream)
 	if err != nil {
 		return "", "", "", "", "", err
 	}
@@ -126,7 +126,7 @@ func (s *Service) CreateReauthorization(ctx context.Context, accountID, connecti
 		return Connection{}, ErrUnavailable
 	}
 	managedConfigID := ""
-	if !app.selfAuthorized {
+	if !s.usesNativeConnectionCreation(connection.Provider) {
 		if managedConfigID, err = s.ensureAuthConfig(ctx, connection.Provider); err != nil {
 			return Connection{}, err
 		}

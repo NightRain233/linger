@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -13,8 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googleauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/googlecalendar"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicelive"
 	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 )
@@ -988,5 +994,145 @@ func TestSelectVoiceLiveMailCanvasTarget(t *testing.T) {
 
 	if got, out, err := selectVoiceLiveMailCanvasTarget(multiMail[2:], ""); err != nil || out != "" || got != "feishu_mail" {
 		t.Fatalf("single connected mail app = (%q, %q, %v), want feishu_mail", got, out, err)
+	}
+}
+
+type voiceLiveGoogleTokenSource struct {
+	owned map[string]bool
+}
+
+func (s *voiceLiveGoogleTokenSource) Configured() bool     { return true }
+func (s *voiceLiveGoogleTokenSource) AuthConfigID() string { return googleauth.AuthConfigIDBYO }
+func (s *voiceLiveGoogleTokenSource) OwnsUpstream(_ context.Context, upstreamID string) (bool, error) {
+	return s.owned[upstreamID], nil
+}
+func (s *voiceLiveGoogleTokenSource) StartAuthTx(context.Context, pgx.Tx, googleauth.StartAuthInput) (googleauth.StartAuthResult, error) {
+	return googleauth.StartAuthResult{}, nil
+}
+func (s *voiceLiveGoogleTokenSource) CompleteCallback(context.Context, string, string, string) (googleauth.CallbackResult, error) {
+	return googleauth.CallbackResult{}, nil
+}
+func (s *voiceLiveGoogleTokenSource) AccessToken(context.Context, string) (string, error) {
+	return "voice-live-google-token", nil
+}
+func (s *voiceLiveGoogleTokenSource) ForceRefresh(context.Context, string, string) (string, error) {
+	return "", googleauth.ErrAuthFailed
+}
+func (s *voiceLiveGoogleTokenSource) InspectUpstream(context.Context, string) (googleauth.UpstreamState, error) {
+	return googleauth.UpstreamStateActive, nil
+}
+func (s *voiceLiveGoogleTokenSource) Revoke(context.Context, string) error { return nil }
+
+func TestVoiceLiveCalendarToolsUseNativeGoogleWithoutComposio(t *testing.T) {
+	var seenQuery string
+	var seenFreeBusyItems []any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer voice-live-google-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/calendars/primary/events":
+			seenQuery = r.URL.Query().Get("q")
+			_, _ = w.Write([]byte(`{"items":[{"id":"evt_live_1","summary":"Product Sync","status":"confirmed","location":"Room A","start":{"dateTime":"2026-10-19T10:00:00Z"},"end":{"dateTime":"2026-10-19T10:30:00Z"},"attendees":[{"email":"bob@example.test","displayName":"Bob"}]}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/freeBusy":
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			seenFreeBusyItems, _ = payload["items"].([]any)
+			_, _ = w.Write([]byte(`{"calendars":{"primary":{"busy":[{"start":"2026-10-19T10:00:00Z","end":"2026-10-19T11:00:00Z"}]}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	const upstreamID = "google_upstream_live_1"
+	tokens := &voiceLiveGoogleTokenSource{owned: map[string]bool{upstreamID: true}}
+	calClient := googlecalendar.New(googlecalendar.Config{
+		Tokens:     tokens,
+		BaseURL:    server.URL,
+		HTTPClient: server.Client(),
+	})
+	sources := externalsource.New(nil, nil)
+	sources.ConfigureGoogle(tokens, calClient, "https://linger.example")
+
+	// Composio is explicitly unconfigured (no API key).
+	unconfiguredComposio, err := composio.New(composio.Config{BaseURL: "http://127.0.0.1:1", EnvironmentKey: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unconfiguredComposio.Configured() {
+		t.Fatal("expected unconfigured Composio client")
+	}
+
+	version := voicelive.ConnectorVersions["google_calendar"]
+	if version != externalsource.GoogleCalendarToolVersion {
+		t.Fatalf("voicelive google_calendar version = %q, want %q", version, externalsource.GoogleCalendarToolVersion)
+	}
+
+	provider := agentconnectedapps.WithNativeToolkits(unconfiguredComposio, sources.FeishuMailTools(), sources.GoogleCalendarTools())
+	call := func(slug string, arguments map[string]any) (map[string]any, string, error) {
+		status, err := provider.GetConnectionStatusForToolkit(t.Context(), upstreamID, "googlecalendar")
+		if err != nil || status != composio.ConnectionActive {
+			t.Fatalf("GetConnectionStatusForToolkit(%s) = (%q, %v)", slug, status, err)
+		}
+		toolDef, err := provider.GetTool(t.Context(), slug, version)
+		if err != nil || toolDef.Version != version || toolDef.Slug != slug {
+			t.Fatalf("GetTool(%s, %s) = (%+v, %v)", slug, version, toolDef, err)
+		}
+		exec, err := provider.ExecuteTool(t.Context(), upstreamID, "", slug, version, arguments)
+		if err != nil || !exec.Successful {
+			t.Fatalf("ExecuteTool(%s) = (%+v, %v)", slug, exec, err)
+		}
+		data, _ := exec.Data.(map[string]any)
+		return data, "", nil
+	}
+
+	// 1. list_calendar end-to-end with query.
+	listOutput, err := runVoiceLiveCalendarTool(voicelive.ToolListCalendar, voicelive.AppArguments{
+		From:  "2026-10-19T09:00:00Z",
+		To:    "2026-10-19T12:00:00Z",
+		Query: "Product",
+	}, call)
+	if err != nil {
+		t.Fatalf("list_calendar error: %v", err)
+	}
+	if seenQuery != "Product" {
+		t.Fatalf("list_calendar HTTP query q = %q, want %q", seenQuery, "Product")
+	}
+	var listPayload struct {
+		Events []map[string]any `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(listOutput), &listPayload); err != nil {
+		t.Fatalf("unmarshal list_calendar output %q: %v", listOutput, err)
+	}
+	if len(listPayload.Events) != 1 || listPayload.Events[0]["event_id"] != "evt_live_1" ||
+		listPayload.Events[0]["title"] != "Product Sync" || listPayload.Events[0]["attendees"] != "Bob" {
+		t.Fatalf("unexpected list_calendar payload: %+v", listPayload)
+	}
+
+	// 2. find_free_time end-to-end with []map[string]string{{"id": "primary"}}.
+	freeOutput, err := runVoiceLiveCalendarTool(voicelive.ToolFindFreeTime, voicelive.AppArguments{
+		From:    "2026-10-19T09:00:00Z",
+		To:      "2026-10-19T12:00:00Z",
+		Minutes: 30,
+	}, call)
+	if err != nil {
+		t.Fatalf("find_free_time error: %v", err)
+	}
+	if len(seenFreeBusyItems) != 1 || seenFreeBusyItems[0].(map[string]any)["id"] != "primary" {
+		t.Fatalf("freeBusy items = %+v, want [{id: primary}]", seenFreeBusyItems)
+	}
+	var freePayload struct {
+		Free []map[string]string `json:"free"`
+	}
+	if err := json.Unmarshal([]byte(freeOutput), &freePayload); err != nil {
+		t.Fatalf("unmarshal find_free_time output %q: %v", freeOutput, err)
+	}
+	if len(freePayload.Free) != 2 {
+		t.Fatalf("free slots = %+v, want 2 slots (09:00-10:00 and 11:00-12:00)", freePayload.Free)
 	}
 }

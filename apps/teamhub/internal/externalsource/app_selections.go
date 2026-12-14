@@ -58,17 +58,54 @@ func (s *Service) ListDiscordChannels(ctx context.Context, accountID, connection
 }
 
 func (s *Service) ListGoogleCalendars(ctx context.Context, accountID, connectionID, pageToken string, limit int) (composio.GoogleCalendarPage, error) {
-	if s.provider == nil || limit < 1 || limit > 250 {
+	if limit < 1 || limit > 250 {
 		return composio.GoogleCalendarPage{}, ErrInvalid
 	}
-	connection, err := s.loadProviderConnection(ctx, accountID, connectionID, "google_calendar")
+	if s.provider == nil && !s.GoogleConfigured() {
+		return composio.GoogleCalendarPage{}, ErrUnavailable
+	}
+	connection, err := s.loadProviderConnection(ctx, accountID, connectionID, GoogleCalendarAppKey)
 	if err != nil {
 		return composio.GoogleCalendarPage{}, err
 	}
 	if connection.Status != "active" {
 		return composio.GoogleCalendarPage{}, ErrNotActive
 	}
-	remoteStatus, err := statusForImportProvider(ctx, s.provider, connection.UpstreamConnectionID, "google_calendar")
+	native, err := s.isNativeGoogleUpstream(ctx, connection.UpstreamConnectionID)
+	if err != nil {
+		return composio.GoogleCalendarPage{}, err
+	}
+	if native {
+		if !s.GoogleConfigured() {
+			return composio.GoogleCalendarPage{}, ErrUnavailable
+		}
+		report, err := googleConnection{service: s, appKey: GoogleCalendarAppKey}.Status(ctx, connection.UpstreamConnectionID)
+		if err != nil {
+			return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
+		}
+		if report.Status != composio.ConnectionActive {
+			return composio.GoogleCalendarPage{}, ErrNotActive
+		}
+		identity, err := s.google.calendar.Identify(ctx, connection.UpstreamConnectionID)
+		if err != nil {
+			return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
+		}
+		if connection.RemotePrincipalKey != GoogleCalendarAppKey+":"+identity.CalendarID {
+			return composio.GoogleCalendarPage{}, ErrConflict
+		}
+		page, err := s.google.calendar.ListCalendars(ctx, connection.UpstreamConnectionID, pageToken, limit)
+		if err != nil {
+			return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
+		}
+		if err := s.requireCurrentSelectionConnection(ctx, accountID, connection, GoogleCalendarAppKey); err != nil {
+			return composio.GoogleCalendarPage{}, err
+		}
+		return page, nil
+	}
+	if s.provider == nil {
+		return composio.GoogleCalendarPage{}, ErrUnavailable
+	}
+	remoteStatus, err := statusForImportProvider(ctx, s.provider, connection.UpstreamConnectionID, GoogleCalendarAppKey)
 	if err != nil {
 		return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
 	}
@@ -79,14 +116,14 @@ func (s *Service) ListGoogleCalendars(ctx context.Context, accountID, connection
 	if err != nil {
 		return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
 	}
-	if connection.RemotePrincipalKey != "google_calendar:"+identity.CalendarID {
+	if connection.RemotePrincipalKey != GoogleCalendarAppKey+":"+identity.CalendarID {
 		return composio.GoogleCalendarPage{}, ErrConflict
 	}
 	page, err := s.provider.ListGoogleCalendars(ctx, connection.UpstreamConnectionID, pageToken, limit)
 	if err != nil {
 		return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
 	}
-	if err := s.requireCurrentSelectionConnection(ctx, accountID, connection, "google_calendar"); err != nil {
+	if err := s.requireCurrentSelectionConnection(ctx, accountID, connection, GoogleCalendarAppKey); err != nil {
 		return composio.GoogleCalendarPage{}, err
 	}
 	return page, nil
