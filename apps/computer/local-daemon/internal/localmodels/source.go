@@ -847,6 +847,10 @@ type ModelSourceOptions struct {
 	// WarmupPrefix runs one-shot background static-prefix KV warm-ups for
 	// loopback PolyStrata BYOK endpoints on Pi.
 	WarmupPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	// OnPrefixWarmupInvalidated runs whenever a BYOK prefix warm-up state is
+	// cleared or canceled (empty piModel invalidates all models). Callbacks must
+	// be non-blocking and must not re-enter ModelSource.
+	OnPrefixWarmupInvalidated func(piModel string)
 }
 
 // RuntimeModelOption is one model a Runtime offers, as Runtime discovery
@@ -875,6 +879,7 @@ type ModelSource struct {
 	applyTimeout              time.Duration
 	onApplied                 func(context.Context) map[string][]RuntimeModelOption
 	warmupPrefix              func(context.Context, PrefixWarmupTarget) (bool, error)
+	onPrefixWarmupInvalidated func(piModel string)
 	byokWarmupMu              sync.Mutex
 	byokWarmupClosed          bool
 	byokWarmupActive          *activePrefixWarmup
@@ -936,21 +941,22 @@ func NewModelSource(options ModelSourceOptions) *ModelSource {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &ModelSource{
-		stateDir:        stateDir,
-		toolHandle:      handle,
-		library:         options.Library,
-		librarySnapshot: librarySnapshot,
-		environment:     maps.Clone(options.Environment),
-		jobDirectory:    options.JobDirectory,
-		httpClient:      options.HTTPClient,
-		oneShot:         options.OneShot,
-		statusTimeout:   statusTimeout,
-		testTimeout:     testTimeout,
-		applyTimeout:    applyTimeout,
-		onApplied:       options.OnApplied,
-		warmupPrefix:    options.WarmupPrefix,
-		bgCtx:           bgCtx,
-		bgCancel:        bgCancel,
+		stateDir:                  stateDir,
+		toolHandle:                handle,
+		library:                   options.Library,
+		librarySnapshot:           librarySnapshot,
+		environment:               maps.Clone(options.Environment),
+		jobDirectory:              options.JobDirectory,
+		httpClient:                options.HTTPClient,
+		oneShot:                   options.OneShot,
+		statusTimeout:             statusTimeout,
+		testTimeout:               testTimeout,
+		applyTimeout:              applyTimeout,
+		onApplied:                 options.OnApplied,
+		warmupPrefix:              options.WarmupPrefix,
+		onPrefixWarmupInvalidated: options.OnPrefixWarmupInvalidated,
+		bgCtx:                     bgCtx,
+		bgCancel:                  bgCancel,
 	}
 }
 
@@ -966,11 +972,7 @@ func (m *ModelSource) currentTool() *Tool {
 func (m *ModelSource) Close() {
 	m.byokWarmupMu.Lock()
 	m.byokWarmupClosed = true
-	if m.byokWarmupActive != nil {
-		m.byokWarmupActive.cancel()
-		m.byokWarmupActive = nil
-	}
-	m.byokWarmedFP = nil
+	m.cancelByokPrefixWarmupLocked()
 	m.byokWarmupMu.Unlock()
 
 	m.mu.Lock()

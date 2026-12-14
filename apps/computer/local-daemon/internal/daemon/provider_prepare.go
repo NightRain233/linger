@@ -203,6 +203,7 @@ func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Co
 	}
 	d.applyLocalModelPiProfile(&spec)
 	spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)
+	d.applyPinnedMinimalSkills(&spec)
 	d.executor.SyncPiCompactionSettings(spec)
 	result, err := d.executor.PrepareProvider(ctx, spec)
 	if err != nil {

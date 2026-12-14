@@ -161,6 +161,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		if err == nil {
 			d.applyLocalModelPiProfile(&spec)
 			spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)
+			d.applyPinnedMinimalSkills(&spec)
 			spec.MCPConfig = proxies.Config()
 			spec.TrustedLocalMCPTools = proxies.LocalToolNames()
 			spec.LocalEvidence = proxies.LocalEvidence

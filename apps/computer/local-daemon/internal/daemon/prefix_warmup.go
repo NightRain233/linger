@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
@@ -60,6 +62,9 @@ type PrefixWarmupRunner struct {
 	TeamHubCLI           bool
 	WindowsGitBashPath   string
 	WindowsGitBashReport func() *bool
+	ContextViewsDir      string
+	DisableMicroPrefix   bool
+	PinnedSkills         *native.PinnedMinimalSkillsCache
 	TempBase             string
 	HTTPClient           *http.Client
 	Timeout              time.Duration
@@ -72,7 +77,11 @@ type PrefixWarmupRunner struct {
 // prefill-only Pi warm-ups for both Meta and AlterEgo contexts. It returns
 // (false, nil) when prerequisites like ContentURL or Pi are not ready yet.
 func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.PrefixWarmupTarget) (bool, error) {
-	if strings.TrimSpace(r.ManagedMCPExtension) == "" || strings.TrimSpace(target.PiModel) == "" {
+	if strings.TrimSpace(target.PiModel) == "" {
+		return true, nil
+	}
+	gen := r.PinnedSkills.Begin(target.PiModel)
+	if strings.TrimSpace(r.ManagedMCPExtension) == "" {
 		return true, nil
 	}
 	if r.ContentURL == nil || r.PiInstallation == nil {
@@ -130,6 +139,18 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 	}
 
 	guides := lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, activeGitBashPath != "")
+	contextWindow := 0
+	if target.ContextTokens <= uint64(math.MaxInt) {
+		contextWindow = int(target.ContextTokens)
+	}
+	useMinimalSkills := useMinimal && native.UsesMinimalSkillIndexForModel(target.PiModel, "", contextWindow, r.DisableMicroPrefix)
+	var pinnedSkills []native.PiSkillEntry
+	if useMinimalSkills && strings.TrimSpace(r.ContextViewsDir) != "" {
+		pinnedSkills = native.DiscoverCommonMinimalSkills(r.ContextViewsDir)
+	}
+	if skillBlock := native.FormatPiMinimalSkillIndex(pinnedSkills); skillBlock != "" {
+		guides = append(guides, skillBlock)
+	}
 	if r.TempBase != "" {
 		if err := os.MkdirAll(r.TempBase, 0o700); err != nil {
 			return false, fmt.Errorf("create prefix warm-up temp root: %w", err)
@@ -212,7 +233,57 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 			return false, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := warmupCtx.Err(); err != nil {
+		return false, err
+	}
+	r.PinnedSkills.Commit(target.PiModel, gen, pinnedSkills)
 	return true, nil
+}
+
+// applyPinnedMinimalSkills embeds a model's warmed minimal <skills> block
+// immediately before the static-prefix boundary of a Pi OperationSpec when the
+// live context window uses the minimal skill index and every pinned (Name,
+// Hint) entry matches the Run's workspace byte for byte. Any extra workspace
+// skills are appended at the tail in <additional-skills>.
+func (d *Daemon) applyPinnedMinimalSkills(spec *provider.OperationSpec) {
+	if d == nil || d.pinnedMinimalSkills == nil || spec == nil || spec.Provider != "pi" || spec.SkillsIndexed {
+		return
+	}
+	if spec.StaticPrefixBytes <= 0 || spec.StaticPrefixBytes > len(spec.SystemPrompt) {
+		return
+	}
+	if !native.UsesMinimalSkillIndexForModel(spec.Model, spec.DefaultModel, spec.ContextWindow, d.executor.DisableMicroPrefix) {
+		return
+	}
+	effectiveModel := strings.TrimSpace(spec.Model)
+	if effectiveModel == "" || effectiveModel == "pi-default" {
+		effectiveModel = strings.TrimSpace(spec.DefaultModel)
+	}
+	pinned := d.pinnedMinimalSkills.Get(effectiveModel)
+	prefixBlock, extraBlock, matched := native.SplitPinnedPiMinimalSkills(spec.WorkingDirectory, pinned)
+	if !matched {
+		return
+	}
+	staticPrefix := spec.SystemPrompt[:spec.StaticPrefixBytes]
+	tail := spec.SystemPrompt[spec.StaticPrefixBytes:]
+	if tail != "" && !strings.HasPrefix(tail, "\n\n") {
+		return
+	}
+	rest := strings.TrimPrefix(tail, "\n\n")
+	parts := make([]string, 0, 4)
+	parts = append(parts, staticPrefix, prefixBlock)
+	if strings.TrimSpace(rest) != "" {
+		parts = append(parts, rest)
+	}
+	if strings.TrimSpace(extraBlock) != "" {
+		parts = append(parts, extraBlock)
+	}
+	spec.SystemPrompt = strings.Join(parts, "\n\n")
+	spec.StaticPrefixBytes = len(staticPrefix) + len("\n\n") + len(prefixBlock)
+	spec.SkillsIndexed = true
 }
 
 func (r *PrefixWarmupRunner) httpClient() *http.Client {

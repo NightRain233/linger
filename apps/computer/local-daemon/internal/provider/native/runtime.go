@@ -110,18 +110,22 @@ type Profile struct {
 }
 
 type RunSpec struct {
-	Dir                   string
-	Model                 string
-	DefaultModel          string
-	Budget                time.Duration
-	ResumeID              string
-	AssignSessionID       string
-	ResumeRequired        bool
-	PrepareOnly           bool
-	WarmMCP               bool
-	MCPReady              func(context.Context) error
-	Title                 string
-	SystemPrompt          string
+	Dir             string
+	Model           string
+	DefaultModel    string
+	Budget          time.Duration
+	ResumeID        string
+	AssignSessionID string
+	ResumeRequired  bool
+	PrepareOnly     bool
+	WarmMCP         bool
+	MCPReady        func(context.Context) error
+	Title           string
+	SystemPrompt    string
+	// SkillsIndexed reports that SystemPrompt already embeds the minimal Pi
+	// skill index (aligned with a warmed prefix), so piEffectiveSystemPrompt
+	// must not append a duplicate <skills> block.
+	SkillsIndexed         bool
 	BaseInstructions      *string
 	DeveloperInstructions *string
 	ComputerArgs          []string

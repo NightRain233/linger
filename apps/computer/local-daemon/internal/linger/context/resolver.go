@@ -315,6 +315,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	if command.RuntimeType == "codex" && resumeSessionID == "" && (request.Session.ThreadIDCamel == nil || *request.Session.ThreadIDCamel != "") {
 		return provider.OperationSpec{}, errors.New("Codex run.start requires a retained session or an explicit first-run marker")
 	}
+	baseInstructions := instructionValue(request.SessionOptions.BaseInstructions)
 	developerInstructions := instructionValue(request.SessionOptions.DeveloperInstructions)
 	cliInstalled, err := r.cliCredentialInstalled(command.TenantID, command.AgentID)
 	if err != nil {
@@ -333,11 +334,21 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		r.windowsGitBashEnabled(),
 		r.CodexDirectGuide,
 	)
-	resolvedBase, resolvedDeveloper, systemPrompt, baseHadMarker, devHadMarker := assembleResolvedInstructions(
-		instructionValue(request.SessionOptions.BaseInstructions),
+	resolvedBase, resolvedDeveloper, systemPrompt, baseHadMarker, devHadMarker, staticPrefixBytes := assembleResolvedInstructions(
+		baseInstructions,
 		developerInstructions,
 		daemonStaticGuides,
 	)
+	contextWindow := installation.ContextWindows[request.Runtime.Model]
+	if command.RuntimeType == "pi" && contextWindow <= 0 {
+		effectiveModel := strings.TrimSpace(request.Runtime.Model)
+		if effectiveModel == "" || effectiveModel == "pi-default" {
+			effectiveModel = strings.TrimSpace(installation.DefaultModel)
+		}
+		if effectiveModel != "" {
+			contextWindow = installation.ContextWindows[effectiveModel]
+		}
+	}
 	spec := provider.OperationSpec{
 		OperationKind: request.Kind, Provider: command.RuntimeType,
 		ExecutablePath: installation.ExecutablePath, WorkingDirectory: workingDirectory,
@@ -350,9 +361,10 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		StopHook:          request.RunContext.StopHook,
 		TeamHubCLIBin:     r.TeamHubCLIBin,
 		ThinkingLevel:     request.Runtime.ReasoningEffort,
-		ContextWindow:     installation.ContextWindows[request.Runtime.Model],
+		ContextWindow:     contextWindow,
 		ResumeSessionID:   resumeSessionID, Environment: cloneEnvironment(installation.Environment),
 		ThreadName: request.SessionOptions.ThreadName, SystemPrompt: systemPrompt,
+		StaticPrefixBytes:     staticPrefixBytes,
 		BaseInstructions:      request.SessionOptions.BaseInstructions,
 		DeveloperInstructions: request.SessionOptions.DeveloperInstructions,
 		MCPRelays:             append(json.RawMessage(nil), request.RunResources.MCPServers...),
@@ -641,24 +653,26 @@ func joinNonEmptySections(parts ...string) string {
 // assembleResolvedInstructions replaces StaticPrefixEndMarker (in either
 // developer or base instructions) with static Daemon guides and places
 // per-Agent BaseInstructions before the dynamic tail when the slot is in
-// developer instructions. Legacy inputs without the marker keep
-// BaseInstructions first and append guides at the end.
-func assembleResolvedInstructions(base, developer string, daemonStaticGuides []string) (string, string, string, bool, bool) {
+// developer instructions. It returns the exact byte length of the static
+// prefix inside systemPrompt when a marker was present, or 0 otherwise.
+// Legacy inputs without the marker keep BaseInstructions first and append
+// guides at the end.
+func assembleResolvedInstructions(base, developer string, daemonStaticGuides []string) (string, string, string, bool, bool, int) {
 	if staticPart, dynamicPart, hasMarker := strings.Cut(developer, StaticPrefixEndMarker); hasMarker {
 		staticSection := joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
 		resolvedDeveloper := joinNonEmptySections(staticSection, dynamicPart)
 		systemPrompt := joinNonEmptySections(staticSection, base, dynamicPart)
-		return base, resolvedDeveloper, systemPrompt, false, true
+		return base, resolvedDeveloper, systemPrompt, false, true, len(staticSection)
 	}
 	if staticPart, dynamicPart, hasMarker := strings.Cut(base, StaticPrefixEndMarker); hasMarker {
 		staticSection := joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
 		resolvedBase := joinNonEmptySections(staticSection, dynamicPart)
 		systemPrompt := joinNonEmptySections(resolvedBase, developer)
-		return resolvedBase, developer, systemPrompt, true, false
+		return resolvedBase, developer, systemPrompt, true, false, len(staticSection)
 	}
 	resolvedDeveloper := joinNonEmptySections(append([]string{developer}, daemonStaticGuides...)...)
 	systemPrompt := joinNonEmptySections(base, resolvedDeveloper)
-	return base, resolvedDeveloper, systemPrompt, false, false
+	return base, resolvedDeveloper, systemPrompt, false, false, 0
 }
 
 const trustedHostServiceInstructions = "When the user asks for a local server or other process that must remain available after this turn, start it through the Computer daemon with `linger-computer daemon service start <name> -- <command> [args...]`. Do not use shell backgrounding or nohup for a persistent service because command-process containment will stop it. Use `linger-computer daemon service stop <name>` before replacing it, and verify the final localhost URL after the managed start returns."

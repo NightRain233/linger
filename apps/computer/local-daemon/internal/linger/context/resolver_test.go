@@ -1073,3 +1073,128 @@ func TestExecutionResolverInjectsCodexDirectGuideOnlyForCodex(t *testing.T) {
 		t.Fatalf("rollback Codex SystemPrompt unexpectedly included cleared CodexDirectGuide")
 	}
 }
+
+func TestExecutionResolverStaticPrefixBytes(t *testing.T) {
+	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
+	const toolGuide = "StaticToolGuide"
+	const teamHubBin = "/opt/linger/cli"
+	const staticPart = "StaticCoreMinimal"
+	const modelID = "localmodels-lib-qwen4/Qwen4-24K"
+
+	resolver := ExecutionResolver{
+		ServiceCommand: serviceCommand,
+		TeamHubCLIBin:  teamHubBin,
+		ToolGuide:      toolGuide,
+		CLICredentials: fakeCLICredentialLookup{installed: true},
+		Providers: map[string]ProviderInstallation{
+			"pi": {
+				Type: "pi", ExecutablePath: "/local/bin/pi", ModelGateway: true, APILink: true,
+				DefaultModel:   modelID,
+				ContextWindows: map[string]int{modelID: 24 * 1024},
+			},
+		},
+		WorkspaceGrants: map[string]WorkspaceGrant{
+			"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: "/local/workspace"},
+		},
+		Views: testContextViews{root: "/local/workspace"},
+		Registrations: map[string]RegistrationBinding{
+			"reg-pi": {RegistrationID: "reg-pi", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "pi", Status: registration.StatusOnline},
+		},
+	}
+
+	piCmd := protocol.Command{
+		TenantID: "tenant-acme", AgentID: "agent-1", RegistrationID: "reg-pi", AssignmentRevision: 1,
+		WorkspaceGrantID: "grant-local", RuntimeType: "pi", HostAccess: "trusted",
+		ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+	guides := PiDaemonStaticGuides(serviceCommand, toolGuide, "", true, true, true, false)
+	warmup := AssembleWarmupSystemPrompt(staticPart, guides)
+	wantStaticPrefix := strings.TrimSuffix(warmup, "\n\n"+StaticPrefixEndMarker)
+
+	// Meta context (StaticPrefixEndMarker in developer_instructions).
+	metaReq := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"pi","model":"` + modelID + `"},
+		"session_options":{"thread_name":"Meta","base_instructions":"Agent Persona","developer_instructions":"` + staticPart + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicMeta"},
+		"session":{},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	metaSpec, err := resolver.Resolve(context.Background(), piCmd, metaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metaSpec.StaticPrefixBytes != len(wantStaticPrefix) {
+		t.Fatalf("meta StaticPrefixBytes = %d, want %d", metaSpec.StaticPrefixBytes, len(wantStaticPrefix))
+	}
+	if gotPrefix := metaSpec.SystemPrompt[:metaSpec.StaticPrefixBytes]; gotPrefix != wantStaticPrefix {
+		t.Fatalf("meta static prefix mismatch:\ngot=%q\nwant=%q", gotPrefix, wantStaticPrefix)
+	}
+	if gotTail := metaSpec.SystemPrompt[metaSpec.StaticPrefixBytes:]; gotTail != "\n\nAgent Persona\n\nDynamicMeta" {
+		t.Fatalf("meta tail = %q, want %q", gotTail, "\n\nAgent Persona\n\nDynamicMeta")
+	}
+
+	// AlterEgo context (StaticPrefixEndMarker in base_instructions).
+	alterReq := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"pi","model":"` + modelID + `"},
+		"session_options":{"thread_name":"AlterEgo","base_instructions":"` + staticPart + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicAlterEgo"},
+		"session":{},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	alterSpec, err := resolver.Resolve(context.Background(), piCmd, alterReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alterSpec.StaticPrefixBytes != len(wantStaticPrefix) {
+		t.Fatalf("alter_ego StaticPrefixBytes = %d, want %d", alterSpec.StaticPrefixBytes, len(wantStaticPrefix))
+	}
+	if gotPrefix := alterSpec.SystemPrompt[:alterSpec.StaticPrefixBytes]; gotPrefix != wantStaticPrefix {
+		t.Fatalf("alter_ego static prefix mismatch:\ngot=%q\nwant=%q", gotPrefix, wantStaticPrefix)
+	}
+	if gotTail := alterSpec.SystemPrompt[alterSpec.StaticPrefixBytes:]; gotTail != "\n\nDynamicAlterEgo" {
+		t.Fatalf("alter_ego tail = %q, want %q", gotTail, "\n\nDynamicAlterEgo")
+	}
+
+	// pi-default resolves ContextWindow from installation.DefaultModel.
+	defaultReq := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"pi","model":"pi-default"},
+		"session_options":{"thread_name":"Meta","base_instructions":"Agent Persona","developer_instructions":"` + staticPart + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicMeta"},
+		"session":{},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	defaultSpec, err := resolver.Resolve(context.Background(), piCmd, defaultReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultSpec.ContextWindow != 24*1024 || defaultSpec.StaticPrefixBytes != len(wantStaticPrefix) {
+		t.Fatalf("pi-default spec = (ContextWindow=%d, StaticPrefixBytes=%d), want (%d, %d)",
+			defaultSpec.ContextWindow, defaultSpec.StaticPrefixBytes, 24*1024, len(wantStaticPrefix))
+	}
+
+	// Without marker, StaticPrefixBytes is 0.
+	noMarkerReq := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"pi","model":"` + modelID + `"},
+		"session_options":{"thread_name":"Legacy","base_instructions":"Agent Persona","developer_instructions":"NoMarker"},
+		"session":{},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	noMarkerSpec, err := resolver.Resolve(context.Background(), piCmd, noMarkerReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noMarkerSpec.StaticPrefixBytes != 0 {
+		t.Fatalf("no-marker StaticPrefixBytes = %d, want 0", noMarkerSpec.StaticPrefixBytes)
+	}
+
+	// Resolve is deterministic across repeated calls.
+	metaSpecAgain, err := resolver.Resolve(context.Background(), piCmd, metaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metaSpecAgain.SystemPrompt != metaSpec.SystemPrompt || metaSpecAgain.StaticPrefixBytes != metaSpec.StaticPrefixBytes {
+		t.Fatalf("Resolve was non-deterministic:\nfirst=(%d, %q)\nsecond=(%d, %q)",
+			metaSpec.StaticPrefixBytes, metaSpec.SystemPrompt, metaSpecAgain.StaticPrefixBytes, metaSpecAgain.SystemPrompt)
+	}
+}

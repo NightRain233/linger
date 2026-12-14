@@ -88,13 +88,20 @@ type OperationSpec struct {
 	ThinkingLevel           string
 	ThreadName              string
 	SystemPrompt            string
-	BaseInstructions        *string
-	DeveloperInstructions   *string
-	TaskID                  string
-	ExecutionRunRef         string
-	RegistrationID          string
-	DaemonVersion           string
-	CodexVersion            string
+	// StaticPrefixBytes is the byte length of the static prefix in SystemPrompt
+	// immediately before StaticPrefixEndMarker was stripped; zero when no
+	// marker was present or the static prefix was empty.
+	StaticPrefixBytes int
+	// SkillsIndexed reports that SystemPrompt already embeds the minimal Pi
+	// skill index so the native Pi adapter must not append a duplicate block.
+	SkillsIndexed         bool
+	BaseInstructions      *string
+	DeveloperInstructions *string
+	TaskID                string
+	ExecutionRunRef       string
+	RegistrationID        string
+	DaemonVersion         string
+	CodexVersion          string
 	// WithoutNativeWebTools turns off the Runtime's own web search and page
 	// fetch, which a model served through the localmodels gateway cannot run.
 	WithoutNativeWebTools bool
@@ -700,6 +707,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			WithoutNativeWebTools: spec.WithoutNativeWebTools,
 			Title:                 spec.ThreadName,
 			SystemPrompt:          spec.SystemPrompt,
+			SkillsIndexed:         spec.SkillsIndexed,
 			BaseInstructions:      spec.BaseInstructions,
 			DeveloperInstructions: spec.DeveloperInstructions,
 			ExposeTurnStarted:     spec.OperationKind == "run.start",

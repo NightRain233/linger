@@ -3,17 +3,23 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
@@ -602,5 +608,576 @@ func TestPrefixWarmupRunnerLocalMinimalThresholdMetaOnlyAndEffort(t *testing.T) 
 	}
 	if calls[0].instructions != lingercontext.AssembleWarmupSystemPrompt("META-COMPACT", guides) {
 		t.Fatalf("expected compact prefix for 128K BYOK, got %q", calls[0].instructions)
+	}
+}
+
+func writeWarmupSkillFixture(t *testing.T, workspaceDir, name, description string) {
+	t.Helper()
+	skillDir := filepath.Join(workspaceDir, ".agents", "skills", name)
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := fmt.Sprintf("---\nname: %s\ndescription: %q\n---\n# %s\n", name, description, name)
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrefixWarmupRunnerPinsCommonMinimalSkills(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/conn/static-prefixes/v1" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":                          1,
+			"marker":                           lingercontext.StaticPrefixEndMarker,
+			"compact_max_context_tokens":       128 * 1024,
+			"minimal_max_context_tokens":       32 * 1024,
+			"local_minimal_max_context_tokens": 64 * 1024,
+			"prefixes": map[string]any{
+				"meta":      map[string]any{"full": "META-FULL", "compact": "META-COMPACT", "minimal": "META-MINIMAL"},
+				"alter_ego": map[string]any{"full": "ALTER-FULL", "compact": "ALTER-COMPACT", "minimal": "ALTER-MINIMAL"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	contextViewsDir := t.TempDir()
+	universal := make([]native.PiSkillEntry, 13)
+	for i := range universal {
+		name := fmt.Sprintf("skill-%02d", i+1)
+		universal[i] = native.PiSkillEntry{Name: name, Hint: "Hint for " + name}
+	}
+	for _, entry := range universal {
+		writeWarmupSkillFixture(t, filepath.Join(contextViewsDir, "view-general", "workspace"), entry.Name, entry.Hint+".")
+		writeWarmupSkillFixture(t, filepath.Join(contextViewsDir, "view-anotherme", "workspace"), entry.Name, entry.Hint+".")
+	}
+	for _, extra := range []string{"extra-1", "extra-2", "extra-3"} {
+		writeWarmupSkillFixture(t, filepath.Join(contextViewsDir, "view-anotherme", "workspace"), extra, "Extra "+extra+".")
+	}
+	writeWarmupSkillFixture(t, filepath.Join(contextViewsDir, "view-outlier", "workspace"), "skill-01", "Hint for skill-01.")
+
+	const model24K = "localmodels-lib-qwen4/Qwen4-24K"
+	cache := native.NewPinnedMinimalSkillsCache()
+	// Pre-populate stale pin to verify Warmup clears before executing and overwrites on success.
+	cache.Set(model24K, []native.PiSkillEntry{{Name: "stale", Hint: "Stale"}})
+
+	var seenInstructions []string
+	var failSecond bool
+	runner := &PrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+		ToolGuide:           "ToolGuide",
+		TeamHubCLI:          true,
+		ContextViewsDir:     contextViewsDir,
+		PinnedSkills:        cache,
+		HTTPClient:          server.Client(),
+		RunWarmupWithEffort: func(_ context.Context, _ native.Profile, _ string, instructionsFile, model, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+			// Pin must be cleared before warmup completes so no Run observes an unconfirmed pin.
+			if got := cache.Get(model); got != nil {
+				t.Fatalf("cache should be cleared during warmup, got %#v", got)
+			}
+			data, err := os.ReadFile(instructionsFile)
+			if err != nil {
+				return err
+			}
+			seenInstructions = append(seenInstructions, string(data))
+			if failSecond && len(seenInstructions) == 2 {
+				return errors.New("polystrata prefill failed")
+			}
+			return nil
+		},
+	}
+
+	baseGuides := lingercontext.PiDaemonStaticGuides(nil, "ToolGuide", "", true, true, true, false)
+	wantSkillBlock := native.FormatPiMinimalSkillIndex(universal)
+	wantGuidesWithSkills := append(append([]string(nil), baseGuides...), wantSkillBlock)
+
+	// 1. Minimal local 24K warmup pins the 13 common skills before StaticPrefixEndMarker
+	// in both linger-meta and linger-alter-ego, and publishes them only after success.
+	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4-24k",
+		PiModel:       model24K,
+		Engine:        "polystrata",
+		ContextTokens: 24 * 1024,
+	})
+	if err != nil || !done {
+		t.Fatalf("24K Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	if len(seenInstructions) != 2 {
+		t.Fatalf("24K warmup calls = %d, want 2", len(seenInstructions))
+	}
+	wantMeta := lingercontext.AssembleWarmupSystemPrompt("META-MINIMAL", wantGuidesWithSkills)
+	wantAlter := lingercontext.AssembleWarmupSystemPrompt("ALTER-MINIMAL", wantGuidesWithSkills)
+	if seenInstructions[0] != wantMeta || seenInstructions[1] != wantAlter {
+		t.Fatalf("24K instructions mismatch:\ngot[0]=%q\nwant[0]=%q\ngot[1]=%q\nwant[1]=%q",
+			seenInstructions[0], wantMeta, seenInstructions[1], wantAlter)
+	}
+	if got := cache.Get(model24K); !reflect.DeepEqual(got, universal) {
+		t.Fatalf("published pinned skills = %#v, want %#v", got, universal)
+	}
+
+	// 2. Warmup error clears PinnedSkills and leaves it cleared.
+	seenInstructions = nil
+	failSecond = true
+	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4-24k",
+		PiModel:       model24K,
+		Engine:        "polystrata",
+		ContextTokens: 24 * 1024,
+	})
+	if err == nil || done {
+		t.Fatalf("failing Warmup = (%t, %v), want (false, error)", done, err)
+	}
+	if got := cache.Get(model24K); got != nil {
+		t.Fatalf("cache after failed warmup = %#v, want nil", got)
+	}
+	failSecond = false
+
+	// 3. Early failure (missing bundle / 404 or missing Pi) clears stale pins immediately.
+	cache.Set(model24K, universal)
+	earlyFailRunner := *runner
+	earlyFailRunner.ContentURL = func() string { return server.URL + "/missing" }
+	done, err = earlyFailRunner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4-24k",
+		PiModel:       model24K,
+		Engine:        "polystrata",
+		ContextTokens: 24 * 1024,
+	})
+	if err != nil || !done {
+		t.Fatalf("404 Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	if got := cache.Get(model24K); got != nil {
+		t.Fatalf("cache after 404 unsupported warmup = %#v, want nil", got)
+	}
+
+	// 4. Compact/Full models (> 64K) do NOT include <skills> and clear any prior pin.
+	const model128K = "localmodels-lib-qwen4/Qwen4-128K"
+	cache.Set(model128K, universal)
+	seenInstructions = nil
+	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4-128k",
+		PiModel:       model128K,
+		Engine:        "polystrata",
+		ContextTokens: 128 * 1024,
+	})
+	if err != nil || !done {
+		t.Fatalf("128K Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	if len(seenInstructions) != 2 ||
+		seenInstructions[0] != lingercontext.AssembleWarmupSystemPrompt("META-COMPACT", baseGuides) ||
+		seenInstructions[1] != lingercontext.AssembleWarmupSystemPrompt("ALTER-COMPACT", baseGuides) {
+		t.Fatalf("128K warmup unexpectedly included skills: %#v", seenInstructions)
+	}
+	if got := cache.Get(model128K); got != nil {
+		t.Fatalf("128K cache = %#v, want nil", got)
+	}
+
+	// 5. DisableMicroPrefix=true on 24K omits <skills> and clears pin.
+	cache.Set(model24K, universal)
+	runner.DisableMicroPrefix = true
+	seenInstructions = nil
+	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4-24k",
+		PiModel:       model24K,
+		Engine:        "polystrata",
+		ContextTokens: 24 * 1024,
+	})
+	if err != nil || !done {
+		t.Fatalf("DisableMicroPrefix Warmup = (%t, %v), want (true, nil)", done, err)
+	}
+	if len(seenInstructions) != 2 ||
+		seenInstructions[0] != lingercontext.AssembleWarmupSystemPrompt("META-MINIMAL", baseGuides) ||
+		seenInstructions[1] != lingercontext.AssembleWarmupSystemPrompt("ALTER-MINIMAL", baseGuides) {
+		t.Fatalf("DisableMicroPrefix warmup unexpectedly included skills: %#v", seenInstructions)
+	}
+	if got := cache.Get(model24K); got != nil {
+		t.Fatalf("DisableMicroPrefix cache = %#v, want nil", got)
+	}
+}
+
+func TestPrefixWarmupRunnerFencesSupersededAndCanceledWarmups(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/conn/static-prefixes/v1" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":                          1,
+			"marker":                           lingercontext.StaticPrefixEndMarker,
+			"compact_max_context_tokens":       128 * 1024,
+			"minimal_max_context_tokens":       32 * 1024,
+			"local_minimal_max_context_tokens": 64 * 1024,
+			"prefixes": map[string]any{
+				"meta":      map[string]any{"full": "META-FULL", "compact": "META-COMPACT", "minimal": "META-MINIMAL"},
+				"alter_ego": map[string]any{"full": "ALTER-FULL", "compact": "ALTER-COMPACT", "minimal": "ALTER-MINIMAL"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	oldViews := t.TempDir()
+	writeWarmupSkillFixture(t, filepath.Join(oldViews, "view-1", "workspace"), "old-skill", "Old skill.")
+	newViews := t.TempDir()
+	writeWarmupSkillFixture(t, filepath.Join(newViews, "view-1", "workspace"), "new-skill", "New skill.")
+
+	const model = "localmodels-lib-qwen4/Qwen4-24K"
+	cache := native.NewPinnedMinimalSkillsCache()
+	inFirstRun := make(chan struct{})
+	releaseFirstRun := make(chan struct{})
+
+	firstRunner := &PrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+		ContextViewsDir:     oldViews,
+		PinnedSkills:        cache,
+		HTTPClient:          server.Client(),
+		RunWarmupWithEffort: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+			select {
+			case <-inFirstRun:
+			default:
+				close(inFirstRun)
+			}
+			<-releaseFirstRun
+			return nil
+		},
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := firstRunner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+			ModelID:       "qwen4",
+			PiModel:       model,
+			Engine:        "polystrata",
+			ContextTokens: 24 * 1024,
+			MetaOnly:      true,
+		})
+		firstDone <- err
+	}()
+	<-inFirstRun
+
+	// Superseding warmup completes with new-skill before the first finishes.
+	secondRunner := &PrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+		ContextViewsDir:     newViews,
+		PinnedSkills:        cache,
+		HTTPClient:          server.Client(),
+		RunWarmupWithEffort: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+			return nil
+		},
+	}
+	if done, err := secondRunner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4",
+		PiModel:       model,
+		Engine:        "polystrata",
+		ContextTokens: 24 * 1024,
+		MetaOnly:      true,
+	}); err != nil || !done {
+		t.Fatalf("second Warmup = (%t, %v)", done, err)
+	}
+
+	// Release first warmup; its stale Commit must not overwrite second warmup's pin.
+	close(releaseFirstRun)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Warmup err = %v", err)
+	}
+	wantNew := []native.PiSkillEntry{{Name: "new-skill", Hint: "New skill"}}
+	if got := cache.Get(model); !reflect.DeepEqual(got, wantNew) {
+		t.Fatalf("superseded warmup overwrote newer pin: got %#v, want %#v", got, wantNew)
+	}
+
+	// A warmup whose ctx is canceled while RunWarmupWithEffort returns nil must NOT commit.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	canceledRunner := &PrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+		ContextViewsDir:     oldViews,
+		PinnedSkills:        cache,
+		HTTPClient:          server.Client(),
+		RunWarmupWithEffort: func(context.Context, native.Profile, string, string, string, string, native.StrataPinSpec, json.RawMessage) error {
+			cancel()
+			return nil
+		},
+	}
+	done, err := canceledRunner.Warmup(canceledCtx, localmodels.PrefixWarmupTarget{
+		ModelID:       "qwen4",
+		PiModel:       model,
+		Engine:        "polystrata",
+		ContextTokens: 24 * 1024,
+		MetaOnly:      true,
+	})
+	if done || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Warmup = (%t, %v), want (false, context.Canceled)", done, err)
+	}
+	if got := cache.Get(model); got != nil {
+		t.Fatalf("canceled warmup committed pin: %#v", got)
+	}
+}
+
+type pinnedSkillsTestViews struct{ root string }
+
+func (v pinnedSkillsTestViews) ValidatedView(context.Context, string, json.RawMessage) (lingercontext.ViewRecord, error) {
+	return lingercontext.ViewRecord{WorkspacePath: v.root}, nil
+}
+
+type pinnedSkillsFakeCLI struct{}
+
+func (pinnedSkillsFakeCLI) Lookup(string, string) (clicredential.Installation, error) {
+	return clicredential.Installation{}, nil
+}
+
+type pinnedSkillsLocalModels struct {
+	*fakeLocalModels
+	effectiveWindow int
+	managedPiDir    string
+}
+
+func (m *pinnedSkillsLocalModels) PiModelEffectiveContextWindow(piModel string) int {
+	if localmodels.NormalizeLocalPiModel(piModel) == "localmodels-lib-qwen4/Qwen4-24K" {
+		return m.effectiveWindow
+	}
+	return 0
+}
+
+func (m *pinnedSkillsLocalModels) ManagedPiDirFor(piModel string) string {
+	if localmodels.NormalizeLocalPiModel(piModel) == "localmodels-lib-qwen4/Qwen4-24K" {
+		return m.managedPiDir
+	}
+	return ""
+}
+
+func TestDaemonApplyPinnedMinimalSkills(t *testing.T) {
+	serviceCommand := []string{"/opt/linger/bin/linger-computer", "--config", "/etc/linger/config.json"}
+	const (
+		toolGuide   = "StaticToolGuide"
+		teamHubBin  = "/opt/linger/cli"
+		staticPart  = "StaticCoreMinimal"
+		directModel = "localmodels-lib-qwen4/Qwen4-24K"
+		legacyModel = "localmodels-library/localmodels-lib-qwen4/Qwen4-24K"
+	)
+
+	pinned := []native.PiSkillEntry{
+		{Name: "alpha", Hint: "Alpha workflow"},
+		{Name: "beta", Hint: "Beta workflow"},
+		{Name: "gamma", Hint: "Gamma workflow"},
+	}
+	skillBlock := native.FormatPiMinimalSkillIndex(pinned)
+
+	exactWS := t.TempDir()
+	for _, entry := range pinned {
+		writeWarmupSkillFixture(t, exactWS, entry.Name, entry.Hint+".")
+	}
+	supersetWS := t.TempDir()
+	for _, entry := range pinned {
+		writeWarmupSkillFixture(t, supersetWS, entry.Name, entry.Hint+".")
+	}
+	extraEntries := []native.PiSkillEntry{
+		{Name: "extra-1", Hint: "Extra skill one"},
+		{Name: "extra-2", Hint: "Extra skill two"},
+	}
+	for _, entry := range extraEntries {
+		writeWarmupSkillFixture(t, supersetWS, entry.Name, entry.Hint+".")
+	}
+	wantExtraBlock := native.FormatPiAdditionalSkillIndex(extraEntries)
+
+	missingWS := t.TempDir()
+	for _, entry := range pinned[1:] {
+		writeWarmupSkillFixture(t, missingWS, entry.Name, entry.Hint+".")
+	}
+
+	cache := native.NewPinnedMinimalSkillsCache()
+	cache.Set(directModel, pinned)
+
+	newResolver := func(workspace string, discoveredWindow int) lingercontext.ExecutionResolver {
+		return lingercontext.ExecutionResolver{
+			ServiceCommand: serviceCommand,
+			TeamHubCLIBin:  teamHubBin,
+			ToolGuide:      toolGuide,
+			CLICredentials: pinnedSkillsFakeCLI{},
+			Providers: map[string]lingercontext.ProviderInstallation{
+				"pi": {
+					Type: "pi", ExecutablePath: "/local/bin/pi", ModelGateway: true, APILink: true,
+					DefaultModel: directModel,
+					ContextWindows: map[string]int{
+						directModel: discoveredWindow,
+						legacyModel: discoveredWindow,
+					},
+				},
+			},
+			WorkspaceGrants: map[string]lingercontext.WorkspaceGrant{
+				"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: workspace},
+			},
+			Views: pinnedSkillsTestViews{root: workspace},
+			Registrations: map[string]lingercontext.RegistrationBinding{
+				"reg-pi": {RegistrationID: "reg-pi", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "pi", Status: registration.StatusOnline},
+			},
+		}
+	}
+
+	guides := append(lingercontext.PiDaemonStaticGuides(serviceCommand, toolGuide, "", true, true, true, false), skillBlock)
+	warmup := lingercontext.AssembleWarmupSystemPrompt(staticPart, guides)
+	warmupBeforeAnchor := strings.TrimSuffix(warmup, lingercontext.StaticPrefixEndMarker)
+
+	piCmd := protocol.Command{
+		TenantID: "tenant-acme", AgentID: "agent-1", RegistrationID: "reg-pi", AssignmentRevision: 1,
+		WorkspaceGrantID: "grant-local", RuntimeType: "pi", HostAccess: "trusted",
+		ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+	metaReq := func(model string) json.RawMessage {
+		return json.RawMessage(`{
+			"kind":"run.start",
+			"runtime":{"type":"pi","model":"` + model + `"},
+			"session_options":{"thread_name":"Meta","base_instructions":"Agent Persona","developer_instructions":"` + staticPart + `\n\n` + lingercontext.StaticPrefixEndMarker + `\n\nDynamicMeta"},
+			"session":{},
+			"input":{"type":"text","text":"Hi"}
+		}`)
+	}
+	alterReq := func(model string) json.RawMessage {
+		return json.RawMessage(`{
+			"kind":"run.start",
+			"runtime":{"type":"pi","model":"` + model + `"},
+			"session_options":{"thread_name":"AlterEgo","base_instructions":"` + staticPart + `\n\n` + lingercontext.StaticPrefixEndMarker + `\n\nDynamicAlterEgo"},
+			"session":{},
+			"input":{"type":"text","text":"Hi"}
+		}`)
+	}
+
+	d := &Daemon{
+		pinnedMinimalSkills: cache,
+		localModels: &pinnedSkillsLocalModels{
+			fakeLocalModels: &fakeLocalModels{},
+			effectiveWindow: 24 * 1024,
+			managedPiDir:    "/tmp/pi-agent",
+		},
+	}
+
+	// 1. Meta + AlterEgo exact byte-for-byte prefix alignment with warmup.
+	for _, tc := range []struct {
+		name string
+		req  json.RawMessage
+	}{
+		{"meta_direct", metaReq(directModel)},
+		{"alter_ego_direct", alterReq(directModel)},
+		{"meta_legacy_selector", metaReq(legacyModel)},
+		{"meta_pi_default", metaReq("pi-default")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := newResolver(exactWS, 24*1024).Resolve(t.Context(), piCmd, tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.applyLocalModelPiProfile(&spec)
+			spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)
+			d.applyPinnedMinimalSkills(&spec)
+			if !spec.SkillsIndexed {
+				t.Fatalf("%s: SkillsIndexed = false, want true", tc.name)
+			}
+			if !strings.HasPrefix(spec.SystemPrompt, warmupBeforeAnchor) {
+				t.Fatalf("%s warmup prefix mismatch:\nwarmupBeforeAnchor=%q\nsystemPrompt=%q", tc.name, warmupBeforeAnchor, spec.SystemPrompt)
+			}
+			if strings.Contains(spec.SystemPrompt, "<additional-skills>") {
+				t.Fatalf("%s unexpectedly added <additional-skills>:\n%s", tc.name, spec.SystemPrompt)
+			}
+		})
+	}
+
+	// 2. Superset agent matches exact warmup prefix and appends <additional-skills> after dynamic tail.
+	supersetSpec, err := newResolver(supersetWS, 24*1024).Resolve(t.Context(), piCmd, metaReq(directModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.applyLocalModelPiProfile(&supersetSpec)
+	supersetSpec.ContextWindow = d.resolveLocalModelContextWindow(supersetSpec.Provider, supersetSpec.Model, supersetSpec.ContextWindow)
+	d.applyPinnedMinimalSkills(&supersetSpec)
+	if !supersetSpec.SkillsIndexed || !strings.HasPrefix(supersetSpec.SystemPrompt, warmupBeforeAnchor) ||
+		!strings.HasSuffix(supersetSpec.SystemPrompt, "\n\nDynamicMeta\n\n"+wantExtraBlock) {
+		t.Fatalf("superset mismatch: SkillsIndexed=%t prompt=%q", supersetSpec.SkillsIndexed, supersetSpec.SystemPrompt)
+	}
+
+	// 3. Live effective posture reloaded at 128K (while stale discovered ContextWindows is 24K):
+	// must NOT inject <skills> or set SkillsIndexed=true (prevents duplicate --skill + <skills>).
+	reloaded128K := &Daemon{
+		pinnedMinimalSkills: cache,
+		localModels: &pinnedSkillsLocalModels{
+			fakeLocalModels: &fakeLocalModels{},
+			effectiveWindow: 128 * 1024,
+			managedPiDir:    "/tmp/pi-agent",
+		},
+	}
+	spec128K, err := newResolver(exactWS, 24*1024).Resolve(t.Context(), piCmd, metaReq(directModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded128K.applyLocalModelPiProfile(&spec128K)
+	spec128K.ContextWindow = reloaded128K.resolveLocalModelContextWindow(spec128K.Provider, spec128K.Model, spec128K.ContextWindow)
+	reloaded128K.applyPinnedMinimalSkills(&spec128K)
+	if spec128K.ContextWindow != 128*1024 || spec128K.SkillsIndexed || strings.Contains(spec128K.SystemPrompt, "<skills>") {
+		t.Fatalf("128K live posture should not inject minimal skills: ContextWindow=%d SkillsIndexed=%t prompt=%q",
+			spec128K.ContextWindow, spec128K.SkillsIndexed, spec128K.SystemPrompt)
+	}
+
+	// 4. Missing skill falls back cleanly without setting SkillsIndexed.
+	missingSpec, err := newResolver(missingWS, 24*1024).Resolve(t.Context(), piCmd, metaReq(directModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.applyLocalModelPiProfile(&missingSpec)
+	missingSpec.ContextWindow = d.resolveLocalModelContextWindow(missingSpec.Provider, missingSpec.Model, missingSpec.ContextWindow)
+	d.applyPinnedMinimalSkills(&missingSpec)
+	if missingSpec.SkillsIndexed || strings.Contains(missingSpec.SystemPrompt, "<skills>") {
+		t.Fatalf("missing skill should fall back: SkillsIndexed=%t prompt=%q", missingSpec.SkillsIndexed, missingSpec.SystemPrompt)
+	}
+
+	// 5. Concurrent warmup updating PinnedMinimalSkillsCache while authorityRevision
+	// bumps during MCP preparation never trips operationPreparationFingerprint.
+	resolver := newResolver(exactWS, 24*1024)
+	cache.InvalidateAll()
+	initialSpec, err := resolver.Resolve(t.Context(), piCmd, metaReq(legacyModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Warmup finishes concurrently while MCP preparation is pending.
+	cache.Set(directModel, pinned)
+	// Authority re-check re-runs Resolve and compares fingerprints.
+	recheckedSpec, err := resolver.Resolve(t.Context(), piCmd, metaReq(legacyModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSpec := bindOperationSpec(piCmd, initialSpec)
+	d.applyLocalModelPiProfile(&wantSpec)
+	gotSpec := bindOperationSpec(piCmd, recheckedSpec)
+	d.applyLocalModelPiProfile(&gotSpec)
+	wantFP, err := operationPreparationFingerprint(wantSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotFP, err := operationPreparationFingerprint(gotSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantFP != gotFP {
+		t.Fatalf("concurrent warmup changed preparation fingerprint: want=%s got=%s", wantFP, gotFP)
+	}
+	// After fingerprint check succeeds, applying pinned skills aligns the prompt.
+	wantSpec.ContextWindow = d.resolveLocalModelContextWindow(wantSpec.Provider, wantSpec.Model, wantSpec.ContextWindow)
+	d.applyPinnedMinimalSkills(&wantSpec)
+	if !wantSpec.SkillsIndexed || !strings.HasPrefix(wantSpec.SystemPrompt, warmupBeforeAnchor) {
+		t.Fatalf("post-fingerprint applyPinnedMinimalSkills failed: SkillsIndexed=%t prompt=%q", wantSpec.SkillsIndexed, wantSpec.SystemPrompt)
 	}
 }

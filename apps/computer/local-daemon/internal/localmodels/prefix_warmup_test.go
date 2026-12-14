@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestPrefixWarmupSelectionStateAndDedup(t *testing.T) {
@@ -1022,6 +1024,187 @@ func TestModelSourceByokPrefixWarmupLargeContextEffortAndPrivateLANPolyStrata(t 
 					t.Fatalf("%s: timed out waiting for warmup", tc.name)
 				}
 			})
+		}
+	})
+}
+
+func TestPrefixWarmupInvalidationCallbacks(t *testing.T) {
+	t.Run("library unload, cancel, and cancelAll notify invalidation", func(t *testing.T) {
+		var mu sync.Mutex
+		var invalidated []string
+		record := func(piModel string) {
+			mu.Lock()
+			invalidated = append(invalidated, piModel)
+			mu.Unlock()
+		}
+		takeInvalidated := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			out := append([]string(nil), invalidated...)
+			invalidated = nil
+			return out
+		}
+
+		warmed := make(chan string, 4)
+		lib := New(Options{
+			WarmupPrefix: func(_ context.Context, target PrefixWarmupTarget) (bool, error) {
+				warmed <- target.PiModel
+				return true, nil
+			},
+			OnPrefixWarmupInvalidated: record,
+		})
+		defer lib.Close()
+
+		const (
+			modelA = "qwen4-24k"
+			piA    = "localmodels-lib-qwen4/Qwen4-24K"
+		)
+		loadedSnap := &wire.LocalModelsSnapshot{
+			Available:   true,
+			ToolVersion: "1.0.0",
+			Models: []wire.LocalModel{
+				{
+					ID:            modelA,
+					PiModel:       piA,
+					State:         "loaded",
+					Engine:        "polystrata",
+					ContextTokens: 24 * 1024,
+				},
+			},
+		}
+		lib.reconcilePrefixWarmups(loadedSnap)
+		select {
+		case got := <-warmed:
+			if got != piA {
+				t.Fatalf("warmed = %q, want %q", got, piA)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for initial warmup")
+		}
+		waitFor(t, "initial warmup recorded", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			_, ok := lib.prefixWarmed[modelA]
+			return ok
+		})
+		takeInvalidated()
+
+		// Context posture reload (24K -> 128K) invalidates prior warmed pin before re-warming.
+		reloadedSnap := &wire.LocalModelsSnapshot{
+			Available:   true,
+			ToolVersion: "1.0.0",
+			Models: []wire.LocalModel{
+				{
+					ID:            modelA,
+					PiModel:       piA,
+					State:         "loaded",
+					Engine:        "polystrata",
+					ContextTokens: 128 * 1024,
+				},
+			},
+		}
+		lib.reconcilePrefixWarmups(reloadedSnap)
+		select {
+		case <-warmed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for reload warmup")
+		}
+		if got := takeInvalidated(); len(got) != 1 || got[0] != piA {
+			t.Fatalf("reload invalidated = %q, want [%q]", got, piA)
+		}
+
+		// Explicit cancelPrefixWarmup invalidates the model's PiModel.
+		waitFor(t, "reload warmup recorded", func() bool {
+			lib.mu.Lock()
+			defer lib.mu.Unlock()
+			_, ok := lib.prefixWarmed[modelA]
+			return ok
+		})
+		lib.cancelPrefixWarmup(modelA)
+		if got := takeInvalidated(); len(got) != 1 || got[0] != piA {
+			t.Fatalf("cancelPrefixWarmup invalidated = %q, want [%q]", got, piA)
+		}
+
+		// cancelAllPrefixWarmups emits empty piModel to invalidate all cached pins.
+		lib.cancelAllPrefixWarmups()
+		if got := takeInvalidated(); len(got) != 1 || got[0] != "" {
+			t.Fatalf("cancelAllPrefixWarmups invalidated = %q, want [\"\"]", got)
+		}
+	})
+
+	t.Run("model source cancelByokPrefixWarmup invalidates BYOK piModel", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"service":"strata","loaded":true}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		const byokPiModel = "localmodels-byok/Qwen4-35B-A3B"
+		if err := SaveByokCredentials(stateDir, ByokCredentials{
+			Schema:        byokCredentialsSchema,
+			Protocol:      "openai-chat",
+			BaseURL:       srv.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			ModelID:       "Qwen4-35B-A3B",
+			ContextWindow: 24 * 1024,
+			Engine:        "polystrata",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": byokPiModel,
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+
+		var mu sync.Mutex
+		var invalidated []string
+		warmed := make(chan string, 2)
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(_ context.Context, target PrefixWarmupTarget) (bool, error) {
+				warmed <- target.PiModel
+				return true, nil
+			},
+			OnPrefixWarmupInvalidated: func(piModel string) {
+				mu.Lock()
+				invalidated = append(invalidated, piModel)
+				mu.Unlock()
+			},
+		})
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		select {
+		case got := <-warmed:
+			if got != byokPiModel {
+				t.Fatalf("warmed = %q, want %q", got, byokPiModel)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for BYOK warmup")
+		}
+		waitFor(t, "BYOK warmup recorded", func() bool {
+			ms.byokWarmupMu.Lock()
+			defer ms.byokWarmupMu.Unlock()
+			return ms.byokWarmedFP != nil
+		})
+
+		ms.cancelByokPrefixWarmup()
+		mu.Lock()
+		got := append([]string(nil), invalidated...)
+		mu.Unlock()
+		if len(got) != 1 || got[0] != byokPiModel {
+			t.Fatalf("cancelByokPrefixWarmup invalidated = %q, want [%q]", got, byokPiModel)
 		}
 	})
 }

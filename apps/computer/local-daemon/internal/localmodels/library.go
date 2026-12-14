@@ -92,6 +92,10 @@ type Options struct {
 	EnsureLoadTimeout time.Duration
 	// WarmupPrefix runs post-load static prefix warm-up for loaded PolyStrata models.
 	WarmupPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	// OnPrefixWarmupInvalidated runs whenever a model's prefix warm-up state is
+	// cleared or canceled (empty piModel invalidates all models). Callbacks must
+	// be non-blocking and must not re-enter Library.
+	OnPrefixWarmupInvalidated func(piModel string)
 	// IdleUnloadTTL is how long a loaded model may sit unused before automatic
 	// `library unload`. Zero or negative disables idle auto-unload (the default);
 	// a positive duration enables the idle sweeper for that idle span.
@@ -178,11 +182,12 @@ type Library struct {
 	probeUnknown    map[string]probeFingerprint
 	polySlots       map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
-	polySlotGenerations map[string]uint64
-	prober              *concurrencyProber
-	warmupPrefix        func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	prefixWarmups       map[string]*activePrefixWarmup
-	prefixWarmed        map[string]prefixWarmupFingerprint
+	polySlotGenerations       map[string]uint64
+	prober                    *concurrencyProber
+	warmupPrefix              func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	onPrefixWarmupInvalidated func(piModel string)
+	prefixWarmups             map[string]*activePrefixWarmup
+	prefixWarmed              map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -314,9 +319,10 @@ func New(options Options) *Library {
 		toolHandle: handle, environment: options.Environment, jobDirectory: options.JobDirectory,
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
-		ensureLoadTimeout: options.EnsureLoadTimeout,
-		warmupPrefix:      options.WarmupPrefix,
-		idleUnloadTTL:     idleUnloadTTL, idleSweepInterval: idleSweepInterval,
+		ensureLoadTimeout:         options.EnsureLoadTimeout,
+		warmupPrefix:              options.WarmupPrefix,
+		onPrefixWarmupInvalidated: options.OnPrefixWarmupInvalidated,
+		idleUnloadTTL:             idleUnloadTTL, idleSweepInterval: idleSweepInterval,
 		managedPiRoots:     options.ManagedPiRoots,
 		withPiSettingsSync: options.WithPiSettingsSync,
 		now:                nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), downloadTracker: newDownloadProgressTracker(defaultDownloadStallGrace), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeFingerprint),

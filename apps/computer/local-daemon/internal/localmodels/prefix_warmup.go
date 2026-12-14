@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -231,16 +232,27 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 	}
 
 	l.mu.Lock()
+	var invalidated []string
+	recordInvalidated := func(piModel string) {
+		if piModel != "" && !slices.Contains(invalidated, piModel) {
+			invalidated = append(invalidated, piModel)
+		}
+	}
 	for id, fp := range l.prefixWarmed {
 		if want, ok := desired[id]; !ok || want.fp != fp {
 			delete(l.prefixWarmed, id)
+			recordInvalidated(fp.PiModel)
 		}
 	}
 	for id, active := range l.prefixWarmups {
 		if want, ok := desired[id]; !ok || active.fp != want.fp {
 			active.cancel()
 			delete(l.prefixWarmups, id)
+			recordInvalidated(active.fp.PiModel)
 		}
+	}
+	for _, piModel := range invalidated {
+		l.notifyPrefixWarmupInvalidated(piModel)
 	}
 	if l.closed || l.ctx.Err() != nil {
 		l.mu.Unlock()
@@ -296,6 +308,12 @@ func (l *Library) runPrefixWarmup(
 	}
 }
 
+func (l *Library) notifyPrefixWarmupInvalidated(piModel string) {
+	if l != nil && l.onPrefixWarmupInvalidated != nil {
+		l.onPrefixWarmupInvalidated(piModel)
+	}
+}
+
 func (l *Library) cancelPrefixWarmup(modelID string) {
 	if modelID == "" {
 		return
@@ -309,10 +327,30 @@ func (l *Library) cancelPrefixWarmupLocked(modelID string) {
 	if modelID == "" {
 		return
 	}
-	delete(l.prefixWarmed, modelID)
+	var piModels []string
+	if fp, ok := l.prefixWarmed[modelID]; ok {
+		if fp.PiModel != "" {
+			piModels = append(piModels, fp.PiModel)
+		}
+		delete(l.prefixWarmed, modelID)
+	}
 	if active, ok := l.prefixWarmups[modelID]; ok {
+		if active.fp.PiModel != "" && !slices.Contains(piModels, active.fp.PiModel) {
+			piModels = append(piModels, active.fp.PiModel)
+		}
 		active.cancel()
 		delete(l.prefixWarmups, modelID)
+	}
+	if len(piModels) == 0 && l.current != nil {
+		for i := range l.current.Models {
+			if l.current.Models[i].ID == modelID && l.current.Models[i].PiModel != "" {
+				piModels = append(piModels, l.current.Models[i].PiModel)
+				break
+			}
+		}
+	}
+	for _, piModel := range piModels {
+		l.notifyPrefixWarmupInvalidated(piModel)
 	}
 }
 
@@ -328,6 +366,34 @@ func (l *Library) cancelAllPrefixWarmupsLocked() {
 		delete(l.prefixWarmups, id)
 	}
 	clear(l.prefixWarmed)
+	l.notifyPrefixWarmupInvalidated("")
+}
+
+func (m *ModelSource) notifyPrefixWarmupInvalidated(piModel string) {
+	if m != nil && m.onPrefixWarmupInvalidated != nil {
+		m.onPrefixWarmupInvalidated(piModel)
+	}
+}
+
+func (m *ModelSource) cancelByokPrefixWarmupLocked() {
+	var invalidated []string
+	recordInvalidated := func(piModel string) {
+		if piModel != "" && !slices.Contains(invalidated, piModel) {
+			invalidated = append(invalidated, piModel)
+		}
+	}
+	if m.byokWarmupActive != nil {
+		recordInvalidated(m.byokWarmupActive.fp.PiModel)
+		m.byokWarmupActive.cancel()
+		m.byokWarmupActive = nil
+	}
+	if m.byokWarmedFP != nil {
+		recordInvalidated(m.byokWarmedFP.PiModel)
+		m.byokWarmedFP = nil
+	}
+	for _, piModel := range invalidated {
+		m.notifyPrefixWarmupInvalidated(piModel)
+	}
 }
 
 // ReconcileByokPrefixWarmup schedules a non-blocking, single-flight,
@@ -347,11 +413,7 @@ func (m *ModelSource) cancelByokPrefixWarmup() {
 		return
 	}
 	m.byokWarmupMu.Lock()
-	if m.byokWarmupActive != nil {
-		m.byokWarmupActive.cancel()
-		m.byokWarmupActive = nil
-	}
-	m.byokWarmedFP = nil
+	m.cancelByokPrefixWarmupLocked()
 	m.byokWarmupMu.Unlock()
 }
 
@@ -403,23 +465,30 @@ func (m *ModelSource) reconcileByokPrefixWarmup(forceReset bool) {
 		return
 	}
 	if forceReset {
-		m.byokWarmedFP = nil
-		if m.byokWarmupActive != nil {
-			m.byokWarmupActive.cancel()
-			m.byokWarmupActive = nil
-		}
+		m.cancelByokPrefixWarmupLocked()
 	}
 	if m.byokWarmedFP != nil && *m.byokWarmedFP == fp {
 		m.byokWarmupMu.Unlock()
 		return
+	}
+	if m.byokWarmedFP != nil {
+		oldPiModel := m.byokWarmedFP.PiModel
+		m.byokWarmedFP = nil
+		if oldPiModel != "" {
+			m.notifyPrefixWarmupInvalidated(oldPiModel)
+		}
 	}
 	if m.byokWarmupActive != nil {
 		if m.byokWarmupActive.fp == fp {
 			m.byokWarmupMu.Unlock()
 			return
 		}
+		oldPiModel := m.byokWarmupActive.fp.PiModel
 		m.byokWarmupActive.cancel()
 		m.byokWarmupActive = nil
+		if oldPiModel != "" {
+			m.notifyPrefixWarmupInvalidated(oldPiModel)
+		}
 	}
 	m.bgWG.Add(1)
 	warmupCtx, warmupCancel := context.WithCancel(m.bgCtx)
