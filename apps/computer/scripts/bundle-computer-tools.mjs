@@ -51,6 +51,7 @@ const piExtensionFiles = [
   "pi-mcp.mjs",
   "pi-ui-obs-meta.mjs",
   "pi-ui-compaction.mjs",
+  "pi-local-compaction.mjs",
   "pi-ui-masking.mjs",
   "pi-think-gears.mjs",
 ];

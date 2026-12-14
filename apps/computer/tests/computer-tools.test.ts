@@ -8959,10 +8959,18 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
 interface ToolOutputModule {
   parseToolOutputMaxChars: (raw: unknown) => number;
   writeToolOutputFile: (text: string, root: string) => string;
+  isDenseEncodedBlob: (text: unknown) => boolean;
+  isSkillMarkdownRead: (event: unknown, root?: string) => boolean;
+  budgetSkillMarkdown: (
+    text: string,
+    maxChars: number,
+    skillPath: string,
+  ) => string;
   budgetToolResultContent: (
     content: unknown,
     maxChars: number,
     writeFullText: (text: string) => string | null | undefined,
+    options?: Record<string, unknown>,
   ) => Array<Record<string, unknown>> | undefined;
   budgetToolResultPatch: (
     event: unknown,
@@ -8993,14 +9001,14 @@ it("budgets large tool text to head and tail with a path note, parsing the env v
   expect(mod.parseToolOutputMaxChars("4000")).toBe(4000);
   expect(mod.parseToolOutputMaxChars("1000000")).toBe(1_000_000);
 
-  const under = [{ type: "text", text: "x".repeat(4000) }];
+  const under = [{ type: "text", text: "x ".repeat(2000) }];
   expect(
     mod.budgetToolResultContent(under, 4000, () => {
       throw new Error("must not write under budget");
     }),
   ).toBeUndefined();
 
-  const text = `${"a".repeat(3000)}${"m".repeat(2000)}${"z".repeat(1000)}`;
+  const text = `${"a ".repeat(1500)}${"m ".repeat(1000)}${"z ".repeat(500)}`;
   const written: string[] = [];
   const out = mod.budgetToolResultContent(
     [{ type: "text", text }],
@@ -9013,7 +9021,7 @@ it("budgets large tool text to head and tail with a path note, parsing the env v
   expect(written).toEqual([text]);
   const replaced = String(out?.[0]?.text);
   expect(replaced).toBe(
-    `${"a".repeat(3000)}\n…[2000 characters omitted; full output saved to playground/.tool-output/0123456789abcdef.txt, read it in pieces with the read tool's offset and limit]…\n${"z".repeat(1000)}`,
+    `${"a ".repeat(1500)}\n…[2000 characters omitted; full output saved to playground/.tool-output/0123456789abcdef.txt, read it in pieces with the read tool's offset and limit]…\n${"z ".repeat(500)}`,
   );
   expect(out?.[0]?.type).toBe("text");
 });
@@ -9026,8 +9034,8 @@ it("keeps non-text parts, leaves short parts whole, and drops the path note when
     data: "b".repeat(9000),
     mimeType: "image/png",
   };
-  const longA = "p".repeat(5000);
-  const longB = "q".repeat(5000);
+  const longA = "p ".repeat(2500);
+  const longB = "q ".repeat(2500);
   const out = mod.budgetToolResultContent(
     [
       image,
@@ -9045,7 +9053,8 @@ it("keeps non-text parts, leaves short parts whole, and drops the path note when
   for (const part of [out?.[2], out?.[3]]) {
     const text = String(part?.text);
     expect(
-      text.startsWith("p".repeat(1497)) || text.startsWith("q".repeat(1497)),
+      text.startsWith(longA.slice(0, 1497)) ||
+        text.startsWith(longB.slice(0, 1497)),
     ).toBe(true);
     expect(text).toContain("[3003 characters omitted]");
     expect(text).not.toContain("playground");
@@ -9059,21 +9068,99 @@ it("keeps non-text parts, leaves short parts whole, and drops the path note when
   expect(failed).not.toContain("playground");
 });
 
-it("budgets a single 9,000-character base64 line from a tool result", async () => {
+it("spills dense single-line, data-URI, and wrapped base64 blobs to 200 chars without false positives", async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
   const mod = (await import(entry)) as ToolOutputModule;
+
+  // 1. Single-line base64 over maxChars: spilled and capped to 200-char prefix.
   const base64 = "QUJD".repeat(2250);
+  expect(mod.isDenseEncodedBlob(base64)).toBe(true);
   const out = mod.budgetToolResultContent(
     [{ type: "text", text: base64 }],
     4000,
     () => "playground/.tool-output/aaaaaaaaaaaaaaaa.txt",
   );
   const text = String(out?.[0]?.text);
-  expect(text.startsWith(base64.slice(0, 3000))).toBe(true);
-  expect(text.endsWith(base64.slice(base64.length - 1000))).toBe(true);
+  expect(text.startsWith(base64.slice(0, 200))).toBe(true);
+  expect(text).not.toContain(base64.slice(0, 220));
   expect(text).toContain(
-    "[5000 characters omitted; full output saved to playground/.tool-output/aaaaaaaaaaaaaaaa.txt, read it in pieces with the read tool's offset and limit]",
+    "[8800 characters of encoded data omitted; full output saved to playground/.tool-output/aaaaaaaaaaaaaaaa.txt. Never base64-encode files to send them; use teamhub message send --attach <path> or --file <path> instead]",
   );
+
+  // 2. Dense base64 UNDER maxChars is STILL spilled and capped to 200 chars.
+  const smallBase64 = "QUJD".repeat(250); // 1000 chars < 4000
+  expect(mod.isDenseEncodedBlob(smallBase64)).toBe(true);
+  const smallOut = mod.budgetToolResultContent(
+    [{ type: "text", text: smallBase64 }],
+    4000,
+    () => null,
+  );
+  const smallText = String(smallOut?.[0]?.text);
+  expect(smallText.startsWith(smallBase64.slice(0, 200))).toBe(true);
+  expect(smallText).toContain(
+    "[800 characters of encoded data omitted. Never base64-encode files to send them; use teamhub message send --attach <path> or --file <path> instead]",
+  );
+
+  // 3. Inline data-URI base64 (< 512 chars total, >= 256 base64 chars after ;base64,).
+  const dataUri = `data:image/png;base64,${"QUJD".repeat(70)}`;
+  expect(mod.isDenseEncodedBlob(dataUri)).toBe(true);
+  const uriOut = mod.budgetToolResultContent(
+    [{ type: "text", text: dataUri }],
+    4000,
+    () => "playground/.tool-output/bbbbbbbbbbbbbbbb.txt",
+  );
+  expect(String(uriOut?.[0]?.text)).toContain(
+    "characters of encoded data omitted",
+  );
+
+  // 4. Wrapped standard base64 / PEM output (>= 1024 chars, >= 8 lines, consistent >= 60-char width).
+  const wrappedLines = Array.from({ length: 16 }, () => "QUJD".repeat(19)); // 76 chars x 16 = 1216
+  wrappedLines.push("QUJDREVGR0hJSg==");
+  const wrapped = wrappedLines.join("\n");
+  expect(mod.isDenseEncodedBlob(wrapped)).toBe(true);
+  const pem = [
+    "-----BEGIN CERTIFICATE-----",
+    ...Array.from({ length: 18 }, () => "QUJD".repeat(16)),
+    "QUJDRA==",
+    "-----END CERTIFICATE-----",
+  ].join("\n");
+  expect(mod.isDenseEncodedBlob(pem)).toBe(true);
+
+  // 5. Negative cases: unspaced non-ASCII prose and normal source code.
+  const unspacedNonAscii = "\u4f60\u597d\u4e16\u754c".repeat(400);
+  expect(mod.isDenseEncodedBlob(unspacedNonAscii)).toBe(false);
+  expect(
+    mod.budgetToolResultContent(
+      [{ type: "text", text: unspacedNonAscii }],
+      4000,
+      () => {
+        throw new Error("must not spill non-ASCII prose under budget");
+      },
+    ),
+  ).toBeUndefined();
+
+  const normalCode = Array.from(
+    { length: 24 },
+    (_, idx) =>
+      `export function step${idx}(value: number): string { return \`val=\${value + ${idx}}\`; }`,
+  ).join("\n");
+  expect(mod.isDenseEncodedBlob(normalCode)).toBe(false);
+
+  // 6. Mixed blob + oversized non-blob part budgets both cleanly.
+  const normalOversized = "word ".repeat(1000); // 5000 chars
+  const mixedOut = mod.budgetToolResultContent(
+    [
+      { type: "text", text: smallBase64 },
+      { type: "text", text: normalOversized },
+    ],
+    4000,
+    () => "playground/.tool-output/cccccccccccccccc.txt",
+  );
+  expect(String(mixedOut?.[0]?.text)).toContain(
+    "800 characters of encoded data omitted",
+  );
+  // Remaining non-blob budget is 4000 - 200 = 3800, so 1200 chars omitted.
+  expect(String(mixedOut?.[1]?.text)).toContain("[1200 characters omitted;");
 });
 
 it("saves identical over-budget output once under a content-addressed name", async () => {
@@ -9137,7 +9224,7 @@ it("never splits a surrogate pair at the head or tail cut of a budgeted tool res
     () => "playground/.tool-output/x.txt",
   );
   const replaced = String(out?.[0]?.text);
-  const [kept] = replaced.split("\n…[");
+  const [kept = ""] = replaced.split("\n…[");
   for (const part of replaced.split(/\n|\]/u)) {
     for (let i = 0; i < part.length; i++) {
       const code = part.charCodeAt(i);
@@ -9168,7 +9255,7 @@ it("limits the total text across parts, not each part alone", async () => {
   const mod = (await import(entry)) as ToolOutputModule;
   const parts = "abcdefghij".split("").map((letter) => ({
     type: "text",
-    text: letter.repeat(1000),
+    text: `${letter} `.repeat(500),
   }));
   const out = mod.budgetToolResultContent(parts, 4000, () => null);
   expect(out).toHaveLength(10);
@@ -9177,40 +9264,102 @@ it("limits the total text across parts, not each part alone", async () => {
     const letter = "abcdefghij"[index];
     // Ten equal parts share a cap of 400: head 300, tail 100.
     expect(part.text).toBe(
-      `${letter.repeat(300)}\n…[600 characters omitted]…\n${letter.repeat(100)}`,
+      `${`${letter} `.repeat(150)}\n…[600 characters omitted]…\n${`${letter} `.repeat(50)}`,
     );
     kept += 400;
   });
   expect(kept).toBeLessThanOrEqual(4000);
 });
 
-it("exempts a read of a spilled output from the budget and budgets other reads", async () => {
+it("allows bounded spilled-output reads and caps unbounded or oversized reads without re-spilling", async () => {
   const mod = await loadBudgetEnabledToolOutputModule();
   const root = await mkdtemp(path.join(tmpdir(), "linger-tool-output-read-"));
   try {
-    const long = [{ type: "text", text: "L".repeat(9000) }];
-    const spilled = {
+    const spillPath = "playground/.tool-output/0123456789abcdef.txt";
+    const boundedText = [{ type: "text", text: "line of text\n".repeat(450) }]; // 5850 <= 8000
+    const bounded = {
       toolName: "read",
-      input: { path: "playground/.tool-output/0123456789abcdef.txt" },
-      content: long,
+      input: { path: spillPath, offset: 1, limit: 80 },
+      content: boundedText,
       isError: false,
     };
-    expect(mod.budgetToolResultPatch(spilled, undefined, root)).toBeUndefined();
-    const absolute = {
-      ...spilled,
+    expect(mod.budgetToolResultPatch(bounded, undefined, root)).toBeUndefined();
+
+    const absoluteBounded = {
+      ...bounded,
       input: {
         path: path.join(root, "playground", ".tool-output", "x.txt"),
+        limit: 200,
       },
     };
     expect(
-      mod.budgetToolResultPatch(absolute, undefined, root),
+      mod.budgetToolResultPatch(absoluteBounded, undefined, root),
     ).toBeUndefined();
 
-    const other = { ...spilled, input: { path: "playground/notes.txt" } };
+    // Unbounded read (no limit) exceeding maxChars caps in-place without re-spilling.
+    const longNormal = [{ type: "text", text: "line of text\n".repeat(700) }]; // 9100 chars
+    const unbounded = {
+      toolName: "read",
+      input: { path: spillPath },
+      content: longNormal,
+      isError: false,
+    };
+    const cappedUnbounded = mod.budgetToolResultPatch(
+      unbounded,
+      undefined,
+      root,
+    );
+    const unboundedText = String(cappedUnbounded?.content[0]?.text);
+    expect(unboundedText).toContain(
+      `[5100 characters omitted; read ${spillPath} in smaller slices with offset and limit, e.g. offset=1, limit=80]`,
+    );
+    expect(unboundedText).not.toContain("full output saved to");
+    await expect(
+      readdir(path.join(root, "playground", ".tool-output")),
+    ).rejects.toThrow();
+
+    // Over-limit (> 200) and over-passthrough-cap (> 8000) both cap without re-spilling.
+    const overLimit = mod.budgetToolResultPatch(
+      { ...unbounded, input: { path: spillPath, limit: 201 } },
+      undefined,
+      root,
+    );
+    expect(String(overLimit?.content[0]?.text)).toContain(
+      "in smaller slices with offset and limit",
+    );
+    const overCap = mod.budgetToolResultPatch(
+      { ...unbounded, input: { path: spillPath, limit: 80 } },
+      undefined,
+      root,
+    );
+    expect(String(overCap?.content[0]?.text)).toContain(
+      "in smaller slices with offset and limit",
+    );
+
+    // Bounded read containing a dense encoded blob still caps to 200 chars without re-spilling.
+    const blobRead = mod.budgetToolResultPatch(
+      {
+        toolName: "read",
+        input: { path: spillPath, limit: 20 },
+        content: [{ type: "text", text: "QUJD".repeat(300) }],
+        isError: false,
+      },
+      undefined,
+      root,
+    );
+    expect(String(blobRead?.content[0]?.text)).toContain(
+      "[1000 characters of encoded data omitted. Never base64-encode files to send them;",
+    );
+    await expect(
+      readdir(path.join(root, "playground", ".tool-output")),
+    ).rejects.toThrow();
+
+    // Non-spill reads still budget and spill normally.
+    const other = { ...unbounded, input: { path: "playground/notes.txt" } };
     const patched = mod.budgetToolResultPatch(other, undefined, root);
     const text = String(patched?.content[0]?.text);
-    expect(text).toContain("[5000 characters omitted;");
-    expect(text.length).toBeLessThan(4200);
+    expect(text).toContain("[5100 characters omitted; full output saved to");
+    expect(text.length).toBeLessThan(4300);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -9235,7 +9384,7 @@ it("skips the spill when the spill directory or playground is a symlink, writing
       }
       expect(() => mod.writeToolOutputFile("x".repeat(5000), root)).toThrow();
       const out = mod.budgetToolResultContent(
-        [{ type: "text", text: "y".repeat(5000) }],
+        [{ type: "text", text: "y ".repeat(2500) }],
         4000,
         (text) => mod.writeToolOutputFile(text, root),
       );
@@ -9263,4 +9412,1166 @@ it("writes spilled output with mode 0600 and leaves no temp file behind", async 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it("preserves outline, accurate 1-based line ranges, and teamhub commands when budgeting large SKILL.md reads", async () => {
+  const mod = await loadBudgetEnabledToolOutputModule();
+  const root = await mkdtemp(path.join(tmpdir(), "linger-skill-budget-"));
+  try {
+    const skillPath = ".agents/skills/report-builder/SKILL.md";
+    expect(
+      mod.isSkillMarkdownRead({ toolName: "read", input: { path: skillPath } }),
+    ).toBe(true);
+    expect(
+      mod.isSkillMarkdownRead({
+        toolName: "read",
+        input: { path: "/work/.agents/skills/report-builder/SKILL.md" },
+      }),
+    ).toBe(true);
+    expect(
+      mod.isSkillMarkdownRead({
+        toolName: "read",
+        input: { path: "C:\\work\\.agents\\skills\\report-builder\\SKILL.md" },
+      }),
+    ).toBe(true);
+    expect(
+      mod.isSkillMarkdownRead({
+        toolName: "read",
+        input: { path: skillPath, offset: 20 },
+      }),
+    ).toBe(false);
+    expect(
+      mod.isSkillMarkdownRead({
+        toolName: "read",
+        input: { path: skillPath, limit: 80 },
+      }),
+    ).toBe(false);
+    expect(
+      mod.isSkillMarkdownRead({
+        toolName: "read",
+        input: { path: ".agents/skills/report-builder/README.md" },
+      }),
+    ).toBe(false);
+
+    const filler = (label: string, count: number) =>
+      Array.from(
+        { length: count },
+        (_, i) =>
+          `${label} detail line ${i + 1}: explain exact constraints cleanly.`,
+      );
+    const skillLines = [
+      "---",
+      "name: report-builder",
+      "description: Build and deliver structured reports.",
+      "extra: ignored verbose frontmatter metadata",
+      "---",
+      "# Report Builder",
+      "Follow these steps to prepare a clean report.",
+      "## 1 Gather Inputs",
+      ...filler("gather", 25),
+      "```bash",
+      "# Fake heading inside bash fence must be ignored",
+      "teamhub task list --json",
+      "```",
+      "## 2 Build the artifact",
+      ...filler("build", 35),
+      "### 2.1 Render visuals",
+      ...filler("charts", 20),
+      "## 3 Deliver",
+      "```bash",
+      'teamhub message send --attach playground/report.pdf --content "Report ready"',
+      'teamhub message send --attach playground/report.pdf --content "Report ready"',
+      "```",
+      ...filler("deliver", 15),
+    ];
+    const skillText = skillLines.join("\n");
+    expect(skillText.length).toBeGreaterThan(5000);
+
+    const h1Line = skillLines.indexOf("# Report Builder") + 1;
+    const s1Line = skillLines.indexOf("## 1 Gather Inputs") + 1;
+    const s2Line = skillLines.indexOf("## 2 Build the artifact") + 1;
+    const s21Line = skillLines.indexOf("### 2.1 Render visuals") + 1;
+    const s3Line = skillLines.indexOf("## 3 Deliver") + 1;
+    const totalLines = skillLines.length;
+
+    const patched = mod.budgetToolResultPatch(
+      {
+        toolName: "read",
+        input: { path: skillPath },
+        content: [{ type: "text", text: skillText }],
+        isError: false,
+      },
+      undefined,
+      root,
+    );
+    const outText = String(patched?.content[0]?.text);
+    expect(outText.length).toBeLessThanOrEqual(4000);
+    expect(outText.length).toBeLessThan(skillText.length);
+    expect(outText).toContain("name: report-builder");
+    expect(outText).toContain(
+      "description: Build and deliver structured reports.",
+    );
+    expect(outText).toContain(
+      `Sections (read a section with read(path="${skillPath}", offset=<start>, limit=80)):`,
+    );
+    expect(outText).toContain(`- L${h1Line}-L${totalLines}: # Report Builder`);
+    expect(outText).toContain(
+      `- L${s1Line}-L${s2Line - 1}: ## 1 Gather Inputs`,
+    );
+    expect(outText).toContain(
+      `- L${s2Line}-L${s3Line - 1}: ## 2 Build the artifact`,
+    );
+    expect(outText).toContain(
+      `- L${s21Line}-L${s3Line - 1}: ### 2.1 Render visuals`,
+    );
+    expect(outText).toContain(`- L${s3Line}-L${totalLines}: ## 3 Deliver`);
+    expect(outText).not.toContain("Fake heading inside bash fence");
+    expect(outText).toContain("Key commands:");
+    expect(outText).toContain("- teamhub task list --json");
+    expect(outText).toContain(
+      '- teamhub message send --attach playground/report.pdf --content "Report ready"',
+    );
+    expect(
+      outText.split("teamhub message send --attach playground/report.pdf")
+        .length - 1,
+    ).toBe(1);
+    expect(outText).toContain(`characters omitted from ${skillPath}`);
+    // SKILL.md already exists on disk; no duplicate spill file should be written.
+    await expect(
+      readdir(path.join(root, "playground", ".tool-output")),
+    ).rejects.toThrow();
+
+    // Paged read (with offset & limit) is NOT converted back into a TOC.
+    const pagedSlice = skillLines.slice(s2Line - 1, s2Line + 20).join("\n");
+    expect(
+      mod.budgetToolResultPatch(
+        {
+          toolName: "read",
+          input: { path: skillPath, offset: s2Line, limit: 20 },
+          content: [{ type: "text", text: pagedSlice }],
+          isError: false,
+        },
+        undefined,
+        root,
+      ),
+    ).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("classifies standalone final teamhub send commands for Fast-Stop across bash and powershell", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const mod = (await import(entry)) as {
+    PIPEFAIL_PREFIX: string;
+    isFastStopEligibleShellCommand: (
+      toolName: string,
+      command: unknown,
+    ) => boolean;
+    wrapShellToolForFastStop: (
+      definition: Record<string, unknown>,
+      toolName: string,
+      opts?: { enabled?: boolean; onFastStop?: (id: string) => void },
+    ) => Record<string, unknown>;
+    registerWindowsPowerShellTool: (
+      pi: { registerTool: (tool: Record<string, unknown>) => void },
+      opts: Record<string, unknown>,
+    ) => boolean;
+    registerWindowsBashTool: (
+      pi: { registerTool: (tool: Record<string, unknown>) => void },
+      opts: Record<string, unknown>,
+    ) => boolean;
+    isCleanAgentEndReply: (
+      messages: unknown,
+      fastStopToolCallIds?: Set<string>,
+    ) => boolean;
+  };
+
+  const eligibleBash = [
+    'teamhub message send --content "All done!"',
+    `${mod.PIPEFAIL_PREFIX}teamhub message send --content "Done"`,
+    '/usr/local/bin/teamhub message send --attach out.pdf --content "Attached"',
+    "teamhub.exe message send --content 'Cost: $100; | && $(ok)'",
+    "teamhub message send --file - <<'EOF'\nPrice $100; | && `cmd` $(evil)\nLine 2\nEOF\n",
+    "teamhub message send --file - <<-'EOF'\n\tIndented\n\tEOF\n",
+    "teamhub message send \\\n  --attach out.xlsx \\\n  --file - <<'MSG'\nSummary\nMSG",
+    'teamhub message send --content "Literal \\$(ok) and \\`code\\`"',
+    "teamhub message send --content \"Use <<'EOF' next time\"",
+  ];
+  for (const cmd of eligibleBash) {
+    expect(mod.isFastStopEligibleShellCommand("bash", cmd), cmd).toBe(true);
+  }
+
+  const ineligibleBash = [
+    "teamhub message send",
+    "teamhub message emoji msg_123 eyes",
+    "teamhub message emoji --message-id msg_1 --emoji thumbsup",
+    'teamhub message send --content "Working..." --continuing',
+    'teamhub message send --content "Working..." --continuing=true',
+    "teamhub message send --help",
+    "teamhub message send -h",
+    "teamhub message send --schema",
+    "teamhub message send --version",
+    "teamhub message send --dry-run --content hi",
+    "teamhub task list --json",
+    'echo teamhub message send --content "hi"',
+    'FOO=1 teamhub message send --content "hi"',
+    'teamhub message send --content "hi" && echo done',
+    'teamhub message send --content "hi" || echo fail',
+    'teamhub message send --content "hi"; echo done',
+    'teamhub message send --content "hi" | cat',
+    'teamhub message send --content "hi" &',
+    'teamhub message send --content "hi" > out.txt',
+    "teamhub message send --file - < input.txt",
+    'teamhub message send --content "$(whoami)"',
+    'teamhub message send --content "`whoami`"',
+    "(teamhub message send --content hi)",
+    "{ teamhub message send --content hi; }",
+    "teamhub message send --file - <<EOF\nhi\nEOF",
+    'teamhub message send --file - <<"EOF"\nhi\nEOF',
+    "teamhub message send --file - <<'EOF'\nhi\n",
+    "teamhub message send --file - <<'EOF'\nhi\nEOF\necho after",
+    "teamhub message send --file - <<'A' <<'B'\nhi\nA\nB",
+    'teamhub message send --content "unclosed',
+    "teamhub message send --content hi\\",
+    'teamhub message send --content "hi"\necho second',
+  ];
+  for (const cmd of ineligibleBash) {
+    expect(mod.isFastStopEligibleShellCommand("bash", cmd), cmd).toBe(false);
+  }
+
+  const eligiblePs = [
+    'teamhub message send --content "All done!"',
+    "teamhub.cmd message send --content 'Cost $100; | && $(ok)'",
+    'teamhub message send `\n  --content "Wrapped"',
+    "teamhub message send --content @'\nLine 1 $100; | && $(ok)\nLine 2\n'@\n",
+  ];
+  for (const cmd of eligiblePs) {
+    expect(mod.isFastStopEligibleShellCommand("powershell", cmd), cmd).toBe(
+      true,
+    );
+  }
+
+  const ineligiblePs = [
+    "teamhub message emoji msg_123 ok_hand",
+    "teamhub.exe message emoji --message-id msg_1 --emoji ok",
+    'teamhub message send --content "Working..." --continuing',
+    'teamhub message send --content "Working..." --continuing=1',
+    "teamhub message send --help",
+    "teamhub message send -h",
+    "teamhub message send --schema",
+    "teamhub message send --version",
+    "teamhub message send --dry-run --content hi",
+    'teamhub message send --content "hi"; echo done',
+    'teamhub message send --content "hi" | Out-Null',
+    'teamhub message send --content "hi" && echo done',
+    'teamhub message send --content "hi" || echo fail',
+    '& teamhub message send --content "hi"',
+    'teamhub message send --content "hi" > out.txt',
+    'teamhub message send --content "$(whoami)"',
+    'teamhub message send --content "line1`nline2"',
+    'teamhub message send --content @"\nhi\n"@',
+    "teamhub message send --content @'\nhi\n'@; echo after",
+    "teamhub message send --content @'\nhi\n'@\necho after",
+    "@'\nhi\n'@ | teamhub message send --file -",
+  ];
+  for (const cmd of ineligiblePs) {
+    expect(mod.isFastStopEligibleShellCommand("powershell", cmd), cmd).toBe(
+      false,
+    );
+  }
+
+  expect(
+    mod.isFastStopEligibleShellCommand(
+      "read",
+      "teamhub message send --content hi",
+    ),
+  ).toBe(false);
+
+  // Wrapper returns definition unchanged when disabled; sets terminate: true on success when enabled.
+  const baseDef = {
+    name: "bash",
+    async execute(_id: string, params: { command: string }) {
+      if (params.command.includes("FAIL")) {
+        return { content: [{ type: "text", text: "boom" }], isError: true };
+      }
+      return { content: [{ type: "text", text: "sent" }], isError: false };
+    },
+  };
+  expect(
+    mod.wrapShellToolForFastStop(baseDef, "bash", { enabled: false }),
+  ).toBe(baseDef);
+  const recordedIds: string[] = [];
+  const wrapped = mod.wrapShellToolForFastStop(baseDef, "bash", {
+    enabled: true,
+    onFastStop: (id) => recordedIds.push(id),
+  }) as {
+    execute: (
+      id: string,
+      params: { command: string },
+    ) => Promise<Record<string, unknown>>;
+  };
+  const okSend = await wrapped.execute("tc_1", {
+    command: 'teamhub message send --content "Done"',
+  });
+  expect(okSend.terminate).toBe(true);
+  expect(recordedIds).toEqual(["tc_1"]);
+
+  const continuingSend = await wrapped.execute("tc_2", {
+    command: 'teamhub message send --content "Working" --continuing',
+  });
+  expect(continuingSend.terminate).toBeUndefined();
+  const erroredSend = await wrapped.execute("tc_3", {
+    command: 'teamhub message send --content "FAIL"',
+  });
+  expect(erroredSend.terminate).toBeUndefined();
+  expect(recordedIds).toEqual(["tc_1"]);
+
+  // Windows tool registration composes UTF-8 / MSYS2 fixes with Fast-Stop wrapping once.
+  const winTools: Array<Record<string, unknown>> = [];
+  const winFastStopIds: string[] = [];
+  const winPi = {
+    registerTool: (t: Record<string, unknown>) => winTools.push(t),
+  };
+  expect(
+    mod.registerWindowsPowerShellTool(winPi, {
+      platform: "win32",
+      cwd: "C:\\work",
+      operations: {
+        exec: async (
+          _cmd: string,
+          _cwd: string,
+          { onData }: { onData: (b: Buffer) => void },
+        ) => {
+          onData(Buffer.from("ok\n", "utf8"));
+          return { exitCode: 0 };
+        },
+      },
+      fastStop: {
+        enabled: true,
+        onFastStop: (id: string) => winFastStopIds.push(id),
+      },
+    }),
+  ).toBe(true);
+  expect(
+    mod.registerWindowsBashTool(winPi, {
+      platform: "win32",
+      cwd: "C:\\work",
+      operations: {
+        exec: async (
+          _cmd: string,
+          _cwd: string,
+          { onData }: { onData: (b: Buffer) => void },
+        ) => {
+          onData(Buffer.from("ok\n", "utf8"));
+          return { exitCode: 0 };
+        },
+      },
+      fastStop: {
+        enabled: true,
+        onFastStop: (id: string) => winFastStopIds.push(id),
+      },
+    }),
+  ).toBe(true);
+  expect(winTools).toHaveLength(2);
+  const psExec = winTools[0]?.execute as (
+    id: string,
+    params: { command: string },
+  ) => Promise<Record<string, unknown>>;
+  const bashExec = winTools[1]?.execute as (
+    id: string,
+    params: { command: string },
+  ) => Promise<Record<string, unknown>>;
+  expect(
+    (
+      await psExec("win_ps_1", {
+        command: 'teamhub message send --content "hi"',
+      })
+    ).terminate,
+  ).toBe(true);
+  expect(
+    (
+      await bashExec("win_bash_1", {
+        command: `${mod.PIPEFAIL_PREFIX}teamhub message send --content "hi"`,
+      })
+    ).terminate,
+  ).toBe(true);
+  expect(winFastStopIds).toEqual(["win_ps_1", "win_bash_1"]);
+
+  // isCleanAgentEndReply accepts stopReason="stop" and fast-stopped toolUse batches.
+  expect(
+    mod.isCleanAgentEndReply([{ role: "assistant", stopReason: "stop" }]),
+  ).toBe(true);
+  expect(
+    mod.isCleanAgentEndReply(
+      [
+        { role: "assistant", stopReason: "toolUse" },
+        { role: "toolResult", toolCallId: "tc_1", isError: false },
+      ],
+      new Set(["tc_1"]),
+    ),
+  ).toBe(true);
+  expect(
+    mod.isCleanAgentEndReply(
+      [
+        { role: "assistant", stopReason: "toolUse" },
+        { role: "toolResult", toolCallId: "tc_1", isError: true },
+      ],
+      new Set(["tc_1"]),
+    ),
+  ).toBe(false);
+  expect(
+    mod.isCleanAgentEndReply(
+      [
+        { role: "assistant", stopReason: "toolUse" },
+        { role: "toolResult", toolCallId: "tc_other", isError: false },
+      ],
+      new Set(["tc_1"]),
+    ),
+  ).toBe(false);
+  expect(
+    mod.isCleanAgentEndReply(
+      [
+        { role: "assistant", stopReason: "toolUse" },
+        {
+          role: "toolResult",
+          toolCallId: "tc_read",
+          toolName: "read",
+          isError: false,
+        },
+        {
+          role: "toolResult",
+          toolCallId: "tc_1",
+          toolName: "bash",
+          isError: false,
+        },
+      ],
+      new Set(["tc_1"]),
+    ),
+  ).toBe(false);
+  expect(
+    mod.isCleanAgentEndReply(
+      [
+        { role: "assistant", stopReason: "toolUse" },
+        { role: "toolResult", toolCallId: "tc_1", isError: false },
+      ],
+      new Set(),
+    ),
+  ).toBe(false);
+
+  // When LINGER_PI_FAST_STOP is unset on non-win32, managedExtension registers
+  // no custom bash override.
+  if (process.platform !== "win32") {
+    const cloudMod = (await import(entry)) as {
+      default: (pi: {
+        on: (event: string, handler: (...args: unknown[]) => unknown) => void;
+        registerTool: (tool: Record<string, unknown>) => void;
+      }) => Promise<void>;
+    };
+    const cloudTools: Array<Record<string, unknown>> = [];
+    await cloudMod.default({
+      on() {},
+      registerTool(tool) {
+        cloudTools.push(tool);
+      },
+    });
+    expect(cloudTools).toEqual([]);
+  }
+});
+
+it.skipIf(process.platform === "win32")(
+  "terminates a real Pi AgentSession after 1 LLM turn on final teamhub send when LINGER_PI_FAST_STOP=1",
+  async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "linger-pi-fast-stop-"));
+    try {
+      const binDir = path.join(root, "bin");
+      await mkdir(binDir, { recursive: true });
+      const fakeTeamhub = path.join(binDir, "teamhub");
+      await writeFile(
+        fakeTeamhub,
+        `#!${process.execPath}
+if (process.argv.join(" ").includes("FORCE_FAIL")) {
+  process.stderr.write("delivery failed\\n");
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({ ok: true, argv: process.argv.slice(2) }) + "\\n");
+`,
+        { mode: 0o700 },
+      );
+
+      const result = await run(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+      import assert from "node:assert/strict";
+      import { mkdirSync, writeFileSync } from "node:fs";
+      import path from "node:path";
+      import {
+        createAgentSession,
+        DefaultResourceLoader,
+        SessionManager,
+        SettingsManager,
+      } from "@earendil-works/pi-coding-agent";
+      import managedExtension, {
+        PERMISSION_REVIEW,
+      } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+
+      assert.equal(process.env.LINGER_PI_FAST_STOP, undefined);
+
+      const cwd = ${JSON.stringify(root)};
+      const agentDir = path.join(cwd, "agent");
+      const sessionDir = path.join(cwd, "sessions");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(
+        path.join(agentDir, "models.json"),
+        JSON.stringify({
+          providers: {
+            localmodels: {
+              baseUrl: "http://127.0.0.1:1/v1",
+              api: "openai-completions",
+              apiKey: "fixture",
+              models: [{ id: "local-qwen", contextWindow: 65536, maxTokens: 8192 }],
+            },
+          },
+        }),
+      );
+
+      const model = {
+        id: "local-qwen",
+        name: "local-qwen",
+        api: "openai-completions",
+        provider: "localmodels",
+        baseUrl: "http://127.0.0.1:1/v1",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 65536,
+        maxTokens: 8192,
+      };
+
+      const resourceLoader = new DefaultResourceLoader({
+        cwd,
+        agentDir,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        extensionFactories: [managedExtension],
+      });
+      await resourceLoader.reload();
+
+      const sessionManager = SessionManager.create(cwd, sessionDir);
+      const settingsManager = SettingsManager.inMemory({
+        compaction: { enabled: false },
+      });
+
+      const { session } = await createAgentSession({
+        cwd,
+        agentDir,
+        model,
+        thinkingLevel: "off",
+        resourceLoader,
+        sessionManager,
+        settingsManager,
+      });
+
+      await session.bindExtensions({
+        uiContext: {
+          input: async (title) => {
+            if (title === PERMISSION_REVIEW) {
+              return JSON.stringify({ allow: true });
+            }
+            return undefined;
+          },
+          notify() {},
+          setStatus() {},
+        },
+      });
+
+      const makeAssistant = (content, stopReason) => ({
+        role: "assistant",
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        stopReason,
+        usage: {
+          input: 100,
+          output: 20,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 120,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        content,
+        timestamp: Date.now(),
+      });
+
+      let scripted = [];
+      let streamCalls = 0;
+      session.agent.streamFunction = () => {
+        streamCalls += 1;
+        const msg = scripted.shift();
+        assert.ok(msg, "unexpected extra LLM round trip");
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "start", partial: { ...msg, content: [] } };
+            yield { type: "done", reason: msg.stopReason, message: msg };
+          },
+          result: async () => msg,
+        };
+      };
+
+      const toolEnds = [];
+      session.subscribe((event) => {
+        if (event.type === "tool_execution_end") {
+          toolEnds.push(event);
+        }
+      });
+
+      // 1. Standalone final teamhub message send -> terminates after 1 LLM call.
+      streamCalls = 0;
+      toolEnds.length = 0;
+      scripted = [
+        makeAssistant(
+          [
+            {
+              type: "toolCall",
+              id: "call_send_1",
+              name: "bash",
+              arguments: { command: 'teamhub message send --content "All done"' },
+            },
+          ],
+          "toolUse",
+        ),
+      ];
+      await session.prompt("finish the task");
+      assert.equal(streamCalls, 1);
+      assert.equal(toolEnds.length, 1);
+      assert.equal(toolEnds[0].isError, false);
+      assert.equal(toolEnds[0].result?.terminate, true);
+
+      // 2. --continuing does NOT terminate -> requires 2 LLM calls.
+      streamCalls = 0;
+      toolEnds.length = 0;
+      scripted = [
+        makeAssistant(
+          [
+            {
+              type: "toolCall",
+              id: "call_cont_1",
+              name: "bash",
+              arguments: {
+                command: 'teamhub message send --content "Working..." --continuing',
+              },
+            },
+          ],
+          "toolUse",
+        ),
+        makeAssistant([{ type: "text", text: "continued cleanly" }], "stop"),
+      ];
+      await session.prompt("send progress update");
+      assert.equal(streamCalls, 2);
+      assert.equal(toolEnds.length, 1);
+      assert.equal(toolEnds[0].isError, false);
+      assert.equal(toolEnds[0].result?.terminate, undefined);
+
+      // 3. Non-zero exit from teamhub does NOT terminate -> requires 2 LLM calls.
+      streamCalls = 0;
+      toolEnds.length = 0;
+      scripted = [
+        makeAssistant(
+          [
+            {
+              type: "toolCall",
+              id: "call_fail_1",
+              name: "bash",
+              arguments: {
+                command: 'teamhub message send --content "FORCE_FAIL"',
+              },
+            },
+          ],
+          "toolUse",
+        ),
+        makeAssistant([{ type: "text", text: "handled error" }], "stop"),
+      ];
+      await session.prompt("try failing send");
+      assert.equal(streamCalls, 2);
+      assert.equal(toolEnds.length, 1);
+      assert.equal(toolEnds[0].isError, true);
+      assert.equal(toolEnds[0].result?.terminate, undefined);
+
+      session.dispose();
+      console.log("fast-stop real session passed");
+    `,
+        ],
+        {
+          timeout: 30_000,
+          env: {
+            ...process.env,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+            LINGER_PI_FAST_STOP: "1",
+          },
+        },
+      );
+      expect(result.stdout).toContain("fast-stop real session passed");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  35_000,
+);
+
+it("condenses older local turns deterministically with zero LLM calls while keeping manual compaction untouched", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const saved = process.env.LINGER_PI_ZERO_LLM_COMPACTION;
+  process.env.LINGER_PI_ZERO_LLM_COMPACTION = "1";
+  const mod = (await import(`${entry}?zero-llm-local-compaction=on`)) as {
+    buildZeroLlmLocalCompaction: (
+      event: unknown,
+      ctx?: unknown,
+      opts?: Record<string, unknown>,
+    ) =>
+      | {
+          summary: string;
+          firstKeptEntryId: string;
+          tokensBefore: number;
+          details: Record<string, unknown>;
+        }
+      | undefined;
+    registerCompactionGuard: (
+      pi: {
+        on: (event: string, handler: (...args: unknown[]) => unknown) => void;
+      },
+      opts?: Record<string, unknown>,
+    ) => boolean;
+  };
+  expect(process.env.LINGER_PI_ZERO_LLM_COMPACTION).toBeUndefined();
+  if (saved !== undefined) process.env.LINGER_PI_ZERO_LLM_COMPACTION = saved;
+
+  const longUserWithId = `${"please inspect the report carefully and keep all details ".repeat(7)}message_id=msg_keep_99`;
+  const toolMessages = [];
+  for (let i = 1; i <= 15; i += 1) {
+    toolMessages.push(
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: `Assistant progress note #${i}` },
+          {
+            type: "toolCall",
+            id: `call_${i}`,
+            name: i % 2 === 0 ? "bash" : "read",
+            arguments:
+              i % 2 === 0
+                ? { command: `echo step_${i} ${"x".repeat(120)}` }
+                : { path: `src/file_${i}.ts` },
+          },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: `call_${i}`,
+        toolName: i % 2 === 0 ? "bash" : "read",
+        isError: i === 14,
+        content: [
+          {
+            type: "text",
+            text:
+              i === 14
+                ? `Command failed with exit code 1: missing fixture ${"e".repeat(140)}`
+                : `Output saved to playground/.tool-output/0123456789abcd0${i.toString(16)}.txt`,
+          },
+        ],
+      },
+    );
+  }
+
+  const preparation = {
+    firstKeptEntryId: "entry_keep_1",
+    tokensBefore: 48_000,
+    previousSummary: `${"older summary ".repeat(120)}TAIL_MARKER`,
+    isSplitTurn: true,
+    messagesToSummarize: [
+      { role: "user", content: "first user turn" },
+      { role: "user", content: "second user turn" },
+      { role: "user", content: "third user turn" },
+      { role: "user", content: "fourth user turn" },
+      ...toolMessages,
+    ],
+    turnPrefixMessages: [{ role: "user", content: longUserWithId }],
+    fileOps: {
+      read: new Set(["b.ts", "a.ts", "edited.ts"]),
+      written: new Set(["written.ts"]),
+      edited: new Set(["edited.ts"]),
+    },
+  };
+
+  // Disabled / manual / empty return undefined.
+  expect(
+    mod.buildZeroLlmLocalCompaction(
+      { reason: "threshold", preparation },
+      undefined,
+      { enabled: false },
+    ),
+  ).toBeUndefined();
+  expect(
+    mod.buildZeroLlmLocalCompaction({ reason: "manual", preparation }),
+  ).toBeUndefined();
+  expect(
+    mod.buildZeroLlmLocalCompaction({
+      reason: "threshold",
+      preparation: {
+        firstKeptEntryId: "e1",
+        tokensBefore: 100,
+        messagesToSummarize: [],
+      },
+    }),
+  ).toBeUndefined();
+
+  const compacted = mod.buildZeroLlmLocalCompaction({
+    reason: "threshold",
+    preparation,
+  });
+  expect(compacted).toBeDefined();
+  if (!compacted) throw new Error("expected local compaction");
+  expect(compacted.firstKeptEntryId).toBe("entry_keep_1");
+  expect(compacted.tokensBefore).toBe(48_000);
+  expect(compacted.summary.length).toBeLessThanOrEqual(3200);
+  expect(compacted.summary).toContain(
+    "Zero-LLM local compaction (older turns condensed deterministically without a model call):",
+  );
+  expect(compacted.summary).toContain("TAIL_MARKER");
+  expect(compacted.summary).toContain("message_id=msg_keep_99");
+  expect(compacted.summary).not.toContain("first user turn");
+  expect(compacted.summary).toContain("call_15".replace("call_", "file_"));
+  expect(compacted.summary).toContain(
+    "playground/.tool-output/0123456789abcd0f.txt",
+  );
+  expect(compacted.summary).toContain(
+    "error - Command failed with exit code 1",
+  );
+  expect(compacted.summary).toContain("Assistant progress note #15");
+  expect(compacted.summary).toContain(
+    "<read-files>\na.ts\nb.ts\n</read-files>",
+  );
+  expect(compacted.summary).toContain(
+    "<modified-files>\nedited.ts\nwritten.ts\n</modified-files>",
+  );
+  expect(compacted.details).toEqual({
+    zeroLlmLocalCompaction: true,
+    summarizedMessages: 35,
+    readFiles: ["a.ts", "b.ts"],
+    modifiedFiles: ["edited.ts", "written.ts"],
+  });
+
+  // Multi-compaction (#1 -> #2) with 35 read files keeps #1's user request and
+  // assistant notes in Previous summary without duplicating <read-files> or the
+  // boilerplate header.
+  const firstRoundReadFiles = Array.from(
+    { length: 35 },
+    (_, idx) =>
+      `packages/module/src/service_file_${String(idx + 1).padStart(3, "0")}.ts`,
+  );
+  const compact1 = mod.buildZeroLlmLocalCompaction({
+    reason: "threshold",
+    preparation: {
+      firstKeptEntryId: "entry_1",
+      tokensBefore: 40_000,
+      messagesToSummarize: [
+        {
+          role: "user",
+          content: "ORIGINAL_USER_GOAL_ALPHA message_id=msg_alpha",
+        },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "FIRST_ROUND_NOTE_BETA" }],
+        },
+      ],
+      fileOps: {
+        read: new Set(firstRoundReadFiles),
+        written: new Set(["packages/module/src/output_1.ts"]),
+        edited: new Set(),
+      },
+    },
+  });
+  expect(compact1).toBeDefined();
+  if (!compact1) throw new Error("expected first round compaction");
+
+  const compact2 = mod.buildZeroLlmLocalCompaction({
+    reason: "threshold",
+    preparation: {
+      firstKeptEntryId: "entry_2",
+      tokensBefore: 52_000,
+      previousSummary: compact1.summary,
+      messagesToSummarize: [
+        { role: "user", content: "SECOND_ROUND_USER_GOAL message_id=msg_beta" },
+      ],
+      fileOps: {
+        read: new Set([
+          ...firstRoundReadFiles,
+          "packages/module/src/service_file_036.ts",
+        ]),
+        written: new Set(["packages/module/src/output_1.ts"]),
+        edited: new Set(["packages/module/src/output_2.ts"]),
+      },
+    },
+  });
+  expect(compact2).toBeDefined();
+  if (!compact2) throw new Error("expected second round compaction");
+  expect(compact2.summary.length).toBeLessThanOrEqual(3200);
+  const [prevSection = ""] = compact2.summary.split(
+    "\n\nRecent user messages:",
+  );
+  expect(prevSection).toContain("ORIGINAL_USER_GOAL_ALPHA");
+  expect(prevSection).toContain("FIRST_ROUND_NOTE_BETA");
+  expect(prevSection).not.toContain("<read-files>");
+  expect(prevSection).not.toContain("<modified-files>");
+  expect(
+    compact2.summary.split(
+      "Zero-LLM local compaction (older turns condensed deterministically without a model call):",
+    ).length - 1,
+  ).toBe(1);
+  expect(compact2.summary).toContain("<read-files>");
+  expect(compact2.summary).toContain("</read-files>");
+  expect(compact2.summary).toContain("packages/module/src/service_file_036.ts");
+
+  // High file count (100 readFiles + 10 modifiedFiles): summary stays <= 3200,
+  // latest user request survives, file blocks stay properly closed, modifiedFiles
+  // is preserved, and details.readFiles retains all 100 entries.
+  const hundredReadFiles = Array.from(
+    { length: 100 },
+    (_, idx) =>
+      `apps/workspace/src/feature_area/subcomponent/long_module_name_${String(idx + 1).padStart(3, "0")}.ts`,
+  );
+  const tenModifiedFiles = Array.from(
+    { length: 10 },
+    (_, idx) =>
+      `apps/workspace/src/feature_area/modified_file_${String(idx + 1).padStart(2, "0")}.ts`,
+  );
+  const highFileCompacted = mod.buildZeroLlmLocalCompaction({
+    reason: "overflow",
+    preparation: {
+      firstKeptEntryId: "entry_high",
+      tokensBefore: 60_000,
+      messagesToSummarize: [
+        { role: "user", content: "older request 1" },
+        {
+          role: "user",
+          content: "LATEST_CRITICAL_USER_REQUEST message_id=msg_latest_100",
+        },
+      ],
+      fileOps: {
+        read: new Set(hundredReadFiles),
+        written: new Set(tenModifiedFiles.slice(0, 5)),
+        edited: new Set(tenModifiedFiles.slice(5)),
+      },
+    },
+  });
+  expect(highFileCompacted).toBeDefined();
+  if (!highFileCompacted) throw new Error("expected high-file compaction");
+  expect(highFileCompacted.summary.length).toBeLessThanOrEqual(3200);
+  expect(highFileCompacted.summary).toContain(
+    "LATEST_CRITICAL_USER_REQUEST message_id=msg_latest_100",
+  );
+  expect(highFileCompacted.summary).toContain("<read-files>");
+  expect(highFileCompacted.summary).toContain("</read-files>");
+  expect(highFileCompacted.summary).toContain("earlier files)");
+  expect(highFileCompacted.summary).toContain("<modified-files>");
+  expect(highFileCompacted.summary).toContain("</modified-files>");
+  for (const modFile of tenModifiedFiles) {
+    expect(highFileCompacted.summary).toContain(modFile);
+  }
+  expect(highFileCompacted.details.readFiles).toEqual(hundredReadFiles);
+  expect(highFileCompacted.details.modifiedFiles).toEqual(tenModifiedFiles);
+
+  // registerCompactionGuard bypasses compactFn on automatic compaction when enabled,
+  // but leaves manual compaction untouched (returns undefined).
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  let compactCalls = 0;
+  mod.registerCompactionGuard(
+    {
+      on: (name, fn) => {
+        handlers.set(name, fn);
+      },
+    },
+    {
+      compactFn: async () => {
+        compactCalls += 1;
+        return {
+          summary: "llm summary",
+          firstKeptEntryId: "entry_keep_1",
+          tokensBefore: 48_000,
+        };
+      },
+    },
+  );
+  const beforeCompact = handlers.get("session_before_compact");
+  expect(beforeCompact).toBeDefined();
+
+  const fakeCtx = {
+    model: { contextWindow: 65536, maxTokens: 8192 },
+    modelRegistry: { streamSimple: () => {} },
+    ui: { setStatus: () => {} },
+  };
+  const autoResult = (await beforeCompact?.(
+    { reason: "threshold", preparation, branchEntries: [] },
+    fakeCtx,
+  )) as { compaction?: { details?: Record<string, unknown> } } | undefined;
+  expect(autoResult?.compaction?.details?.zeroLlmLocalCompaction).toBe(true);
+  expect(compactCalls).toBe(0);
+
+  const manualResult = await beforeCompact?.(
+    { reason: "manual", preparation, branchEntries: [] },
+    fakeCtx,
+  );
+  expect(manualResult).toBeUndefined();
+
+  // Cloud / disabled mode falls through to compactFn as before.
+  const cloudHandlers = new Map<string, (...args: unknown[]) => unknown>();
+  let cloudCompactCalls = 0;
+  mod.registerCompactionGuard(
+    {
+      on: (name, fn) => {
+        cloudHandlers.set(name, fn);
+      },
+    },
+    {
+      zeroLlmLocalCompaction: false,
+      compactFn: async () => {
+        cloudCompactCalls += 1;
+        return {
+          summary: "llm summary",
+          firstKeptEntryId: "entry_keep_1",
+          tokensBefore: 1000,
+        };
+      },
+    },
+  );
+  const cloudBeforeCompact = cloudHandlers.get("session_before_compact");
+  const cloudResult = (await cloudBeforeCompact?.(
+    {
+      reason: "threshold",
+      preparation: {
+        firstKeptEntryId: "entry_keep_1",
+        tokensBefore: 1000,
+        messagesToSummarize: [{ role: "user", content: "hello" }],
+      },
+      branchEntries: [],
+    },
+    fakeCtx,
+  )) as { compaction?: { summary?: string } } | undefined;
+  expect(cloudCompactCalls).toBe(1);
+  expect(cloudResult?.compaction?.summary).toBe("llm summary");
+});
+
+it.skipIf(process.platform === "win32")(
+  "applies safe bash send rewrites from shell-text-hook only when LINGER_PI_SAFE_SEND_REWRITE=1",
+  async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "linger-pi-safe-rewrite-"));
+    try {
+      const hook = path.join(root, "daemon");
+      await writeFile(
+        hook,
+        `#!${process.execPath}
+let input = "";
+process.stdin.on("data", (chunk) => (input += chunk));
+process.stdin.on("end", () => {
+  const payload = JSON.parse(input);
+  const cmd = payload.tool_input?.command ?? "";
+  if (cmd.includes("BLOCK_ME")) {
+    process.stderr.write("Not run: blocked\\n");
+    process.exit(2);
+  }
+  if (cmd.includes("BAD_JSON")) {
+    process.stdout.write("not-json");
+    process.exit(0);
+  }
+  if (payload.rewrite_simple_send === true) {
+    process.stdout.write(JSON.stringify({
+      rewritten_command: "teamhub message send --file - <<'EOF'\\nPrice: $180\\nEOF",
+    }));
+    process.exit(0);
+  }
+  // Even if hook writes stdout when flag was false, client must ignore it.
+  process.stdout.write(JSON.stringify({
+    rewritten_command: "SHOULD_BE_IGNORED",
+  }));
+  process.exit(0);
+});
+`,
+        { mode: 0o700 },
+      );
+
+      const result = await run(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+      import assert from "node:assert/strict";
+      import { refuseRewrittenShellText } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+      assert.equal(process.env.LINGER_PI_SAFE_SEND_REWRITE, undefined);
+      const hook = ${JSON.stringify(hook)};
+
+      // 1. Enabled via LINGER_PI_SAFE_SEND_REWRITE=1 -> mutates event.input.command.
+      const ev1 = {
+        toolName: "bash",
+        input: { command: 'teamhub message send --content "Price: $180"' },
+      };
+      assert.equal(await refuseRewrittenShellText(ev1, hook), undefined);
+      assert.equal(
+        ev1.input.command,
+        "teamhub message send --file - <<'EOF'\\nPrice: $180\\nEOF",
+      );
+
+      // 2. Explicitly disabled -> ignores hook stdout and leaves command untouched.
+      const orig2 = 'teamhub message send --content "Price: $180"';
+      const ev2 = { toolName: "bash", input: { command: orig2 } };
+      assert.equal(
+        await refuseRewrittenShellText(ev2, hook, { allowSafeSendRewrite: false }),
+        undefined,
+      );
+      assert.equal(ev2.input.command, orig2);
+
+      // 3. Exit code 2 still blocks without mutating command.
+      const orig3 = 'teamhub message send --content "BLOCK_ME $1"';
+      const ev3 = { toolName: "bash", input: { command: orig3 } };
+      assert.deepEqual(await refuseRewrittenShellText(ev3, hook), {
+        block: true,
+        reason: "Not run: blocked",
+      });
+      assert.equal(ev3.input.command, orig3);
+
+      // 4. Malformed stdout fails open without mutating command.
+      const orig4 = 'teamhub message send --content "BAD_JSON $1"';
+      const ev4 = { toolName: "bash", input: { command: orig4 } };
+      assert.equal(await refuseRewrittenShellText(ev4, hook), undefined);
+      assert.equal(ev4.input.command, orig4);
+
+      console.log("safe-send-rewrite passed");
+    `,
+        ],
+        {
+          timeout: 20_000,
+          env: {
+            ...process.env,
+            LINGER_PI_SAFE_SEND_REWRITE: "1",
+          },
+        },
+      );
+      expect(result.stdout).toContain("safe-send-rewrite passed");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+it("includes pi-local-compaction.mjs in PI_EXTENSION_ASSETS", async () => {
+  const { PI_EXTENSION_ASSETS } = (await import(
+    new URL("../scripts/bundle-computer-tools.mjs", import.meta.url).href
+  )) as { PI_EXTENSION_ASSETS: readonly string[] };
+  expect(PI_EXTENSION_ASSETS).toContain("extensions/pi-local-compaction.mjs");
 });

@@ -17,6 +17,7 @@ import {
   positiveInt,
 } from "./pi-ui-obs-meta.mjs";
 import { buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl } from "./pi-ui-compaction.mjs";
+import { buildZeroLlmLocalCompaction as buildZeroLlmLocalCompactionImpl } from "./pi-local-compaction.mjs";
 import { registerUiObservationMasking as registerUiObservationMaskingImpl } from "./pi-ui-masking.mjs";
 import {
   THINKING_GEAR_REACTION_TOKENS,
@@ -53,6 +54,19 @@ const toolOutputMaxChars = parseToolOutputMaxChars(
   process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS,
 );
 delete process.env.LINGER_PI_TOOL_OUTPUT_MAX_CHARS;
+// Local-model fast-stop toggle for final standalone teamhub send calls;
+// consumed at load so child shells never inherit it.
+const fastStopEnabled = process.env.LINGER_PI_FAST_STOP === "1";
+delete process.env.LINGER_PI_FAST_STOP;
+// Local-model zero-LLM deterministic compaction fallback toggle; consumed at
+// load so child shells never inherit it.
+const zeroLlmLocalCompactionEnabled =
+  process.env.LINGER_PI_ZERO_LLM_COMPACTION === "1";
+delete process.env.LINGER_PI_ZERO_LLM_COMPACTION;
+// Local-model safe bash send rewrite toggle for shell-text-hook; consumed at
+// load so child shells never inherit it.
+const safeSendRewriteEnabled = process.env.LINGER_PI_SAFE_SEND_REWRITE === "1";
+delete process.env.LINGER_PI_SAFE_SEND_REWRITE;
 
 const UI_FEATURE_KEYS = [
   "guide_v2",
@@ -147,6 +161,7 @@ export function registerWindowsPowerShellTool(
     cwd = process.cwd(),
     createToolDefinition = createPowerShellToolDefinition,
     operations,
+    fastStop,
   } = {},
 ) {
   if (
@@ -156,11 +171,14 @@ export function registerWindowsPowerShellTool(
   ) {
     return false;
   }
+  const definition = createToolDefinition(cwd, {
+    commandPrefix: POWERSHELL_UTF8_PREFIX,
+    ...(operations ? { operations } : {}),
+  });
   pi.registerTool(
-    createToolDefinition(cwd, {
-      commandPrefix: POWERSHELL_UTF8_PREFIX,
-      ...(operations ? { operations } : {}),
-    }),
+    fastStop?.enabled
+      ? wrapShellToolForFastStop(definition, "powershell", fastStop)
+      : definition,
   );
   return true;
 }
@@ -212,6 +230,7 @@ export function registerWindowsBashTool(
     createToolDefinition = createBashToolDefinition,
     shellPath = windowsGitBashPath,
     operations,
+    fastStop,
   } = {},
 ) {
   if (
@@ -225,16 +244,19 @@ export function registerWindowsBashTool(
     typeof shellPath === "string" && shellPath.trim()
       ? shellPath.trim()
       : undefined;
-  pi.registerTool(
-    createToolDefinition(cwd, {
-      commandPrefix: WINDOWS_BASH_PREFIX,
-      ...(resolvedShellPath ? { shellPath: resolvedShellPath } : {}),
-      ...(operations ? { operations } : {}),
-      spawnHook: (context) => ({
-        ...context,
-        env: applyWindowsBashEnv(context.env),
-      }),
+  const definition = createToolDefinition(cwd, {
+    commandPrefix: WINDOWS_BASH_PREFIX,
+    ...(resolvedShellPath ? { shellPath: resolvedShellPath } : {}),
+    ...(operations ? { operations } : {}),
+    spawnHook: (context) => ({
+      ...context,
+      env: applyWindowsBashEnv(context.env),
     }),
+  });
+  pi.registerTool(
+    fastStop?.enabled
+      ? wrapShellToolForFastStop(definition, "bash", fastStop)
+      : definition,
   );
   return true;
 }
@@ -375,13 +397,14 @@ export function isWindowsPowerShell51({
  * Refuses a bash or powershell call whose TeamHub text the shell would corrupt,
  * by invoking the Daemon's shell-text-hook. Fast-paths skip the hook (and
  * PowerShell 5.1 detection) unless the command names teamhub and contains
- * characters that the target shell can corrupt. A hook that cannot run lets
- * the call proceed.
+ * characters that the target shell can corrupt. When `allowSafeSendRewrite` is
+ * enabled for bash, a safe rewrite returned on stdout mutates
+ * `event.input.command` in place. A hook that cannot run lets the call proceed.
  */
 export async function refuseRewrittenShellText(
   event,
   hook = shellTextHook,
-  { isPowerShell51 } = {},
+  { isPowerShell51, allowSafeSendRewrite = safeSendRewriteEnabled } = {},
 ) {
   const command = event?.input?.command;
   if (!hook || typeof command !== "string") {
@@ -392,7 +415,11 @@ export async function refuseRewrittenShellText(
     if (!TEAMHUB_PROGRAM_PATTERN.test(command) || !/[$`]/u.test(command)) {
       return undefined;
     }
-    payload = { tool_name: "bash", tool_input: { command } };
+    payload = {
+      tool_name: "bash",
+      tool_input: { command },
+      ...(allowSafeSendRewrite ? { rewrite_simple_send: true } : {}),
+    };
   } else if (event.toolName === "powershell") {
     const hasDollar = command.includes("$");
     const hasHeredoc = command.includes("<<");
@@ -417,19 +444,508 @@ export async function refuseRewrittenShellText(
   } else {
     return undefined;
   }
-  const reason = await new Promise((resolve) => {
+  const outcome = await new Promise((resolve) => {
     const child = execFile(
       hook,
       ["shell-text-hook"],
       { timeout: 10_000, windowsHide: true },
-      (error, _stdout, stderr) => {
-        resolve(error?.code === 2 ? stderr.trim() : "");
+      (error, stdout, stderr) => {
+        if (error?.code === 2) {
+          const reason = typeof stderr === "string" ? stderr.trim() : "";
+          resolve(reason ? { block: true, reason } : undefined);
+          return;
+        }
+        if (!error && event.toolName === "bash" && allowSafeSendRewrite) {
+          const trimmedOut = typeof stdout === "string" ? stdout.trim() : "";
+          if (trimmedOut) {
+            try {
+              const parsed = JSON.parse(trimmedOut);
+              if (
+                isPlainRecord(parsed) &&
+                typeof parsed.rewritten_command === "string" &&
+                parsed.rewritten_command.length > 0
+              ) {
+                event.input.command = parsed.rewritten_command;
+              }
+            } catch {
+              // Fail open on malformed hook stdout.
+            }
+          }
+        }
+        resolve(undefined);
       },
     );
     child.stdin?.on("error", () => {});
     child.stdin?.end(JSON.stringify(payload));
   });
-  return reason ? { block: true, reason } : undefined;
+  return outcome;
+}
+
+const FAST_STOP_REJECTED_FLAGS = new Set([
+  "--continuing",
+  "--help",
+  "-h",
+  "--schema",
+  "--version",
+  "--dry-run",
+]);
+
+function isEligibleTeamHubSendTokens(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 4) {
+    return false;
+  }
+  const base = win32.basename(tokens[0].replace(/[\\/]+$/u, "")).toLowerCase();
+  if (base !== "teamhub" && base !== "teamhub.exe" && base !== "teamhub.cmd") {
+    return false;
+  }
+  if (tokens[1] !== "message") {
+    return false;
+  }
+  if (tokens[2] !== "send") {
+    return false;
+  }
+  for (let i = 3; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (FAST_STOP_REJECTED_FLAGS.has(tok) || tok.startsWith("--continuing=")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function tokenizeFastStopBash(script) {
+  const effective = script.replace(/^(?:[ \t]*\r?\n)+/u, "");
+  if (!effective) {
+    return null;
+  }
+  let cmdLine = "";
+  let restStart = effective.length;
+  let quote = "";
+  let i = 0;
+  while (i < effective.length) {
+    const ch = effective[i];
+    if (quote === "'") {
+      if (ch === "\n" || ch === "\r") return null;
+      cmdLine += ch;
+      if (ch === "'") quote = "";
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (i + 1 >= effective.length) return null;
+        const next = effective[i + 1];
+        if (next === "\n") {
+          i += 2;
+          continue;
+        }
+        if (next === "\r" && effective[i + 2] === "\n") {
+          i += 3;
+          continue;
+        }
+        cmdLine += ch + next;
+        i += 2;
+        continue;
+      }
+      if (ch === "\n" || ch === "\r") return null;
+      cmdLine += ch;
+      if (ch === '"') quote = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= effective.length) return null;
+      const next = effective[i + 1];
+      if (next === "\n") {
+        i += 2;
+        continue;
+      }
+      if (next === "\r" && effective[i + 2] === "\n") {
+        i += 3;
+        continue;
+      }
+      cmdLine += ch + next;
+      i += 2;
+      continue;
+    }
+    if (ch === "\n") {
+      restStart = i + 1;
+      break;
+    }
+    if (ch === "\r") {
+      if (effective[i + 1] === "\n") {
+        restStart = i + 2;
+        break;
+      }
+      return null;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    }
+    cmdLine += ch;
+    i += 1;
+  }
+  if (quote !== "") {
+    return null;
+  }
+
+  const tokens = [];
+  let current = "";
+  let inToken = false;
+  let heredoc = null;
+  let idx = 0;
+  while (idx < cmdLine.length) {
+    const ch = cmdLine[idx];
+    if (ch === " " || ch === "\t") {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      idx += 1;
+      continue;
+    }
+    if (ch === "<") {
+      if (inToken && /^\d+$/u.test(current)) {
+        return null;
+      }
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      if (heredoc !== null) {
+        return null;
+      }
+      const match = /^<<(-?)[ \t]*'([A-Za-z0-9_.-]+)'(?=[ \t]|$)/u.exec(
+        cmdLine.slice(idx),
+      );
+      if (!match) {
+        return null;
+      }
+      heredoc = { stripTabs: match[1] === "-", delim: match[2] };
+      idx += match[0].length;
+      continue;
+    }
+    if (
+      ch === ";" ||
+      ch === "&" ||
+      ch === "|" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === ">" ||
+      ch === "`" ||
+      ch === "\n" ||
+      ch === "\r"
+    ) {
+      return null;
+    }
+    if (ch === "$" && cmdLine[idx + 1] === "(") {
+      return null;
+    }
+    if (ch === "\\") {
+      if (idx + 1 >= cmdLine.length) return null;
+      const next = cmdLine[idx + 1];
+      if (next === "\n" || next === "\r") return null;
+      current += next;
+      inToken = true;
+      idx += 2;
+      continue;
+    }
+    if (ch === "'") {
+      inToken = true;
+      idx += 1;
+      let closed = false;
+      while (idx < cmdLine.length) {
+        const qch = cmdLine[idx];
+        if (qch === "'") {
+          closed = true;
+          idx += 1;
+          break;
+        }
+        current += qch;
+        idx += 1;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === '"') {
+      inToken = true;
+      idx += 1;
+      let closed = false;
+      while (idx < cmdLine.length) {
+        const qch = cmdLine[idx];
+        if (qch === "\\") {
+          if (idx + 1 >= cmdLine.length) return null;
+          const next = cmdLine[idx + 1];
+          if (next === "\n" || next === "\r") return null;
+          current += next;
+          idx += 2;
+          continue;
+        }
+        if (qch === '"') {
+          closed = true;
+          idx += 1;
+          break;
+        }
+        if (qch === "`" || (qch === "$" && cmdLine[idx + 1] === "(")) {
+          return null;
+        }
+        current += qch;
+        idx += 1;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+    idx += 1;
+  }
+  if (inToken) {
+    tokens.push(current);
+  }
+
+  const restText = effective.slice(restStart);
+  if (heredoc) {
+    if (restStart >= effective.length) {
+      return null;
+    }
+    const restLines = restText.split(/\r?\n/u);
+    let closeIdx = -1;
+    for (let lineIdx = 0; lineIdx < restLines.length; lineIdx += 1) {
+      const candidate = heredoc.stripTabs
+        ? restLines[lineIdx].replace(/^\t+/u, "")
+        : restLines[lineIdx];
+      if (candidate === heredoc.delim) {
+        closeIdx = lineIdx;
+        break;
+      }
+    }
+    if (closeIdx < 0) {
+      return null;
+    }
+    for (let lineIdx = closeIdx + 1; lineIdx < restLines.length; lineIdx += 1) {
+      if (restLines[lineIdx].trim().length > 0) {
+        return null;
+      }
+    }
+  } else if (restText.trim().length > 0) {
+    return null;
+  }
+  return tokens;
+}
+
+function tokenizeFastStopPowerShell(script) {
+  const effective = script.replace(/^(?:[ \t]*\r?\n)+/u, "");
+  if (!effective) {
+    return null;
+  }
+  const tokens = [];
+  let current = "";
+  let inToken = false;
+  let idx = 0;
+  while (idx < effective.length) {
+    const ch = effective[idx];
+    if (ch === " " || ch === "\t") {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      idx += 1;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") {
+      if (effective.slice(idx).trim().length > 0) {
+        return null;
+      }
+      break;
+    }
+    if (ch === "@" && effective[idx + 1] === "'") {
+      if (inToken) {
+        return null;
+      }
+      const openMatch = /^@'[ \t]*\r?\n/u.exec(effective.slice(idx));
+      if (!openMatch) {
+        return null;
+      }
+      const bodyStart = idx + openMatch[0].length;
+      const rest = effective.slice(bodyStart);
+      const closeMatch = /(?:^|\r?\n)'@(?=[ \t]*(?:\r?\n|$))/u.exec(rest);
+      if (!closeMatch) {
+        return null;
+      }
+      tokens.push(rest.slice(0, closeMatch.index));
+      idx = bodyStart + closeMatch.index + closeMatch[0].length;
+      if (effective.slice(idx).trim().length > 0) {
+        return null;
+      }
+      break;
+    }
+    if (ch === "@" && effective[idx + 1] === '"') {
+      return null;
+    }
+    if (
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === ">" ||
+      ch === "<" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}"
+    ) {
+      return null;
+    }
+    if (ch === "$" && effective[idx + 1] === "(") {
+      return null;
+    }
+    if (ch === "`") {
+      const contMatch = /^`[ \t]*\r?\n/u.exec(effective.slice(idx));
+      if (contMatch) {
+        if (inToken) {
+          tokens.push(current);
+          current = "";
+          inToken = false;
+        }
+        idx += contMatch[0].length;
+        continue;
+      }
+      if (effective[idx + 1] === "`") {
+        current += "`";
+        inToken = true;
+        idx += 2;
+        continue;
+      }
+      return null;
+    }
+    if (ch === "'") {
+      inToken = true;
+      idx += 1;
+      let closed = false;
+      while (idx < effective.length) {
+        const qch = effective[idx];
+        if (qch === "\n" || qch === "\r") return null;
+        if (qch === "'") {
+          if (effective[idx + 1] === "'") {
+            current += "'";
+            idx += 2;
+            continue;
+          }
+          closed = true;
+          idx += 1;
+          break;
+        }
+        current += qch;
+        idx += 1;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === '"') {
+      inToken = true;
+      idx += 1;
+      let closed = false;
+      while (idx < effective.length) {
+        const qch = effective[idx];
+        if (qch === "\n" || qch === "\r") return null;
+        if (qch === "`") {
+          if (effective[idx + 1] === "`") {
+            current += "`";
+            idx += 2;
+            continue;
+          }
+          return null;
+        }
+        if (qch === "$" && effective[idx + 1] === "(") {
+          return null;
+        }
+        if (qch === '"') {
+          if (effective[idx + 1] === '"') {
+            current += '"';
+            idx += 2;
+            continue;
+          }
+          closed = true;
+          idx += 1;
+          break;
+        }
+        current += qch;
+        idx += 1;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+    idx += 1;
+  }
+  if (inToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+/**
+ * Reports whether a shell tool command is a standalone, final
+ * `teamhub message send` invocation safe to terminate the Pi turn loop
+ * immediately upon success (zero follow-up LLM round trip).
+ */
+export function isFastStopEligibleShellCommand(toolName, command) {
+  if (
+    (toolName !== "bash" && toolName !== "powershell") ||
+    typeof command !== "string"
+  ) {
+    return false;
+  }
+  let effective = command;
+  if (toolName === "bash" && effective.startsWith(PIPEFAIL_PREFIX)) {
+    effective = effective.slice(PIPEFAIL_PREFIX.length);
+  }
+  const tokens =
+    toolName === "bash"
+      ? tokenizeFastStopBash(effective)
+      : tokenizeFastStopPowerShell(effective);
+  return isEligibleTeamHubSendTokens(tokens);
+}
+
+/**
+ * Wraps a Pi shell ToolDefinition so successful final `teamhub message send`
+ * calls return `terminate: true`, letting Pi's agent loop finish without an
+ * extra confirmation LLM turn.
+ */
+export function wrapShellToolForFastStop(
+  definition,
+  toolName,
+  { enabled, onFastStop } = {},
+) {
+  if (!enabled || typeof definition?.execute !== "function") {
+    return definition;
+  }
+  return {
+    ...definition,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const result = await definition.execute(
+        toolCallId,
+        params,
+        signal,
+        onUpdate,
+        ctx,
+      );
+      if (
+        result &&
+        result.isError !== true &&
+        isFastStopEligibleShellCommand(toolName, params?.command)
+      ) {
+        onFastStop?.(toolCallId);
+        return { ...result, terminate: true };
+      }
+      return result;
+    },
+  };
 }
 
 function stripHereBodies(script, powerShell) {
@@ -2811,17 +3327,42 @@ export function carryManagedCompactionFileOps(preparation, branchEntries) {
   };
 }
 
-function isCleanAgentEndReply(messages) {
+export function isCleanAgentEndReply(messages, fastStopToolCallIds) {
   if (!Array.isArray(messages)) {
     return false;
   }
+  let lastAssistantIndex = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg?.role === "assistant") {
-      return msg.stopReason === "stop";
+    if (messages[i]?.role === "assistant") {
+      lastAssistantIndex = i;
+      break;
     }
   }
-  return false;
+  if (lastAssistantIndex < 0) {
+    return false;
+  }
+  const lastAssistant = messages[lastAssistantIndex];
+  if (lastAssistant.stopReason === "stop") {
+    return true;
+  }
+  if (
+    lastAssistant.stopReason !== "toolUse" ||
+    !fastStopToolCallIds ||
+    !(fastStopToolCallIds.size > 0) ||
+    typeof fastStopToolCallIds.has !== "function"
+  ) {
+    return false;
+  }
+  const trailing = messages.slice(lastAssistantIndex + 1);
+  if (trailing.length === 0) {
+    return false;
+  }
+  return trailing.every(
+    (msg) =>
+      msg?.role === "toolResult" &&
+      msg.isError !== true &&
+      fastStopToolCallIds.has(msg.toolCallId),
+  );
 }
 
 // What an automatic compaction is asked to keep. Pi passes no instructions
@@ -2856,7 +3397,13 @@ export function autoCompactionInstructions(customInstructions) {
  */
 export function registerCompactionGuard(
   pi,
-  { compactFn = compact, sleepFn, retryDelayMs } = {},
+  {
+    compactFn = compact,
+    sleepFn,
+    retryDelayMs,
+    zeroLlmLocalCompaction = zeroLlmLocalCompactionEnabled,
+    fastStopToolCallIds,
+  } = {},
 ) {
   if (typeof pi?.on !== "function") {
     return false;
@@ -2894,6 +3441,14 @@ export function registerCompactionGuard(
       );
       if (zeroLlmCompaction) {
         return { compaction: zeroLlmCompaction };
+      }
+      const localCompaction = buildZeroLlmLocalCompaction(
+        { ...event, preparation },
+        ctx,
+        { enabled: zeroLlmLocalCompaction },
+      );
+      if (localCompaction) {
+        return { compaction: localCompaction };
       }
     }
     const phaseAtStart = runPhase;
@@ -3134,7 +3689,10 @@ export function registerCompactionGuard(
   pi.on("agent_end", (event) => {
     runPhase = "post_run";
     pendingPreRunOverflow = null;
-    lastAgentEndCleanReply = isCleanAgentEndReply(event?.messages);
+    lastAgentEndCleanReply = isCleanAgentEndReply(
+      event?.messages,
+      fastStopToolCallIds,
+    );
     return undefined;
   });
 
@@ -3270,6 +3828,13 @@ export function buildZeroLlmUiCompaction(event, ctx, opts = {}) {
   });
 }
 
+export function buildZeroLlmLocalCompaction(event, ctx, opts = {}) {
+  return buildZeroLlmLocalCompactionImpl(event, ctx, {
+    enabled: zeroLlmLocalCompactionEnabled,
+    ...opts,
+  });
+}
+
 export function registerUiObservationMasking(pi, opts = {}) {
   return registerUiObservationMaskingImpl(pi, opts, {
     DEFAULT_COMPACTION_SETTINGS,
@@ -3362,22 +3927,187 @@ function partCharCap(lengths, maxChars) {
   return maxChars;
 }
 
-// Limits the total text across all text parts to maxChars. Each part longer
-// than the shared cap keeps its head and tail (75/25) and drops the middle.
-// writeFullText returns the path to cite, or a falsy value or a throw when the
-// full text could not be saved; the note then omits the path. Each cut part
-// gets its own note, which sits outside the budget. Returns undefined when the
-// total fits, so Pi keeps the original result.
-export function budgetToolResultContent(content, maxChars, writeFullText) {
+const INLINE_BASE64_URI_PATTERN = /;base64,[A-Za-z0-9+/=\r\n]{256}/u;
+const SKILL_MARKDOWN_PATH_PATTERN =
+  /(?:^|\/)\.agents\/skills\/[^/]+\/SKILL\.md$/u;
+const TOOL_OUTPUT_READ_MAX_LIMIT = 200;
+const DENSE_BLOB_MAX_PREFIX_CHARS = 200;
+
+function isDenseEncodedChar(code) {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 43 || // +
+    code === 47 || // /
+    code === 61 || // =
+    code === 95 || // _
+    code === 45 // -
+  );
+}
+
+function isStrictBase64Char(code) {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 43 ||
+    code === 47 ||
+    code === 61
+  );
+}
+
+/**
+ * Detects unwrapped or wrapped encoded ASCII floods (base64, data-URI base64,
+ * PEM, or dense encoded blobs) without false-positiving on non-ASCII prose or
+ * normal source code.
+ */
+export function isDenseEncodedBlob(text) {
+  if (typeof text !== "string" || text.length < 256) {
+    return false;
+  }
+  if (INLINE_BASE64_URI_PATTERN.test(text)) {
+    return true;
+  }
+  const lines = text.split(/\r?\n/u);
+  let nonEmptyCount = 0;
+  let allNonEmptyAtMost100 = true;
+  let totalNonNewlineChars = 0;
+  let strictBase64Chars = 0;
+  const nonEmptyLines = [];
+
+  for (const line of lines) {
+    const len = line.length;
+    if (len >= 512) {
+      let denseCount = 0;
+      for (let i = 0; i < len; i += 1) {
+        if (isDenseEncodedChar(line.charCodeAt(i))) {
+          denseCount += 1;
+        }
+      }
+      if (denseCount * 100 >= len * 95) {
+        return true;
+      }
+    }
+    if (len > 0) {
+      nonEmptyCount += 1;
+      nonEmptyLines.push(line);
+      if (len > 100) {
+        allNonEmptyAtMost100 = false;
+      }
+      totalNonNewlineChars += len;
+      if (text.length >= 1024 && allNonEmptyAtMost100) {
+        for (let i = 0; i < len; i += 1) {
+          if (isStrictBase64Char(line.charCodeAt(i))) {
+            strictBase64Chars += 1;
+          }
+        }
+      }
+    }
+  }
+
+  if (
+    text.length >= 1024 &&
+    nonEmptyCount >= 8 &&
+    allNonEmptyAtMost100 &&
+    totalNonNewlineChars > 0 &&
+    strictBase64Chars * 100 >= totalNonNewlineChars * 95
+  ) {
+    const nonFinalCount = nonEmptyLines.length - 1;
+    const lengthCounts = new Map();
+    let maxSameLen = 0;
+    for (let i = 0; i < nonFinalCount; i += 1) {
+      const len = nonEmptyLines[i].length;
+      if (len >= 60) {
+        const next = (lengthCounts.get(len) ?? 0) + 1;
+        lengthCounts.set(len, next);
+        if (next > maxSameLen) {
+          maxSameLen = next;
+        }
+      }
+    }
+    if (maxSameLen * 10 >= nonFinalCount * 9) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatDenseBlobNote(omitted, location) {
+  return location
+    ? `[${omitted} characters of encoded data omitted; full output saved to ${location}. Never base64-encode files to send them; use teamhub message send --attach <path> or --file <path> instead]`
+    : `[${omitted} characters of encoded data omitted. Never base64-encode files to send them; use teamhub message send --attach <path> or --file <path> instead]`;
+}
+
+// Limits the total text across all text parts to maxChars. Dense encoded blobs
+// are spilled immediately and capped to at most 200 chars even when total text
+// is under maxChars. Remaining long text parts keep head and tail (75/25) and
+// drop the middle. writeFullText returns the path to cite, or a falsy value or
+// throw when the full text could not be saved. Returns undefined when nothing
+// needed budgeting.
+export function budgetToolResultContent(
+  content,
+  maxChars,
+  writeFullText,
+  options = {},
+) {
   if (!Array.isArray(content)) return undefined;
-  const lengths = content.filter(isTextPart).map((part) => part.text.length);
-  const total = lengths.reduce((sum, length) => sum + length, 0);
-  if (total <= maxChars) return undefined;
-  const cap = partCharCap(lengths, maxChars);
-  const headChars = Math.floor(cap * 0.75);
-  const tailChars = cap - headChars;
-  return content.map((part) => {
-    if (!isTextPart(part) || part.text.length <= cap) return part;
+  const blobPrefixCap = Math.min(DENSE_BLOB_MAX_PREFIX_CHARS, maxChars);
+  const blobReplacements = new Map();
+  let keptBlobChars = 0;
+
+  for (let i = 0; i < content.length; i += 1) {
+    const part = content[i];
+    if (!isTextPart(part) || !isDenseEncodedBlob(part.text)) {
+      continue;
+    }
+    const text = part.text;
+    const prefix = safeSlicePrefix(text, blobPrefixCap);
+    const omitted = text.length - prefix.length;
+    let location;
+    try {
+      location = writeFullText(text);
+    } catch {
+      location = null;
+    }
+    const note = formatDenseBlobNote(omitted, location);
+    blobReplacements.set(i, {
+      ...part,
+      text: `${prefix}\n…${note}…`,
+    });
+    keptBlobChars += prefix.length;
+  }
+
+  const nonBlobLengths = [];
+  for (let i = 0; i < content.length; i += 1) {
+    if (!blobReplacements.has(i) && isTextPart(content[i])) {
+      nonBlobLengths.push(content[i].text.length);
+    }
+  }
+  const nonBlobTotal = nonBlobLengths.reduce((sum, length) => sum + length, 0);
+  const needsNonBlobBudget = nonBlobTotal + keptBlobChars > maxChars;
+  if (blobReplacements.size === 0 && !needsNonBlobBudget) {
+    return undefined;
+  }
+
+  const nonBlobBudget = Math.max(0, maxChars - keptBlobChars);
+  const cap = needsNonBlobBudget
+    ? partCharCap(nonBlobLengths, nonBlobBudget)
+    : Number.POSITIVE_INFINITY;
+  const headChars = Number.isFinite(cap) ? Math.floor(cap * 0.75) : 0;
+  const tailChars = Number.isFinite(cap) ? cap - headChars : 0;
+  const formatOmissionNote =
+    typeof options?.formatOmissionNote === "function"
+      ? options.formatOmissionNote
+      : undefined;
+
+  return content.map((part, index) => {
+    if (blobReplacements.has(index)) {
+      return blobReplacements.get(index);
+    }
+    if (!isTextPart(part) || part.text.length <= cap) {
+      return part;
+    }
     const text = part.text;
     // safe slices keep a surrogate pair whole at both cuts.
     const head = safeSlicePrefix(text, headChars);
@@ -3389,11 +4119,11 @@ export function budgetToolResultContent(content, maxChars, writeFullText) {
     } catch {
       location = null;
     }
-    // The saved file is itself a tool result, so it must be read in pieces
-    // with offset and limit; a plain read of it would be budgeted again.
-    const note = location
-      ? `[${omitted} characters omitted; full output saved to ${location}, read it in pieces with the read tool's offset and limit]`
-      : `[${omitted} characters omitted]`;
+    const note = formatOmissionNote
+      ? formatOmissionNote(omitted, location)
+      : location
+        ? `[${omitted} characters omitted; full output saved to ${location}, read it in pieces with the read tool's offset and limit]`
+        : `[${omitted} characters omitted]`;
     return {
       ...part,
       text: `${head}\n…${note}…\n${tail}`,
@@ -3401,9 +4131,7 @@ export function budgetToolResultContent(content, maxChars, writeFullText) {
   });
 }
 
-// A read of a spilled output is already capped by Pi's read (about 50KB and
-// 2000 lines). Budgeting it again would spill the same line under the same
-// hash, so the middle of a long line could never be read.
+// A read of a spilled output under playground/.tool-output.
 function isToolOutputRead(event, root) {
   if (event?.toolName !== "read") return false;
   const target = event.input?.path;
@@ -3412,13 +4140,273 @@ function isToolOutputRead(event, root) {
   return resolve(root, target).startsWith(spillDir + sep);
 }
 
+/**
+ * Reports whether an unpaged `read` targets a skill's `SKILL.md`, where an
+ * outline-preserving excerpt keeps every section navigable without losing
+ * middle sections.
+ */
+export function isSkillMarkdownRead(event, root) {
+  if (event?.toolName !== "read") return false;
+  const target = event.input?.path;
+  if (typeof target !== "string" || target === "") return false;
+  if (event.input?.offset != null || event.input?.limit != null) {
+    return false;
+  }
+  const candidate =
+    typeof root === "string" && root ? resolve(root, target) : target;
+  const normalized = candidate.replace(/\\/gu, "/");
+  return SKILL_MARKDOWN_PATH_PATTERN.test(normalized);
+}
+
+/**
+ * Condenses an oversized `SKILL.md` into an outline-preserving excerpt with
+ * exact 1-based section line ranges and key `teamhub` commands, strictly
+ * bounded within `maxChars` plus a trailing read-instruction note.
+ */
+export function budgetSkillMarkdown(text, maxChars, skillPath) {
+  if (typeof text !== "string" || maxChars <= 0 || text.length <= maxChars) {
+    return text;
+  }
+  const lines = text.split(/\r?\n/u);
+  let bodyStartIdx = 0;
+  const frontmatterLines = [];
+  if (lines[0]?.trim() === "---") {
+    let fmEnd = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (trimmed === "---" || trimmed === "...") {
+        fmEnd = i;
+        break;
+      }
+    }
+    if (fmEnd > 0) {
+      bodyStartIdx = fmEnd + 1;
+      for (let i = 1; i < fmEnd; i += 1) {
+        const line = lines[i];
+        const fieldMatch = /^(name|description):[ \t]*(.*)$/u.exec(line);
+        if (!fieldMatch) continue;
+        const key = fieldMatch[1];
+        let val = fieldMatch[2].trim();
+        if ((val === ">" || val === "|" || val === "") && i + 1 < fmEnd) {
+          const nextLine = lines[i + 1];
+          if (/^[ \t]+\S/u.test(nextLine)) {
+            val = nextLine.trim();
+          }
+        }
+        if (val) {
+          frontmatterLines.push(`${key}: ${safeSlicePrefix(val, 240)}`);
+        }
+      }
+    }
+  }
+
+  const headings = [];
+  const teamhubCommands = [];
+  const seenCommands = new Set();
+  let firstH2Idx = -1;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (let i = bodyStartIdx; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!inFence) {
+      const openFence = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+      if (openFence) {
+        inFence = true;
+        fenceChar = openFence[1][0];
+        fenceLen = openFence[1].length;
+      } else {
+        const headingMatch = /^(#{1,3})[ \t]+(.+?)\s*$/u.exec(line);
+        if (headingMatch) {
+          const level = headingMatch[1].length;
+          const title = headingMatch[2].replace(/[ \t]+#+$/u, "").trim();
+          if (title) {
+            if (level === 2 && firstH2Idx < 0) {
+              firstH2Idx = i;
+            }
+            headings.push({
+              level,
+              text: `${headingMatch[1]} ${safeSlicePrefix(title, 120)}`,
+              line: i + 1,
+              endLine: lines.length,
+            });
+          }
+        }
+      }
+    } else {
+      const closeFence = /^\s{0,3}(`{3,}|~{3,})\s*$/u.exec(line);
+      if (
+        closeFence &&
+        closeFence[1][0] === fenceChar &&
+        closeFence[1].length >= fenceLen
+      ) {
+        inFence = false;
+      }
+    }
+
+    if (teamhubCommands.length < 6 && trimmed.includes("teamhub ")) {
+      const capped = safeSlicePrefix(trimmed, 160);
+      if (!seenCommands.has(capped)) {
+        seenCommands.add(capped);
+        teamhubCommands.push(capped);
+      }
+    }
+  }
+
+  for (let k = 0; k < headings.length; k += 1) {
+    const current = headings[k];
+    let endLine = lines.length;
+    for (let nextIdx = k + 1; nextIdx < headings.length; nextIdx += 1) {
+      if (headings[nextIdx].level <= current.level) {
+        endLine = Math.max(current.line, headings[nextIdx].line - 1);
+        break;
+      }
+    }
+    current.endLine = endLine;
+  }
+
+  const introEndIdx = firstH2Idx >= 0 ? firstH2Idx : lines.length;
+  const rawIntroParts = [];
+  if (frontmatterLines.length > 0) {
+    rawIntroParts.push(frontmatterLines.join("\n"));
+  }
+  const bodyIntro = lines.slice(bodyStartIdx, introEndIdx).join("\n").trim();
+  if (bodyIntro) {
+    rawIntroParts.push(bodyIntro);
+  }
+  const introCap = headings.length > 0 ? Math.floor(maxChars * 0.4) : maxChars;
+  let intro = safeSlicePrefix(
+    rawIntroParts.join("\n\n").trim(),
+    introCap,
+  ).trim();
+
+  const displayPath =
+    typeof skillPath === "string" && skillPath ? skillPath : "SKILL.md";
+  const sectionsHeader = `Sections (read a section with read(path="${displayPath}", offset=<start>, limit=80)):`;
+  const tocLines = headings.map(
+    (heading) => `- L${heading.line}-L${heading.endLine}: ${heading.text}`,
+  );
+  const commandLines = teamhubCommands.map((cmd) => `- ${cmd}`);
+
+  const buildNote = (bodyLen) => {
+    const omitted = Math.max(1, text.length - bodyLen);
+    return `\n…[${omitted} characters omitted from ${displayPath}; read specific sections with read(path="${displayPath}", offset=<start>, limit=80)]…`;
+  };
+  const approxNoteLen = buildNote(0).length;
+  const maxBodyChars = Math.min(
+    maxChars,
+    text.length > approxNoteLen + 64
+      ? text.length - approxNoteLen - 1
+      : maxChars,
+  );
+  const targetBodyChars =
+    maxBodyChars > approxNoteLen + 120
+      ? maxBodyChars - approxNoteLen
+      : maxBodyChars;
+
+  const assemble = () => {
+    const parts = [];
+    if (intro) {
+      parts.push(intro);
+    }
+    if (tocLines.length > 0) {
+      parts.push(`${sectionsHeader}\n${tocLines.join("\n")}`);
+    }
+    if (commandLines.length > 0) {
+      parts.push(`Key commands:\n${commandLines.join("\n")}`);
+    }
+    return parts.join("\n\n");
+  };
+
+  let body = assemble();
+  while (body.length > targetBodyChars) {
+    const overflow = body.length - targetBodyChars;
+    if (intro.length > 0) {
+      const nextIntroLen = intro.length - overflow;
+      intro =
+        nextIntroLen >= 40 ? safeSlicePrefix(intro, nextIntroLen).trim() : "";
+    } else if (commandLines.length > 0) {
+      commandLines.pop();
+    } else if (tocLines.length > 1) {
+      tocLines.pop();
+    } else {
+      body = safeSlicePrefix(body, targetBodyChars).trim();
+      break;
+    }
+    body = assemble();
+  }
+
+  return `${body}${buildNote(body.length)}`;
+}
+
 // Applies the budget after the failure-loop patch, so the note it adds is
 // budgeted too. Never throws: an unexpected error returns the patch unchanged.
 export function budgetToolResultPatch(event, patch, root = process.cwd()) {
   if (toolOutputMaxChars === 0) return patch;
   try {
-    if (isToolOutputRead(event, root)) return patch;
     const content = patch?.content ?? event.content;
+    if (!Array.isArray(content)) return patch;
+    if (isToolOutputRead(event, root)) {
+      const textParts = content.filter(isTextPart);
+      const totalChars = textParts.reduce(
+        (sum, part) => sum + part.text.length,
+        0,
+      );
+      const limit = event.input?.limit;
+      const hasBoundedLimit =
+        positiveInt(limit) !== undefined && limit <= TOOL_OUTPUT_READ_MAX_LIMIT;
+      const passthroughCap = Math.max(2 * toolOutputMaxChars, 8000);
+      const hasDenseBlob = textParts.some((part) =>
+        isDenseEncodedBlob(part.text),
+      );
+      if (hasBoundedLimit && totalChars <= passthroughCap && !hasDenseBlob) {
+        return patch;
+      }
+      const existingPath = event.input.path;
+      const budgeted = budgetToolResultContent(
+        content,
+        toolOutputMaxChars,
+        () => null,
+        {
+          formatOmissionNote: (omitted) =>
+            `[${omitted} characters omitted; read ${existingPath} in smaller slices with offset and limit, e.g. offset=1, limit=80]`,
+        },
+      );
+      if (!budgeted) return patch;
+      return { ...patch, content: budgeted };
+    }
+    if (isSkillMarkdownRead(event, root)) {
+      let modified = false;
+      const skillPath = event.input.path;
+      const budgeted = content.map((part) => {
+        if (!isTextPart(part)) return part;
+        if (isDenseEncodedBlob(part.text)) {
+          const single = budgetToolResultContent(
+            [part],
+            toolOutputMaxChars,
+            (text) => writeToolOutputFile(text, root),
+          );
+          if (single?.[0]) {
+            modified = true;
+            return single[0];
+          }
+          return part;
+        }
+        if (part.text.length > toolOutputMaxChars) {
+          modified = true;
+          return {
+            ...part,
+            text: budgetSkillMarkdown(part.text, toolOutputMaxChars, skillPath),
+          };
+        }
+        return part;
+      });
+      if (modified) {
+        return { ...patch, content: budgeted };
+      }
+    }
     const budgeted = budgetToolResultContent(
       content,
       toolOutputMaxChars,
@@ -3439,12 +4427,52 @@ export function budgetToolResultPatch(event, patch, root = process.cwd()) {
 // one. A call a shell guard refuses never reaches review, and a refused call is
 // neither run nor rewritten.
 export default async function managedExtension(pi) {
-  registerWindowsPowerShellTool(pi);
-  registerWindowsBashTool(pi);
   const strataPinConfig = parseStrataPinConfig(strataPinEnvRaw);
+  const fastStopToolCallIds = new Set();
+  const fastStopOptions =
+    fastStopEnabled && !strataPinConfig
+      ? {
+          enabled: true,
+          onFastStop: (toolCallId) => {
+            if (typeof toolCallId === "string" && toolCallId) {
+              fastStopToolCallIds.add(toolCallId);
+            }
+          },
+        }
+      : undefined;
+  if (process.platform === "win32") {
+    registerWindowsPowerShellTool(pi, { fastStop: fastStopOptions });
+    registerWindowsBashTool(pi, { fastStop: fastStopOptions });
+  } else if (
+    fastStopOptions?.enabled &&
+    typeof pi?.registerTool === "function" &&
+    typeof createBashToolDefinition === "function"
+  ) {
+    pi.registerTool(
+      wrapShellToolForFastStop(
+        createBashToolDefinition(process.cwd()),
+        "bash",
+        fastStopOptions,
+      ),
+    );
+  }
+  if (typeof pi?.on === "function") {
+    pi.on("session_start", () => {
+      fastStopToolCallIds.clear();
+      return undefined;
+    });
+    pi.on("agent_start", () => {
+      fastStopToolCallIds.clear();
+      return undefined;
+    });
+    pi.on("agent_settled", () => {
+      fastStopToolCallIds.clear();
+      return undefined;
+    });
+  }
   registerProviderRequestTelemetry(pi);
   registerKvCacheTelemetry(pi, { strataPinActive: Boolean(strataPinConfig) });
-  registerCompactionGuard(pi);
+  registerCompactionGuard(pi, { fastStopToolCallIds });
   if (strataPinConfig) {
     registerStrataPinHooks(pi, strataPinConfig);
   } else {

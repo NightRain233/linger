@@ -511,8 +511,8 @@
 - `LINGER_COMPUTER_UI_FEATURES` (parsed exclusively in
   `internal/computerconfig/ui_features.go` and forwarded as canonical JSON
   booleans to `extensions/pi-mcp.mjs` and its sibling modules
-  `pi-ui-obs-meta.mjs` / `pi-ui-compaction.mjs` / `pi-ui-masking.mjs` /
-  `pi-think-gears.mjs`, default `"all"`) provides a
+  `pi-ui-obs-meta.mjs` / `pi-ui-compaction.mjs` / `pi-local-compaction.mjs` /
+  `pi-ui-masking.mjs` / `pi-think-gears.mjs`, default `"all"`) provides a
   unified runtime rollback switch across the 10 CUA/Browser-Use optimization
   flags (`guide_v2`, `settle_v2`, `save_v2`, `ax_boost`, `browser_fast`, `mask`,
   `think_gears`, `micro_prefix`, `app_hints`, `pip`). Prefix any flag with `-`
