@@ -279,8 +279,31 @@ interface EndpointLocality {
   readonly hasLoadedModel?: boolean;
 }
 
-interface LocalityModel extends Pick<LocalComputerModel, "link" | "isDefault"> {
+interface LocalityModel extends Pick<
+  LocalComputerModel,
+  "link" | "isDefault" | "concurrency" | "concurrencyFixed"
+> {
   readonly id?: string;
+}
+
+function isConstrainedLocalHost(localModels: LocalModelsSnapshot): boolean {
+  const poolBytes = localModels.pools
+    .filter(
+      ({ kind, total_bytes }) =>
+        (kind === "gpu" || kind === "unified") && total_bytes > 0,
+    )
+    .map(({ total_bytes }) => total_bytes);
+  if (poolBytes.length > 0) {
+    return Math.max(...poolBytes) <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
+  }
+  const gpuBytes = (localModels.host?.gpus ?? [])
+    .map(({ total_bytes }) => total_bytes)
+    .filter((bytes) => bytes > 0);
+  if (gpuBytes.length > 0) {
+    return Math.max(...gpuBytes) <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
+  }
+  const ram = localModels.host?.ram_total_bytes ?? 0;
+  return ram > 0 && ram <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
 }
 
 /** Identifies the serving model across catalog refreshes, including unloads
@@ -297,11 +320,20 @@ export function endpointLocality(
       )
     : (models?.find(({ isDefault }) => isDefault) ?? models?.[0]);
   const modelId = model?.id ?? targetModel;
-  if (
-    !localModels?.available ||
-    model?.link === "subscription" ||
-    isByokModelId(modelId)
-  ) {
+  if (!localModels?.available || model?.link === "subscription") {
+    return { foregroundHoldMs: 0, modelIdentity: modelId };
+  }
+  if (isByokModelId(modelId)) {
+    if (
+      model?.concurrency === 1 &&
+      model?.concurrencyFixed === true &&
+      isConstrainedLocalHost(localModels)
+    ) {
+      return {
+        foregroundHoldMs: resolveConstrainedLocalForegroundQuietMs(),
+        modelIdentity: modelId,
+      };
+    }
     return { foregroundHoldMs: 0, modelIdentity: modelId };
   }
 

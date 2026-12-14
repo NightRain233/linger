@@ -1,6 +1,7 @@
 import type { Message } from "../executor/types.js";
 import type { NotificationContextContributor } from "../agent-features/inbox-source/types.js";
 import {
+  COMPACT_INBOX_PROMPT_TEMPLATE,
   DEFAULT_INBOX_PROMPT_TEMPLATE,
   renderDirectInboxChange,
   renderDirectMessagePreviews,
@@ -71,6 +72,7 @@ export const renderAcceptedNotification = (
   payload: Record<string, unknown>,
   contributeNotificationContext?: NotificationContextContributor,
   initiatorActorId?: string,
+  options?: { readonly compact?: boolean },
 ): Message => {
   const message = payload as unknown as Message;
   const accepted = acceptedNotificationOf(payload);
@@ -89,8 +91,9 @@ export const renderAcceptedNotification = (
     };
   }
   const metadata = message.notificationRender;
+  const compact = options?.compact === true;
   const notificationMessage = renderInboxNotificationPrompt(
-    DEFAULT_INBOX_PROMPT_TEMPLATE,
+    compact ? COMPACT_INBOX_PROMPT_TEMPLATE : DEFAULT_INBOX_PROMPT_TEMPLATE,
     {
       agent_name: metadata?.agentName ?? "",
       triggered_at: metadata?.triggeredAt ?? "",
@@ -98,9 +101,11 @@ export const renderAcceptedNotification = (
       changed_inboxes: renderDirectInboxChange(
         accepted.inboxId,
         accepted.messages.length,
+        compact ? { compact: true } : undefined,
       ),
       message_previews: renderDirectMessagePreviews({
         messages: accepted.messages,
+        ...(compact ? { compact: true } : {}),
       }),
     },
   );

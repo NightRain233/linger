@@ -680,6 +680,8 @@ describe("16K minimal instruction tier", () => {
       "Deliver every reply via teamhub message send, never plain text alone.",
       "Once teamhub message send succeeds (without --continuing), STOP immediately",
       "For greetings, small talk, and opinions, reply in one teamhub message send call",
+      "Inbox updates show new messages; use them directly when sufficient, and read earlier history with teamhub message read or search only when needed.",
+      "attach local files directly with --attach <path> (never base64-encode or pipe to pbcopy); write multi-line bodies to a file and pass --file <path>.",
       "## How a turn works",
       "## Who you answer to",
       "teamhub docs list [--shared]",
@@ -878,6 +880,12 @@ describe("Windows vs POSIX conditional prompt rendering", () => {
       }
       if (instructionTier === "minimal" && contextKind === "meta") {
         expect(prompt.length).toBeLessThanOrEqual(9_200);
+        expect(prompt).toContain(
+          "Inbox updates show new messages; use them directly when sufficient, and read earlier history with teamhub message read or search only when needed.",
+        );
+        expect(prompt).toContain(
+          "attach local files directly with --attach <path> (never base64-encode or pipe to pbcopy); write multi-line bodies to a file and pass --file <path>.",
+        );
       }
     },
   );

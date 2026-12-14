@@ -2500,6 +2500,7 @@ interface PreflightHarnessOptions {
   ) => Promise<void>;
   readonly statusPublisher?: RuntimeStatusPublisher;
   readonly executionEpoch?: string;
+  readonly instructionTier?: "full" | "compact" | "minimal";
 }
 
 const createPreflightHarness = async (
@@ -2532,6 +2533,9 @@ const createPreflightHarness = async (
           sandboxMode: "workspace-write",
           resources: { mcpServers: [] },
         },
+        ...(options.instructionTier
+          ? { instructionTier: options.instructionTier }
+          : {}),
         setActiveRunContext() {},
         async deactivate() {
           await provider.close();
@@ -3025,6 +3029,52 @@ describe("ContextExecutor preflight before activation", () => {
       ]);
       await harness.executor.start();
       await eventually(() => expect(provider.inputs).toHaveLength(1));
+      await harness.executor.stop();
+    },
+  );
+
+  it.each(["minimal", "compact", "full"] as const)(
+    "renders accepted notifications compactly only for minimal instructionTier (tier=%s)",
+    async (instructionTier) => {
+      const provider = new RecordingProvider();
+      const harness = await createPreflightHarness(provider, {
+        instructionTier,
+      });
+      await harness.create(harness.createOptions);
+      const acceptedMessage = {
+        ...message("notif-1", ""),
+        acceptedNotification: {
+          inboxId: "room:room-1",
+          after: "1",
+          through: "2",
+          messages: [
+            {
+              id: "msg-1",
+              body: "Check status",
+              author: "Alice",
+              mentioned: true,
+            },
+          ],
+        },
+      } as unknown as Message;
+
+      await harness.executor.submitTrustedTurn([acceptedMessage]);
+      await harness.executor.start();
+      await eventually(() => expect(provider.inputs).toHaveLength(1));
+
+      const delivered = provider.inputs[0]!.text;
+      if (instructionTier === "minimal") {
+        expect(delivered).toContain("[Inbox room:room-1 (1)]");
+        expect(delivered).toContain(
+          'message_id="msg-1" Alice [mentioned you]: "Check status"',
+        );
+        expect(delivered).not.toContain("Inbox updates are available:");
+        expect(delivered).not.toContain("Use the messages shown above");
+      } else {
+        expect(delivered).toContain("Inbox updates are available:");
+        expect(delivered).toContain("- Inbox room:room-1");
+        expect(delivered).toContain("Use the messages shown above");
+      }
       await harness.executor.stop();
     },
   );

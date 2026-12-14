@@ -231,6 +231,12 @@ describe("renderStaticPrefixBundle", () => {
       expect(bundle.prefixes.meta.minimal.length).toBeLessThan(
         bundle.prefixes.meta.compact.length * 0.5,
       );
+      expect(bundle.prefixes.meta.minimal).toContain(
+        "Inbox updates show new messages; use them directly when sufficient, and read earlier history with teamhub message read or search only when needed.",
+      );
+      expect(bundle.prefixes.meta.minimal).toContain(
+        "attach local files directly with --attach <path> (never base64-encode or pipe to pbcopy); write multi-line bodies to a file and pass --file <path>.",
+      );
     },
   );
 

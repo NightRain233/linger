@@ -3163,6 +3163,142 @@ describe("endpointLocality.foregroundHoldMs", () => {
       CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
     );
   });
+
+  it("enables the foreground quiet window for single-slot fixed BYOK on a constrained local host", () => {
+    const byokId = "localmodels-byok/local/qwen3-4b";
+    const fixedSingleSlot = [
+      {
+        id: byokId,
+        link: "api" as const,
+        isDefault: true,
+        concurrency: 1,
+        concurrencyFixed: true,
+      },
+    ];
+    const unifiedHost = (totalGiB: number): LocalModelsSnapshot => ({
+      ...localModelsSnapshot([]),
+      pools: [
+        {
+          id: "unified",
+          kind: "unified",
+          total_bytes: totalGiB * gib,
+          used_bytes: 0,
+          holders: [],
+        },
+      ],
+    });
+
+    // 16 GiB unified Apple Silicon host with empty managed models gets quiet window.
+    expect(
+      endpointLocality(fixedSingleSlot, unifiedHost(16), byokId)
+        .foregroundHoldMs,
+    ).toBe(CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS);
+    expect(
+      endpointLocality(fixedSingleSlot, unifiedHost(16)).foregroundHoldMs,
+    ).toBe(CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS);
+
+    // 128 GiB host stays at 0.
+    expect(
+      endpointLocality(fixedSingleSlot, unifiedHost(128), byokId)
+        .foregroundHoldMs,
+    ).toBe(0);
+
+    // Multi-slot fixed BYOK stays at 0 even on a 16 GiB host.
+    expect(
+      endpointLocality(
+        [{ ...fixedSingleSlot[0]!, concurrency: 2 }],
+        unifiedHost(16),
+        byokId,
+      ).foregroundHoldMs,
+    ).toBe(0);
+
+    // Unfixed BYOK (concurrencyFixed false or omitted) and generic/remote BYOK stay at 0.
+    expect(
+      endpointLocality(
+        [{ ...fixedSingleSlot[0]!, concurrencyFixed: false }],
+        unifiedHost(16),
+        byokId,
+      ).foregroundHoldMs,
+    ).toBe(0);
+    expect(
+      endpointLocality(
+        [{ id: byokId, link: "api", isDefault: true, concurrency: 1 }],
+        unifiedHost(16),
+        byokId,
+      ).foregroundHoldMs,
+    ).toBe(0);
+    expect(
+      endpointLocality(
+        [{ id: byokId, link: "api", isDefault: true }],
+        unifiedHost(16),
+        byokId,
+      ).foregroundHoldMs,
+    ).toBe(0);
+
+    // Dual-GPU host (24 GiB + 16 GiB) uses max GPU capacity and stays at 0.
+    const dualGpuPools: LocalModelsSnapshot = {
+      ...localModelsSnapshot([]),
+      pools: [gpuPool(24, 0), gpuPool(16, 1)],
+    };
+    expect(
+      endpointLocality(fixedSingleSlot, dualGpuPools, byokId).foregroundHoldMs,
+    ).toBe(0);
+    const dualGpuHostFallback: LocalModelsSnapshot = {
+      ...localModelsSnapshot([]),
+      pools: [],
+      host: {
+        platform: "linux",
+        arch: "x86_64",
+        os_label: "Linux",
+        engine_label: "llama.cpp",
+        ram_total_bytes: 64 * gib,
+        disk_free_bytes: 0,
+        gpus: [
+          { index: 0, name: "GPU 0", total_bytes: 24 * gib, free_bytes: 0 },
+          { index: 1, name: "GPU 1", total_bytes: 16 * gib, free_bytes: 0 },
+        ],
+      },
+    };
+    expect(
+      endpointLocality(fixedSingleSlot, dualGpuHostFallback, byokId)
+        .foregroundHoldMs,
+    ).toBe(0);
+
+    // Host RAM fallback when neither pools nor GPUs report capacity.
+    const ramFallbackHost = (ramGiB: number): LocalModelsSnapshot => ({
+      ...localModelsSnapshot([]),
+      pools: [],
+      host: {
+        platform: "darwin",
+        arch: "arm64",
+        os_label: "macOS",
+        engine_label: "llama.cpp",
+        ram_total_bytes: ramGiB * gib,
+        disk_free_bytes: 0,
+        gpus: [],
+      },
+    });
+    expect(
+      endpointLocality(fixedSingleSlot, ramFallbackHost(16), byokId)
+        .foregroundHoldMs,
+    ).toBe(CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS);
+    expect(
+      endpointLocality(fixedSingleSlot, ramFallbackHost(32), byokId)
+        .foregroundHoldMs,
+    ).toBe(0);
+
+    // Unavailable or absent snapshot stays at 0.
+    expect(
+      endpointLocality(fixedSingleSlot, undefined, byokId).foregroundHoldMs,
+    ).toBe(0);
+    expect(
+      endpointLocality(
+        fixedSingleSlot,
+        { ...unifiedHost(16), available: false },
+        byokId,
+      ).foregroundHoldMs,
+    ).toBe(0);
+  });
 });
 
 describe("endpointConcurrency", () => {
