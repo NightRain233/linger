@@ -15,7 +15,11 @@ import {
   LocalComputerOfflineError,
   LocalModelUnavailableError,
 } from "../../../src/agent/runner-gateway/local-computer-management.js";
-import { CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS } from "../../../src/agent/runner-gateway/model-queue.js";
+import {
+  CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+  CONSTRAINED_LOCAL_WARMUP_HOLD_MS,
+} from "../../../src/agent/runner-gateway/model-queue.js";
+import { RunnerModelInvokeYieldedError } from "../../../src/agent/runner-gateway/runner-model-invocation.js";
 import { type RunnerGatewayConnection } from "../../../src/agent/runner-gateway/runner-gateway.js";
 import { TeamHubRuntimeStateError } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import {
@@ -28,6 +32,17 @@ import {
 } from "../test-support/local-computer-registry.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import { runtimeDiagnostics } from "./runtime-diagnostics-fixture.js";
+import {
+  acceptReadyConnection,
+  authenticatedPrincipal,
+  contextHello,
+  contextRunTarget,
+  defaultAgentPlacement,
+  event,
+  localContextViewIdentity,
+  RecordingPeer,
+  sequenceIds,
+} from "./runner-gateway-fixtures.js";
 import {
   CURRENT_RUNNER_CAPABILITIES,
   currentRunnerIdentity,
@@ -2571,5 +2586,661 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
       },
     });
     expect(sent.filter(isLocalModelsCommand)).toHaveLength(0);
+  });
+});
+
+describe("Runner Gateway local models PolyStrata Layer-1 warm-up hold", () => {
+  const piModel = "localmodels-lib-qwen3-4b/Qwen3-4B";
+
+  const setupConstrainedPi = async (
+    poolGiB = 16,
+    engine: LocalModelsSnapshot["models"][number]["engine"] = "polystrata",
+    options: { readonly includePiModelInHello?: boolean } = {},
+  ) => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 120_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    const [codexDiag, claudeDiag, piDiag, antigravityDiag] = runtimeDiagnostics(
+      {
+        ready: ["pi"],
+        link: "api",
+      },
+    );
+    const piCatalogModel: NonNullable<RuntimeDiagnostic["models"]>[number] = {
+      id: piModel,
+      label: "Qwen3 4B",
+      allowed_reasoning_effort: ["low"],
+      link: "api",
+      is_default: true,
+      concurrency: 2,
+    };
+    const makeDiagnostics = (
+      models: NonNullable<RuntimeDiagnostic["models"]>,
+    ): RuntimeDiagnostics => [
+      codexDiag,
+      claudeDiag,
+      {
+        ...piDiag,
+        models,
+      },
+      antigravityDiag,
+    ];
+    const includePiModelInHello = options.includePiModelInHello ?? true;
+    const diagnostics = makeDiagnostics(
+      includePiModelInHello ? [piCatalogModel] : [],
+    );
+    const helloFrame = {
+      ...contextHello(),
+      daemon_version: "0.78.0",
+      runtimes: ["pi"] as ("codex" | "claude" | "pi" | "antigravity")[],
+      runtime_diagnostics: diagnostics,
+    };
+    const connection = includePiModelInHello
+      ? await acceptReadyConnection(
+          gateway,
+          peer,
+          helloFrame,
+          defaultAgentPlacement({
+            workspaceGrantId: "grant-owner",
+            runtime: { type: "pi", model: piModel },
+          }),
+        )
+      : await gateway.acceptConnection(
+          authenticatedPrincipal(),
+          helloFrame,
+          peer,
+        );
+    connections.push(connection);
+
+    const context = localContextViewIdentity();
+    const sendRuntimeDiagnostics = (
+      revision: number,
+      models: NonNullable<RuntimeDiagnostic["models"]> = [piCatalogModel],
+    ) =>
+      connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-15T06:00:10.000Z",
+        revision,
+        runtime_diagnostics: makeDiagnostics(models),
+      });
+
+    const sendLocalModels = (
+      revision: number,
+      overrides: {
+        readonly state: "loading" | "loaded" | "idle";
+        readonly concurrency_probing?: boolean;
+        readonly engine?: LocalModelsSnapshot["models"][number]["engine"];
+        readonly base_url?: string;
+        readonly pi_model?: string;
+      },
+    ) =>
+      connection.receive({
+        type: "runner.local_models",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-15T06:00:00.000Z",
+        revision,
+        local_models: {
+          available: true,
+          observed_at: "2026-12-15T06:00:00.000Z",
+          tool_version: "0.9.0",
+          pools: [
+            {
+              id: "unified",
+              kind: "unified",
+              total_bytes: poolGiB * 1024 ** 3,
+              used_bytes: 6 * 1024 ** 3,
+              holders: [],
+            },
+          ],
+          models: [
+            {
+              id: "qwen3-4b:Q4_K_M",
+              name: "Qwen3 4B",
+              description: "",
+              quant: "Q4_K_M",
+              vision: false,
+              fit: "unified",
+              pool: "unified",
+              state: overrides.state,
+              pi_model: overrides.pi_model ?? piModel,
+              engine: overrides.engine ?? engine,
+              concurrency: 2,
+              ...(overrides.concurrency_probing !== undefined
+                ? { concurrency_probing: overrides.concurrency_probing }
+                : {}),
+              ...(overrides.base_url !== undefined
+                ? { endpoint: { base_url: overrides.base_url } }
+                : {}),
+              download_bytes: 1,
+              memory_bytes: 1,
+              context_tokens: 32_768,
+              recommended: true,
+              availability: { downloadable: true },
+            },
+          ],
+        },
+      });
+
+    const invoke = (kind: "agent_memory" | "approval", key: string) =>
+      gateway.invokeModel("runner-local", {
+        tenantId: context.tenantId,
+        ownerActorId: "actor-alice",
+        agentId: context.agentId,
+        runtimeType: "pi",
+        model: piModel,
+        mode: "structured",
+        instructions: "extract",
+        input: "facts",
+        outputSchema: { type: "object" },
+        reasoningEffort: "low",
+        timeoutMs: 60_000,
+        queue: {
+          kind,
+          key,
+          priority: modelCallPolicies[kind].priority,
+        },
+        signal: new AbortController().signal,
+      });
+
+    const sentModelInvokes = () =>
+      peer.sent.filter(
+        (envelope) =>
+          envelope.type === "execute" && envelope.kind === "model_invoke",
+      );
+
+    const completeInvoke = (
+      command: Extract<
+        AgentToDaemonEnvelope,
+        { type: "execute"; kind: "model_invoke" }
+      >,
+      outcome: "completed" | "canceled" = "completed",
+    ) =>
+      connection.receive({
+        type: "executed",
+        kind: "model_invoke",
+        command_id: command.command_id,
+        runner_id: "runner-local",
+        invoke_id: command.invoke_id,
+        outcome,
+        ...(outcome === "completed" ? { text: "{}" } : {}),
+        duration_ms: 100,
+      });
+
+    return {
+      gateway,
+      peer,
+      connection,
+      context,
+      sendLocalModels,
+      sendRuntimeDiagnostics,
+      invoke,
+      sentModelInvokes,
+      completeInvoke,
+    };
+  };
+
+  it("holds background agent_memory for 45s on initial loaded PolyStrata snapshot while admitting interactive approval immediately", async (testContext) => {
+    vi.useFakeTimers();
+    testContext.onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { sendLocalModels, invoke, sentModelInvokes, completeInvoke } =
+      await setupConstrainedPi(16, "polystrata");
+
+    await sendLocalModels(1, {
+      state: "loaded",
+      base_url: "http://127.0.0.1:41001",
+    });
+
+    const bg = invoke("agent_memory", "am-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    // Interactive approval admits immediately during the warm-up hold.
+    const approval = invoke("approval", "approval-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(1);
+    const approvalCmd = sentModelInvokes()[0]!;
+    await completeInvoke(approvalCmd, "completed");
+    await expect(approval).resolves.toMatchObject({ outcome: "completed" });
+
+    await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_WARMUP_HOLD_MS - 1);
+    expect(sentModelInvokes()).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sentModelInvokes()).toHaveLength(2);
+    await completeInvoke(sentModelInvokes()[1]!, "completed");
+    await expect(bg).resolves.toMatchObject({ outcome: "completed" });
+  });
+
+  it("yields active background calls and holds queued ones on loading/probing -> loaded transition without cancelling active Runs", async (testContext) => {
+    vi.useFakeTimers();
+    testContext.onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const {
+      gateway,
+      peer,
+      connection,
+      context,
+      sendLocalModels,
+      invoke,
+      sentModelInvokes,
+      completeInvoke,
+    } = await setupConstrainedPi(16, "strata");
+
+    await sendLocalModels(1, {
+      state: "loading",
+      concurrency_probing: true,
+    });
+
+    // Background call starts while model is still probing (unconstrained locality until loaded).
+    const activeBg = invoke("agent_memory", "am-active");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(1);
+    const activeBgCmd = sentModelInvokes()[0]!;
+
+    // A second background call queues behind the 1-slot soft limit.
+    const queuedBg = invoke("agent_memory", "am-queued");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(1);
+
+    // A running Agent Run Operation is also active on the second slot.
+    const baseRun = contextRunTarget(context, []);
+    const activeOp = await gateway.startOperation({
+      ...baseRun,
+      runKind: "task",
+      request: {
+        ...baseRun.request,
+        runtime: { type: "pi", model: piModel },
+        session: {
+          provider: "pi",
+          sessionId: "22345678-1234-4234-8234-123456789012",
+          lingerMaterialized: true,
+        },
+      },
+    });
+    const opStart = peer.sent.find(
+      (envelope) => envelope.type === "operation.start",
+    );
+    if (opStart?.type !== "operation.start") {
+      throw new Error("Expected operation.start");
+    }
+    await connection.receive(
+      event(opStart, 1, {
+        type: "operation.accepted",
+        command_id: opStart.command_id,
+        runner_pid: 200,
+      }),
+    );
+    await connection.receive(
+      event(opStart, 2, {
+        type: "operation.event",
+        event: {
+          type: "run.started",
+          turn_id: "turn-1",
+          session: {
+            provider: "pi",
+            sessionId: "22345678-1234-4234-8234-123456789012",
+            lingerMaterialized: true,
+          },
+        },
+      }),
+    );
+    await connection.receive(
+      event(opStart, 3, {
+        type: "operation.event",
+        event: {
+          type: "message.delta",
+          message_id: "m1",
+          delta: "working",
+        },
+      }),
+    );
+
+    // Transitioning to loaded triggers scheduler_yield for the active background call
+    // and holds queuedBg for 45s without cancelling the running Operation.
+    await sendLocalModels(2, {
+      state: "loaded",
+      concurrency_probing: false,
+      base_url: "http://127.0.0.1:41001",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(
+      peer.sent.some(
+        (envelope) =>
+          envelope.type === "cancel" &&
+          envelope.target === "model_invoke" &&
+          envelope.invoke_id === activeBgCmd.invoke_id &&
+          envelope.reason === "scheduler_yield",
+      ),
+    ).toBe(true);
+    expect(
+      peer.sent.some(
+        (envelope) =>
+          envelope.type === "cancel" && envelope.target === "operation",
+      ),
+    ).toBe(false);
+
+    const yieldedResult = expect(activeBg).rejects.toThrow(
+      RunnerModelInvokeYieldedError,
+    );
+    await completeInvoke(activeBgCmd, "canceled");
+    await yieldedResult;
+
+    await connection.receive(
+      event(opStart, 4, {
+        type: "operation.completed",
+        result: {
+          type: "run",
+          final_response: "working",
+          session: {
+            provider: "pi",
+            sessionId: "22345678-1234-4234-8234-123456789012",
+            lingerMaterialized: true,
+          },
+        },
+      }),
+    );
+    await activeOp.result;
+
+    // Queued background call remains blocked until the 45s warm-up hold expires.
+    await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_WARMUP_HOLD_MS - 1);
+    expect(sentModelInvokes()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sentModelInvokes()).toHaveLength(2);
+    await completeInvoke(sentModelInvokes()[1]!, "completed");
+    await expect(queuedBg).resolves.toMatchObject({ outcome: "completed" });
+  });
+
+  it("does not re-arm the hold or yield background calls on repeated already-loaded or stale snapshots", async (testContext) => {
+    vi.useFakeTimers();
+    testContext.onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { peer, sendLocalModels, invoke, sentModelInvokes, completeInvoke } =
+      await setupConstrainedPi(16, "polystrata");
+
+    await sendLocalModels(2, {
+      state: "loaded",
+      base_url: "http://127.0.0.1:41001",
+    });
+    // Let the initial 45s warm-up hold expire.
+    await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_WARMUP_HOLD_MS);
+
+    const runningBg = invoke("agent_memory", "am-running");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(1);
+    const runningCmd = sentModelInvokes()[0]!;
+
+    // Repeated snapshot for the same already-loaded model must NOT yield or re-arm the hold.
+    await sendLocalModels(3, {
+      state: "loaded",
+      base_url: "http://127.0.0.1:41001",
+    });
+    // Stale revision must also be ignored.
+    await sendLocalModels(1, {
+      state: "loaded",
+      base_url: "http://127.0.0.1:49999",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(
+      peer.sent.some(
+        (envelope) =>
+          envelope.type === "cancel" && envelope.target === "model_invoke",
+      ),
+    ).toBe(false);
+
+    await completeInvoke(runningCmd, "completed");
+    await expect(runningBg).resolves.toMatchObject({ outcome: "completed" });
+
+    // A new background call admits immediately (no re-armed hold).
+    const immediateBg = invoke("agent_memory", "am-immediate");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(2);
+    await completeInvoke(sentModelInvokes()[1]!, "completed");
+    await expect(immediateBg).resolves.toMatchObject({ outcome: "completed" });
+  });
+
+  it.for([
+    {
+      label: "non-PolyStrata engine (llama.cpp)",
+      poolGiB: 16,
+      engine: "llama.cpp" as const,
+    },
+    {
+      label: "unconstrained 32 GiB PolyStrata host",
+      poolGiB: 32,
+      engine: "polystrata" as const,
+    },
+  ])(
+    "is a complete no-op for $label",
+    async ({ poolGiB, engine }, testContext) => {
+      vi.useFakeTimers();
+      testContext.onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const {
+        peer,
+        sendLocalModels,
+        invoke,
+        sentModelInvokes,
+        completeInvoke,
+      } = await setupConstrainedPi(poolGiB, engine);
+
+      await sendLocalModels(1, {
+        state: "loading",
+        concurrency_probing: true,
+      });
+      const activeBg = invoke("agent_memory", "am-active");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sentModelInvokes()).toHaveLength(1);
+
+      await sendLocalModels(2, {
+        state: "loaded",
+        concurrency_probing: false,
+        base_url: "http://127.0.0.1:41001",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        peer.sent.some(
+          (envelope) =>
+            envelope.type === "cancel" && envelope.target === "model_invoke",
+        ),
+      ).toBe(false);
+      await completeInvoke(sentModelInvokes()[0]!, "completed");
+      await expect(activeBg).resolves.toMatchObject({ outcome: "completed" });
+
+      const nextBg = invoke("agent_memory", "am-noop");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sentModelInvokes()).toHaveLength(2);
+      await completeInvoke(sentModelInvokes()[1]!, "completed");
+      await expect(nextBg).resolves.toMatchObject({ outcome: "completed" });
+    },
+  );
+
+  it("preserves the 45s warm-up hold across legacy localmodels-library prefixes arriving before runtime_diagnostics", async (testContext) => {
+    vi.useFakeTimers();
+    testContext.onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const {
+      sendLocalModels,
+      sendRuntimeDiagnostics,
+      invoke,
+      sentModelInvokes,
+      completeInvoke,
+    } = await setupConstrainedPi(16, "polystrata", {
+      includePiModelInHello: false,
+    });
+
+    // runner.local_models arrives with a legacy prefixed and whitespace-padded pi_model
+    // before runner.runtime_diagnostics registers the model in catalog.pi.
+    await sendLocalModels(1, {
+      state: "loaded",
+      pi_model: ` localmodels-library/${piModel} `,
+      base_url: "http://127.0.0.1:41001",
+    });
+
+    const bg = invoke("agent_memory", "am-legacy");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    // Registering a legacy alias and then switching to the canonical ID in
+    // runner.runtime_diagnostics must keep the hold intact.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await sendRuntimeDiagnostics(2, [
+      {
+        id: `localmodels-library/${piModel}`,
+        label: "Qwen3 4B",
+        allowed_reasoning_effort: ["low"],
+        link: "api",
+        is_default: true,
+        concurrency: 2,
+      },
+    ]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await sendRuntimeDiagnostics(3);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    // Canonicalizing pi_model in a follow-up local_models snapshot must neither clear nor re-arm the hold.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await sendLocalModels(2, {
+      state: "loaded",
+      pi_model: piModel,
+      base_url: "http://127.0.0.1:41001",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(
+      CONSTRAINED_LOCAL_WARMUP_HOLD_MS - 20_000 - 1,
+    );
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sentModelInvokes()).toHaveLength(1);
+    await completeInvoke(sentModelInvokes()[0]!, "completed");
+    await expect(bg).resolves.toMatchObject({ outcome: "completed" });
+  });
+
+  it("invalidates the prior engine's warm cache and stale hold on endpoint.base_url restart while holding background work for 45s", async (testContext) => {
+    vi.useFakeTimers();
+    testContext.onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const {
+      gateway,
+      peer,
+      connection,
+      context,
+      sendLocalModels,
+      invoke,
+      sentModelInvokes,
+      completeInvoke,
+    } = await setupConstrainedPi(16, "polystrata");
+
+    await sendLocalModels(1, {
+      state: "loaded",
+      base_url: "http://127.0.0.1:41001",
+    });
+    await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_WARMUP_HOLD_MS);
+
+    // Complete an interactive chat Run on :41001 so ModelPlaces warms a 10-minute foreground place.
+    const baseRun = contextRunTarget(context, []);
+    const chatOp = await gateway.startOperation({
+      ...baseRun,
+      runKind: "chat",
+      request: {
+        ...baseRun.request,
+        runtime: { type: "pi", model: piModel },
+        session: {
+          provider: "pi",
+          sessionId: "32345678-1234-4234-8234-123456789012",
+          lingerMaterialized: true,
+        },
+      },
+    });
+    const opStart = peer.sent.find(
+      (envelope) => envelope.type === "operation.start",
+    );
+    if (opStart?.type !== "operation.start") {
+      throw new Error("Expected operation.start");
+    }
+    await connection.receive(
+      event(opStart, 1, {
+        type: "operation.accepted",
+        command_id: opStart.command_id,
+        runner_pid: 201,
+      }),
+    );
+    await connection.receive(
+      event(opStart, 2, {
+        type: "operation.completed",
+        result: {
+          type: "run",
+          final_response: "done",
+          session: {
+            provider: "pi",
+            sessionId: "32345678-1234-4234-8234-123456789012",
+            lingerMaterialized: true,
+          },
+        },
+      }),
+    );
+    await chatOp.result;
+
+    // Arm a longer 60s cold-presence hold on :41001 before the engine restarts.
+    gateway.prepareProvider(
+      {
+        tenantId: context.tenantId,
+        agentId: context.agentId,
+        runnerId: context.computerId,
+        ownerActorId: "actor-alice",
+        workspaceGrantId: context.workspaceGrantId,
+        executionContextKey: context.executionContextKey,
+        runtimeInstanceId: context.runtimeInstanceId,
+      },
+      {
+        runtime: { type: "pi", model: piModel },
+        sessionOptions: { thread_name: "Chat" },
+        session: {
+          provider: "pi",
+          sessionId: "32345678-1234-4234-8234-123456789012",
+          lingerMaterialized: true,
+        },
+        contextViewRef: { view_digest: context.viewDigest },
+        coldPresence: true,
+      },
+    );
+
+    const queuedBg = invoke("agent_memory", "am-restart");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    // Engine restarts onto :41002: queued background work must stay held during the fresh 45s
+    // warm-up window, then run immediately at 45s (proving :41001's 60s hold and 10-minute warm
+    // foreground place were both invalidated).
+    await sendLocalModels(2, {
+      state: "loaded",
+      base_url: "http://127.0.0.1:41002",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_WARMUP_HOLD_MS - 1);
+    expect(sentModelInvokes()).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sentModelInvokes()).toHaveLength(1);
+    await completeInvoke(sentModelInvokes()[0]!, "completed");
+    await expect(queuedBg).resolves.toMatchObject({ outcome: "completed" });
   });
 });

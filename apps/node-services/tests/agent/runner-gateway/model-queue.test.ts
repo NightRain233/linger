@@ -5,6 +5,7 @@ import {
   CHAIN_NEXT_STEP_MS,
   CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
   CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+  CONSTRAINED_LOCAL_WARMUP_HOLD_MS,
   endpointConcurrency,
   endpointLocality,
   INTERACTIVE_STALL_MS,
@@ -1182,6 +1183,174 @@ describe("ModelQueue", () => {
       holdMs = 0;
       queue.refreshEndpoint(byok);
       expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("normalizes legacy localmodels-library prefixes and whitespace in endpointLocality modelIdentity", () => {
+      const canonical = "localmodels-lib-qwen3-4b/Qwen3-4B";
+      const legacyPadded = ` localmodels-library/${canonical} `;
+      const makeSnapshot = (piModel: string): LocalModelsSnapshot => ({
+        available: true,
+        observed_at: "2026-12-15T06:00:00.000Z",
+        tool_version: "0.9.0",
+        pools: [
+          {
+            id: "unified",
+            kind: "unified",
+            total_bytes: 16 * 1024 ** 3,
+            used_bytes: 6 * 1024 ** 3,
+            holders: [],
+          },
+        ],
+        models: [
+          {
+            id: "qwen3-4b:Q4_K_M",
+            name: "Qwen3 4B",
+            description: "",
+            quant: "Q4_K_M",
+            vision: false,
+            fit: "unified",
+            pool: "unified",
+            state: "loaded",
+            pi_model: piModel,
+            engine: "polystrata",
+            concurrency: 2,
+            endpoint: { base_url: "http://127.0.0.1:41001" },
+            download_bytes: 1,
+            memory_bytes: 1,
+            context_tokens: 32_768,
+            recommended: true,
+            availability: { downloadable: true },
+          },
+        ],
+      });
+
+      const beforeCatalog = endpointLocality(
+        [],
+        makeSnapshot(legacyPadded),
+        legacyPadded,
+      );
+      const afterNormalizedTarget = endpointLocality(
+        [],
+        makeSnapshot(legacyPadded),
+        canonical,
+      );
+      const afterCatalogLegacy = endpointLocality(
+        [{ id: legacyPadded, link: "api", isDefault: true }],
+        makeSnapshot(legacyPadded),
+        canonical,
+      );
+      const afterCatalogCanonical = endpointLocality(
+        [{ id: canonical, link: "api", isDefault: true }],
+        makeSnapshot(canonical),
+        canonical,
+      );
+
+      expect(beforeCatalog.foregroundHoldMs).toBe(
+        CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      );
+      expect(beforeCatalog.hasLoadedModel).toBe(true);
+      expect(afterNormalizedTarget).toEqual(beforeCatalog);
+      expect(afterCatalogLegacy).toEqual(beforeCatalog);
+      expect(afterCatalogCanonical).toEqual(beforeCatalog);
+    });
+
+    it("invalidates stale warm places and replaces a longer hold on endpoint restart when reserveForegroundPresence runs before refreshEndpoint", async () => {
+      const pi: ModelEndpoint = {
+        computerId: "runner-local",
+        runtimeType: "pi",
+        model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+      };
+      let baseUrl = "http://127.0.0.1:41001";
+      const queue = new ModelQueue(
+        () => fixed(2),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => ({
+          foregroundHoldMs: CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+          hasLoadedModel: true,
+          modelIdentity: `qwen3@${baseUrl}`,
+        }),
+      );
+
+      // Interactive turn warms a foreground place for 10 minutes on :41001.
+      const chat = await queue.acquire(
+        pi,
+        { ...run("chat-1"), affinity: "room-1" },
+        signal,
+      );
+      chat.release(done);
+
+      // Cold presence adds a 60s hold on :41001, and a background call queues behind it.
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      const bg = track(queue.acquire(pi, call("agent_memory", "am-1"), signal));
+      await flush();
+      expect(bg.value).toBeUndefined();
+
+      // Engine restarts onto :41002: receiveSnapshot calls reserveForegroundPresence(45s) then refreshEndpoint.
+      baseUrl = "http://127.0.0.1:41002";
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_WARMUP_HOLD_MS);
+      queue.refreshEndpoint({ computerId: "runner-local", runtimeType: "pi" });
+      await flush();
+      expect(bg.value).toBeUndefined();
+
+      // Blocked for the fresh 45s warm-up hold, then admits immediately without waiting for
+      // :41001's stale 60s presence hold or 10-minute warm foreground place.
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_WARMUP_HOLD_MS - 1);
+      expect(bg.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bg.value).toBeDefined();
+      bg.value!.release(done);
+    });
+
+    it("invalidates warm places and replaces a longer hold when an idle shared BYOK lane switches models", async () => {
+      const modelA: ModelEndpoint = {
+        computerId: "runner-local",
+        runtimeType: "pi",
+        model: "localmodels-byok/local-a",
+      };
+      const modelB: ModelEndpoint = {
+        computerId: "runner-local",
+        runtimeType: "pi",
+        model: "localmodels-byok/local-b",
+      };
+      const queue = new ModelQueue(
+        () => ({ ...fixed(1), fixed: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        (endpoint) => ({
+          foregroundHoldMs: CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+          hasLoadedModel: true,
+          modelIdentity: endpoint.model,
+        }),
+      );
+
+      const chatA = await queue.acquire(
+        modelA,
+        { ...run("chat-a"), affinity: "room-a" },
+        signal,
+      );
+      chatA.release(done);
+      queue.reserveForegroundPresence(
+        modelA,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+
+      queue.reserveForegroundPresence(modelB, CONSTRAINED_LOCAL_WARMUP_HOLD_MS);
+      const bgB = track(
+        queue.acquire(modelB, call("agent_memory", "am-b"), signal),
+      );
+      await flush();
+      expect(bgB.value).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_WARMUP_HOLD_MS - 1);
+      expect(bgB.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bgB.value).toBeDefined();
+      bgB.value!.release(done);
     });
   });
 

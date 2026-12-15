@@ -90,6 +90,8 @@ export const CHAIN_NEXT_STEP_MS = 1_000;
 export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 10 * 60_000;
 /** Background quiet hold after a cold Room-presence activation on a constrained local model. */
 export const CONSTRAINED_LOCAL_PRESENCE_HOLD_MS = 60_000;
+/** Background quiet hold after a constrained local PolyStrata model loads so Layer-1 prefix warm-up completes uncontended. */
+export const CONSTRAINED_LOCAL_WARMUP_HOLD_MS = 45_000;
 export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
 const MAX_FOREGROUND_QUIET_MS = 2_147_483_647;
 /** Strictly above INTERACTIVE_PRIORITY so RunnerGateway yields only yieldable
@@ -324,7 +326,8 @@ export function endpointLocality(
           entry.id === targetModel || sameLocalPiModel(entry.id, targetModel),
       )
     : (models?.find(({ isDefault }) => isDefault) ?? models?.[0]);
-  const modelId = model?.id ?? targetModel;
+  const rawModelId = model?.id ?? targetModel;
+  const modelId = normalizeLocalPiModel(rawModelId) || undefined;
   if (!localModels?.available || model?.link === "subscription") {
     return { foregroundHoldMs: 0, modelIdentity: modelId };
   }
@@ -387,7 +390,7 @@ export function endpointLocality(
       modelId,
       ...rows.map((row) => [
         row.id,
-        row.pi_model,
+        normalizeLocalPiModel(row.pi_model),
         row.pool,
         row.endpoint?.base_url,
       ]),
@@ -708,7 +711,8 @@ export class ModelQueue {
   }
 
   /** Holds a constrained local endpoint quiet for background model calls and
-   * yields active background calls while a user enters a Room. */
+   * yields active background calls during cold Room presence or newly-loaded
+   * Layer-1 prefix warm-up. */
   reserveForegroundPresence(endpoint: ModelEndpoint, holdMs: number): void {
     if (!Number.isFinite(holdMs) || holdMs <= 0) return;
     const locality = this.#locality(endpoint);
@@ -716,8 +720,10 @@ export class ModelQueue {
     const state = this.#state(endpoint);
     const targetModel = normalizeLocalPiModel(endpoint.model);
     if (state.model === targetModel) {
-      state.locality = locality;
+      this.#applyLocality(state, locality);
     } else if (state.active === 0) {
+      state.places.invalidate();
+      state.presenceHoldUntil = 0;
       state.model = targetModel;
       state.locality = locality;
     }
@@ -768,18 +774,7 @@ export class ModelQueue {
       const state = this.#endpoints.get(key);
       if (state) {
         const locality = this.#locality({ ...target, model: state.model });
-        const becameLoaded =
-          state.locality.hasLoadedModel === false &&
-          locality.hasLoadedModel === true;
-        const localityChanged =
-          !becameLoaded &&
-          (locality.modelIdentity !== state.locality.modelIdentity ||
-            locality.foregroundHoldMs !== state.locality.foregroundHoldMs);
-        if (localityChanged) state.places.invalidate();
-        if (locality.foregroundHoldMs <= 0 || localityChanged) {
-          state.presenceHoldUntil = 0;
-        }
-        state.locality = locality;
+        this.#applyLocality(state, locality);
         this.#drain(state);
         continue;
       }
@@ -824,6 +819,21 @@ export class ModelQueue {
     return typeof locality === "number"
       ? { foregroundHoldMs: locality }
       : locality;
+  }
+
+  #applyLocality(state: EndpointState, locality: EndpointLocality): void {
+    const becameLoaded =
+      state.locality.hasLoadedModel === false &&
+      locality.hasLoadedModel === true;
+    const localityChanged =
+      !becameLoaded &&
+      (locality.modelIdentity !== state.locality.modelIdentity ||
+        locality.foregroundHoldMs !== state.locality.foregroundHoldMs);
+    if (localityChanged) state.places.invalidate();
+    if (locality.foregroundHoldMs <= 0 || localityChanged) {
+      state.presenceHoldUntil = 0;
+    }
+    state.locality = locality;
   }
 
   #waiterLocality(endpoint: ModelEndpoint, enqueuedAt: number) {

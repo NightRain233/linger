@@ -21,6 +21,38 @@ const (
 	maxByokHealthBytes      = 64 << 10
 )
 
+var defaultPrefixWarmupRetryBackoffs = []time.Duration{
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+}
+
+func effectivePrefixWarmupRetryBackoffs(custom []time.Duration) []time.Duration {
+	if custom != nil {
+		return slices.Clone(custom)
+	}
+	return defaultPrefixWarmupRetryBackoffs
+}
+
+func waitPrefixWarmupBackoff(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
 // PrefixWarmupTarget identifies a loaded local model or loopback BYOK endpoint
 // eligible for static system-prompt prefix warm-up and KV pinning.
 type PrefixWarmupTarget struct {
@@ -258,6 +290,7 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 		l.mu.Unlock()
 		return
 	}
+	backoffs := effectivePrefixWarmupRetryBackoffs(l.prefixWarmupRetryBackoffs)
 	for _, pending := range desired {
 		id := pending.target.ModelID
 		if warmedFP, ok := l.prefixWarmed[id]; ok && warmedFP == pending.fp {
@@ -270,7 +303,18 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 		warmupCtx, warmupCancel := context.WithCancel(l.ctx)
 		active := &activePrefixWarmup{fp: pending.fp, cancel: warmupCancel}
 		l.prefixWarmups[id] = active
-		go l.runPrefixWarmup(warmupCtx, active, pending.target, pending.fp)
+		go l.runPrefixWarmup(warmupCtx, active, pending.target, pending.fp, backoffs)
+	}
+	l.mu.Unlock()
+}
+
+func (l *Library) clearActivePrefixWarmup(modelID string, active *activePrefixWarmup, fp prefixWarmupFingerprint, markDone bool) {
+	l.mu.Lock()
+	if l.prefixWarmups[modelID] == active {
+		delete(l.prefixWarmups, modelID)
+		if markDone && !l.closed {
+			l.prefixWarmed[modelID] = fp
+		}
 	}
 	l.mu.Unlock()
 }
@@ -280,31 +324,47 @@ func (l *Library) runPrefixWarmup(
 	active *activePrefixWarmup,
 	target PrefixWarmupTarget,
 	fp prefixWarmupFingerprint,
+	backoffs []time.Duration,
 ) {
 	defer l.wg.Done()
 	defer active.cancel()
+	defer l.clearActivePrefixWarmup(target.ModelID, active, fp, false)
 
-	done, err := l.warmupPrefix(ctx, target)
-
-	l.mu.Lock()
-	current := l.prefixWarmups[target.ModelID]
-	if current == active {
-		delete(l.prefixWarmups, target.ModelID)
-		if ctx.Err() == nil && !l.closed && (done || err != nil) {
-			l.prefixWarmed[target.ModelID] = fp
+	for attempt := 0; ; attempt++ {
+		done, err := l.warmupPrefix(ctx, target)
+		if ctx.Err() != nil {
+			return
 		}
-	}
-	l.mu.Unlock()
-
-	if ctx.Err() != nil {
+		if err == nil {
+			if done {
+				l.clearActivePrefixWarmup(target.ModelID, active, fp, true)
+				slog.Info("local_models.prefix_warmed", "model", target.ModelID, "pi_model", target.PiModel)
+			}
+			return
+		}
+		if attempt < len(backoffs) {
+			delay := backoffs[attempt]
+			slog.Warn("local_models.prefix_warmup_failed",
+				"model", target.ModelID,
+				"pi_model", target.PiModel,
+				"attempt", attempt+1,
+				"retry_in", delay.String(),
+				"error", err,
+			)
+			if !waitPrefixWarmupBackoff(ctx, delay) {
+				return
+			}
+			continue
+		}
+		l.clearActivePrefixWarmup(target.ModelID, active, fp, true)
+		slog.Warn("local_models.prefix_warmup_failed",
+			"model", target.ModelID,
+			"pi_model", target.PiModel,
+			"attempt", attempt+1,
+			"retries_exhausted", true,
+			"error", err,
+		)
 		return
-	}
-	if err != nil {
-		slog.Warn("local_models.prefix_warmup_failed", "model", target.ModelID, "pi_model", target.PiModel, "error", err)
-		return
-	}
-	if done {
-		slog.Info("local_models.prefix_warmed", "model", target.ModelID, "pi_model", target.PiModel)
 	}
 }
 
@@ -490,13 +550,14 @@ func (m *ModelSource) reconcileByokPrefixWarmup(forceReset bool) {
 			m.notifyPrefixWarmupInvalidated(oldPiModel)
 		}
 	}
+	backoffs := effectivePrefixWarmupRetryBackoffs(m.prefixWarmupRetryBackoffs)
 	m.bgWG.Add(1)
 	warmupCtx, warmupCancel := context.WithCancel(m.bgCtx)
 	active := &activePrefixWarmup{fp: fp, cancel: warmupCancel}
 	m.byokWarmupActive = active
 	m.byokWarmupMu.Unlock()
 
-	go m.runByokPrefixWarmup(warmupCtx, active, target, creds.APIKey, fp)
+	go m.runByokPrefixWarmup(warmupCtx, active, target, creds.APIKey, fp, backoffs)
 }
 
 func (m *ModelSource) runByokPrefixWarmup(
@@ -505,37 +566,79 @@ func (m *ModelSource) runByokPrefixWarmup(
 	target PrefixWarmupTarget,
 	apiKey string,
 	fp prefixWarmupFingerprint,
+	backoffs []time.Duration,
 ) {
 	defer m.bgWG.Done()
 	defer active.cancel()
+	defer m.clearActiveByokWarmup(active, fp, false)
 
-	health := probePrivateStrataHealth(ctx, m.httpClient, target.EndpointBaseURL, apiKey)
-	if ctx.Err() != nil {
-		m.clearActiveByokWarmup(active, fp, false)
-		return
-	}
-	switch health {
-	case loopbackNotStrata:
+	for attempt := 0; ; attempt++ {
+		health := probePrivateStrataHealth(ctx, m.httpClient, target.EndpointBaseURL, apiKey)
+		if ctx.Err() != nil {
+			return
+		}
+		switch health {
+		case loopbackNotStrata:
+			m.clearActiveByokWarmup(active, fp, true)
+			return
+		case loopbackStrataNotReady:
+			if attempt == 0 {
+				return
+			}
+			if attempt < len(backoffs) {
+				delay := backoffs[attempt]
+				slog.Warn("local_models.byok_prefix_warmup_failed",
+					"pi_model", target.PiModel,
+					"attempt", attempt+1,
+					"retry_in", delay.String(),
+					"reason", "health_not_ready",
+				)
+				if !waitPrefixWarmupBackoff(ctx, delay) {
+					return
+				}
+				continue
+			}
+			slog.Warn("local_models.byok_prefix_warmup_failed",
+				"pi_model", target.PiModel,
+				"attempt", attempt+1,
+				"retries_exhausted", true,
+				"reason", "health_not_ready",
+			)
+			return
+		}
+
+		done, err := m.warmupPrefix(ctx, target)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			if done {
+				m.clearActiveByokWarmup(active, fp, true)
+				slog.Info("local_models.byok_prefix_warmed", "pi_model", target.PiModel, "context_tokens", target.ContextTokens, "effort", target.Effort)
+			}
+			return
+		}
+		if attempt < len(backoffs) {
+			delay := backoffs[attempt]
+			slog.Warn("local_models.byok_prefix_warmup_failed",
+				"pi_model", target.PiModel,
+				"attempt", attempt+1,
+				"retry_in", delay.String(),
+				"error", err,
+			)
+			if !waitPrefixWarmupBackoff(ctx, delay) {
+				return
+			}
+			continue
+		}
 		m.clearActiveByokWarmup(active, fp, true)
+		slog.Warn("local_models.byok_prefix_warmup_failed",
+			"pi_model", target.PiModel,
+			"attempt", attempt+1,
+			"retries_exhausted", true,
+			"error", err,
+		)
 		return
-	case loopbackStrataNotReady:
-		m.clearActiveByokWarmup(active, fp, false)
-		return
-	}
-
-	done, err := m.warmupPrefix(ctx, target)
-	markDone := ctx.Err() == nil && (done || err != nil)
-	m.clearActiveByokWarmup(active, fp, markDone)
-
-	if ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		slog.Warn("local_models.byok_prefix_warmup_failed", "pi_model", target.PiModel, "error", err)
-		return
-	}
-	if done {
-		slog.Info("local_models.byok_prefix_warmed", "pi_model", target.PiModel, "context_tokens", target.ContextTokens, "effort", target.Effort)
 	}
 }
 

@@ -188,6 +188,7 @@ type Library struct {
 	onPrefixWarmupInvalidated func(piModel string)
 	prefixWarmups             map[string]*activePrefixWarmup
 	prefixWarmed              map[string]prefixWarmupFingerprint
+	prefixWarmupRetryBackoffs []time.Duration
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.

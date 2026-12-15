@@ -884,6 +884,7 @@ type ModelSource struct {
 	byokWarmupClosed          bool
 	byokWarmupActive          *activePrefixWarmup
 	byokWarmedFP              *prefixWarmupFingerprint
+	prefixWarmupRetryBackoffs []time.Duration
 	mu                        sync.Mutex
 	closed                    bool
 	bgCtx                     context.Context

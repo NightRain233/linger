@@ -24,6 +24,10 @@ import {
   normalizeLocalPiModel,
 } from "./local-computer-management.js";
 import { isServingConnection } from "./runner-connections.js";
+import {
+  CONSTRAINED_LOCAL_WARMUP_HOLD_MS,
+  resolveQueueEndpoint,
+} from "./model-queue.js";
 import type {
   ConnectedRunner,
   RunnerGatewayContext,
@@ -180,6 +184,52 @@ const raceAbortSignal = async <T>(
   });
 };
 
+type LoadedPolyStrataModelRow = LocalModelsSnapshot["models"][number] & {
+  readonly pi_model: string;
+};
+
+function isLoadedPolyStrataModel(
+  row: LocalModelsSnapshot["models"][number],
+): row is LoadedPolyStrataModelRow {
+  if (
+    row.state !== "loaded" ||
+    row.concurrency_probing ||
+    !row.pi_model ||
+    !row.pi_model.trim()
+  ) {
+    return false;
+  }
+  const engine = row.engine?.trim().toLowerCase();
+  return engine === "polystrata" || engine === "strata";
+}
+
+function newlyLoadedPolyStrataModels(
+  previous: LocalModelsSnapshot | undefined,
+  current: LocalModelsSnapshot,
+): readonly LoadedPolyStrataModelRow[] {
+  if (!current.available) return [];
+  const previousById = previous?.available
+    ? new Map(previous.models.map((row) => [row.id, row]))
+    : undefined;
+  const newlyLoaded: LoadedPolyStrataModelRow[] = [];
+  for (const row of current.models) {
+    if (!isLoadedPolyStrataModel(row)) continue;
+    const prev = previousById?.get(row.id);
+    if (
+      !prev ||
+      prev.state !== "loaded" ||
+      Boolean(prev.concurrency_probing) ||
+      normalizeLocalPiModel(prev.pi_model) !==
+        normalizeLocalPiModel(row.pi_model) ||
+      prev.engine?.trim().toLowerCase() !== row.engine?.trim().toLowerCase() ||
+      prev.endpoint?.base_url !== row.endpoint?.base_url
+    ) {
+      newlyLoaded.push(row);
+    }
+  }
+  return newlyLoaded;
+}
+
 export class RunnerLocalModels {
   readonly #waiters = new Map<string, ActionWaiter>();
   readonly #snapshotWaiters = new Set<SnapshotWaiter>();
@@ -192,7 +242,7 @@ export class RunnerLocalModels {
     private readonly context: RunnerGatewayContext,
     private readonly owners: Pick<
       RunnerGatewayControllers,
-      "connections" | "queue"
+      "connections" | "preparation" | "queue"
     >,
   ) {
     this.#snapshotRelay = new RunnerSnapshotRelay(
@@ -218,8 +268,31 @@ export class RunnerLocalModels {
       });
       return;
     }
+    const previousSnapshot = connection.localModelsSnapshot;
     connection.localModelsRevision = frame.revision;
     connection.localModelsSnapshot = frame.local_models;
+    const newlyLoaded = newlyLoadedPolyStrataModels(
+      previousSnapshot,
+      frame.local_models,
+    );
+    if (newlyLoaded.length > 0) {
+      const catalog = this.owners
+        .preparation()
+        .runtimeModelsForComputer(connection.runnerId);
+      for (const row of newlyLoaded) {
+        this.owners
+          .queue()
+          .reserveForegroundPresence(
+            resolveQueueEndpoint(
+              connection.runnerId,
+              "pi",
+              normalizeLocalPiModel(row.pi_model),
+              catalog,
+            ),
+            CONSTRAINED_LOCAL_WARMUP_HOLD_MS,
+          );
+      }
+    }
     this.owners.queue().refreshEndpoint({
       computerId: connection.runnerId,
       runtimeType: "pi",

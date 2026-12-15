@@ -344,6 +344,9 @@ func TestPrefixWarmupDoesNotSpinAfterErrorUntilReload(t *testing.T) {
 	fake.write("status.json", status(mPoly))
 
 	var calls atomic.Int32
+	var inFlightNow atomic.Int32
+	var maxConcurrent atomic.Int32
+	attempt1Failed := make(chan struct{}, 1)
 	record := &recorder{}
 	library := New(Options{
 		Tool:             &fake.tool,
@@ -352,19 +355,49 @@ func TestPrefixWarmupDoesNotSpinAfterErrorUntilReload(t *testing.T) {
 		Publish:          record.publish,
 		ProgressInterval: time.Second,
 		WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
-			calls.Add(1)
+			cur := inFlightNow.Add(1)
+			defer inFlightNow.Add(-1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			n := calls.Add(1)
+			if n == 1 {
+				select {
+				case attempt1Failed <- struct{}{}:
+				default:
+				}
+			}
 			return false, errors.New("boom")
 		},
 	})
+	library.prefixWarmupRetryBackoffs = []time.Duration{40 * time.Millisecond, 10 * time.Millisecond}
 	t.Cleanup(library.Close)
 
 	library.Refresh(context.Background())
-	waitFor(t, "initial failing warmup", func() bool {
+	select {
+	case <-attempt1Failed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial failing warmup attempt")
+	}
+
+	// Repeated Refresh during backoff must not spawn extra concurrent warm-ups.
+	library.Refresh(context.Background())
+	library.Refresh(context.Background())
+
+	waitFor(t, "bounded retries exhausted and marked warmed", func() bool {
 		library.mu.Lock()
 		defer library.mu.Unlock()
 		_, warmed := library.prefixWarmed["poly-err"]
-		return calls.Load() == 1 && len(library.prefixWarmups) == 0 && warmed
+		return calls.Load() == 3 && len(library.prefixWarmups) == 0 && warmed
 	})
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("maxConcurrent = %d, want 1 (single-flight during backoff)", maxConcurrent.Load())
+	}
+
+	// Further Refresh calls stay at 3 (no spin until reload).
 	library.Refresh(context.Background())
 	library.mu.Lock()
 	inFlight := len(library.prefixWarmups)
@@ -373,9 +406,187 @@ func TestPrefixWarmupDoesNotSpinAfterErrorUntilReload(t *testing.T) {
 	if inFlight != 0 || !warmed {
 		t.Fatalf("error dedup state = (inFlight=%d, warmed=%t), want (0, true)", inFlight, warmed)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("calls = %d, want 1 after error dedup", calls.Load())
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3 after retries exhausted", calls.Load())
 	}
+
+	// Unload + reload clears prefixWarmed and runs a fresh bounded retry cycle.
+	mPolyIdle := model("poly-err", "idle")
+	mPolyIdle["engine"] = "polystrata"
+	fake.write("status.json", status(mPolyIdle))
+	library.Refresh(context.Background())
+	library.mu.Lock()
+	_, warmedAfterUnload := library.prefixWarmed["poly-err"]
+	library.mu.Unlock()
+	if warmedAfterUnload {
+		t.Fatal("expected prefixWarmed cleared after unload")
+	}
+
+	fake.write("status.json", status(mPoly))
+	library.Refresh(context.Background())
+	waitFor(t, "reloaded model exhausts fresh retry cycle", func() bool {
+		library.mu.Lock()
+		defer library.mu.Unlock()
+		_, warmed := library.prefixWarmed["poly-err"]
+		return calls.Load() == 6 && len(library.prefixWarmups) == 0 && warmed
+	})
+}
+
+func TestPrefixWarmupRetriesTransientErrorWithBackoffAndRecovers(t *testing.T) {
+	fake := newFakeTool(t)
+	mPoly := model("poly-transient", "loaded")
+	mPoly["engine"] = "polystrata"
+	fake.write("status.json", status(mPoly))
+
+	var calls atomic.Int32
+	record := &recorder{}
+	library := New(Options{
+		Tool:             &fake.tool,
+		Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+		JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+		Publish:          record.publish,
+		ProgressInterval: time.Second,
+		WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+			if calls.Add(1) <= 2 {
+				return false, errors.New("preempted timeout")
+			}
+			return true, nil
+		},
+	})
+	library.prefixWarmupRetryBackoffs = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(library.Close)
+
+	library.Refresh(context.Background())
+	waitFor(t, "transient warmup recovers on attempt 3", func() bool {
+		library.mu.Lock()
+		defer library.mu.Unlock()
+		_, warmed := library.prefixWarmed["poly-transient"]
+		return calls.Load() == 3 && len(library.prefixWarmups) == 0 && warmed
+	})
+
+	// Subsequent Refresh does not re-run.
+	library.Refresh(context.Background())
+	if calls.Load() != 3 {
+		t.Fatalf("calls after recovery + Refresh = %d, want 3", calls.Load())
+	}
+}
+
+func TestPrefixWarmupCancelsDuringBackoff(t *testing.T) {
+	newBackoffLibrary := func(t *testing.T) (*fakeTool, *Library, *atomic.Int32, context.Context) {
+		t.Helper()
+		fake := newFakeTool(t)
+		mPoly := model("poly-backoff", "loaded")
+		mPoly["engine"] = "polystrata"
+		fake.write("status.json", status(mPoly))
+
+		var calls atomic.Int32
+		attempt1Ctx := make(chan context.Context, 1)
+		record := &recorder{}
+		library := New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			Publish:          record.publish,
+			ProgressInterval: time.Second,
+			WarmupPrefix: func(ctx context.Context, _ PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) == 1 {
+					select {
+					case attempt1Ctx <- ctx:
+					default:
+					}
+				}
+				return false, errors.New("transient failure")
+			},
+		})
+		library.prefixWarmupRetryBackoffs = []time.Duration{10 * time.Second}
+
+		library.Refresh(context.Background())
+		var warmupCtx context.Context
+		select {
+		case warmupCtx = <-attempt1Ctx:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for initial failing warmup attempt")
+		}
+		return fake, library, &calls, warmupCtx
+	}
+
+	t.Run("unload", func(t *testing.T) {
+		fake, library, calls, warmupCtx := newBackoffLibrary(t)
+
+		idle, _ := json.Marshal(status(model("poly-backoff", "idle")))
+		fake.script("unload", fakeScript{Lines: []fakeLine{{Line: resultLine("poly-backoff")}}, StatusAfter: idle})
+		cancelDone := make(chan time.Duration, 1)
+		unloadStarted := time.Now()
+		go func() {
+			<-warmupCtx.Done()
+			cancelDone <- time.Since(unloadStarted)
+		}()
+		if refusal, answered := library.Act(context.Background(), Action{Name: ActionUnload, Model: "poly-backoff"}, soon()); refusal != nil || !answered {
+			t.Fatalf("unload refused=%+v answered=%t", refusal, answered)
+		}
+		select {
+		case elapsed := <-cancelDone:
+			if elapsed >= time.Second {
+				t.Fatalf("unload backoff cancel took %s, want < 1s", elapsed)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("unload did not cancel warmup context promptly")
+		}
+		waitFor(t, "backoff warmup removed on unload", func() bool {
+			library.mu.Lock()
+			defer library.mu.Unlock()
+			return len(library.prefixWarmups) == 0
+		})
+		// Close must return promptly (< 1s), proving the goroutine unwound from the 10s backoff timer.
+		closeDone := make(chan struct{})
+		go func() {
+			library.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(time.Second):
+			t.Fatal("Close blocked on prefix warmup goroutine after unload")
+		}
+		library.mu.Lock()
+		_, warmed := library.prefixWarmed["poly-backoff"]
+		library.mu.Unlock()
+		if warmed {
+			t.Fatal("canceled backoff unexpectedly marked prefixWarmed")
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		_, library, calls, _ := newBackoffLibrary(t)
+
+		start := time.Now()
+		closeDone := make(chan struct{})
+		go func() {
+			library.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(time.Second):
+			t.Fatal("Close blocked on prefix warmup backoff timer")
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("Close took %s, want < 1s", elapsed)
+		}
+		library.mu.Lock()
+		_, warmed := library.prefixWarmed["poly-backoff"]
+		inFlight := len(library.prefixWarmups)
+		library.mu.Unlock()
+		if warmed || inFlight != 0 {
+			t.Fatalf("post-Close state = (warmed=%t, inFlight=%d), want (false, 0)", warmed, inFlight)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+	})
 }
 
 func TestPrefixWarmupUsesEffectivePostureContextTokens(t *testing.T) {
@@ -1205,6 +1416,327 @@ func TestPrefixWarmupInvalidationCallbacks(t *testing.T) {
 		mu.Unlock()
 		if len(got) != 1 || got[0] != byokPiModel {
 			t.Fatalf("cancelByokPrefixWarmup invalidated = %q, want [%q]", got, byokPiModel)
+		}
+	})
+}
+
+func TestModelSourceByokPrefixWarmupRetriesTransientErrorAndCancelsBackoff(t *testing.T) {
+	newByokFixture := func(t *testing.T) (string, *httptest.Server) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"ok","loaded":true,"service":"strata"}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		stateDir := t.TempDir()
+		if err := SaveByokCredentials(stateDir, ByokCredentials{
+			Schema:           byokCredentialsSchema,
+			Protocol:         "openai-chat",
+			BaseURL:          srv.URL,
+			Path:             "/v1",
+			Endpoint:         "/chat/completions",
+			ModelID:          "Qwen4-35B-A3B",
+			ContextWindow:    24576,
+			SupportedEfforts: []string{"none", "low", "high"},
+			Engine:           "polystrata",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+		return stateDir, srv
+	}
+
+	t.Run("transient_error_recovers_on_retry", func(t *testing.T) {
+		stateDir, srv := newByokFixture(t)
+		var calls atomic.Int32
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) == 1 {
+					return false, errors.New("temporary busy")
+				}
+				return true, nil
+			},
+		})
+		ms.prefixWarmupRetryBackoffs = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		waitFor(t, "BYOK transient warmup recovers on attempt 2", func() bool {
+			ms.byokWarmupMu.Lock()
+			defer ms.byokWarmupMu.Unlock()
+			return calls.Load() == 2 && ms.byokWarmupActive == nil && ms.byokWarmedFP != nil
+		})
+
+		ms.ReconcileByokPrefixWarmup()
+		time.Sleep(30 * time.Millisecond)
+		if calls.Load() != 2 {
+			t.Fatalf("calls after recovery + Reconcile = %d, want 2", calls.Load())
+		}
+	})
+
+	t.Run("permanent_error_exhausts_retries_without_spinning", func(t *testing.T) {
+		stateDir, srv := newByokFixture(t)
+		var calls atomic.Int32
+		attempt1Failed := make(chan struct{}, 1)
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) == 1 {
+					select {
+					case attempt1Failed <- struct{}{}:
+					default:
+					}
+				}
+				return false, errors.New("persistent error")
+			},
+		})
+		ms.prefixWarmupRetryBackoffs = []time.Duration{30 * time.Millisecond, 10 * time.Millisecond}
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		select {
+		case <-attempt1Failed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for BYOK attempt 1")
+		}
+		// Repeated Reconcile calls during backoff must stay single-flight.
+		ms.ReconcileByokPrefixWarmup()
+		ms.ReconcileByokPrefixWarmup()
+
+		waitFor(t, "BYOK retries exhausted and marked done", func() bool {
+			ms.byokWarmupMu.Lock()
+			defer ms.byokWarmupMu.Unlock()
+			return calls.Load() == 3 && ms.byokWarmupActive == nil && ms.byokWarmedFP != nil
+		})
+
+		ms.ReconcileByokPrefixWarmup()
+		time.Sleep(30 * time.Millisecond)
+		if calls.Load() != 3 {
+			t.Fatalf("calls after exhaustion + Reconcile = %d, want 3", calls.Load())
+		}
+	})
+
+	t.Run("close_during_backoff_cancels_immediately_without_marking_warmed", func(t *testing.T) {
+		stateDir, srv := newByokFixture(t)
+		var calls atomic.Int32
+		attempt1Failed := make(chan struct{}, 1)
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if calls.Add(1) == 1 {
+					select {
+					case attempt1Failed <- struct{}{}:
+					default:
+					}
+				}
+				return false, errors.New("transient failure")
+			},
+		})
+		ms.prefixWarmupRetryBackoffs = []time.Duration{10 * time.Second}
+
+		ms.ReconcileByokPrefixWarmup()
+		select {
+		case <-attempt1Failed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for BYOK attempt 1")
+		}
+
+		start := time.Now()
+		closeDone := make(chan struct{})
+		go func() {
+			ms.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(time.Second):
+			t.Fatal("ModelSource.Close blocked on BYOK warmup backoff timer")
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("ModelSource.Close took %s, want < 1s", elapsed)
+		}
+		ms.byokWarmupMu.Lock()
+		active := ms.byokWarmupActive
+		warmed := ms.byokWarmedFP
+		ms.byokWarmupMu.Unlock()
+		if active != nil || warmed != nil {
+			t.Fatalf("post-Close BYOK state = (active=%v, warmed=%v), want (nil, nil)", active, warmed)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("transient_health_not_ready_on_retry_continues_backoff_and_recovers", func(t *testing.T) {
+		var healthHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/health" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch healthHits.Add(1) {
+			case 2:
+				// Attempt 1 sees transient health not-ready (loaded=false / 503).
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"status":"loading","loaded":false,"service":"strata"}`)
+			default:
+				_, _ = io.WriteString(w, `{"status":"ok","loaded":true,"service":"strata"}`)
+			}
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		if err := SaveByokCredentials(stateDir, ByokCredentials{
+			Schema:           byokCredentialsSchema,
+			Protocol:         "openai-chat",
+			BaseURL:          srv.URL,
+			Path:             "/v1",
+			Endpoint:         "/chat/completions",
+			ModelID:          "Qwen4-35B-A3B",
+			ContextWindow:    24576,
+			SupportedEfforts: []string{"none", "low", "high"},
+			Engine:           "polystrata",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+
+		var warmupCalls atomic.Int32
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if warmupCalls.Add(1) == 1 {
+					return false, errors.New("transient warmup failure")
+				}
+				return true, nil
+			},
+		})
+		ms.prefixWarmupRetryBackoffs = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		waitFor(t, "BYOK recovers on attempt 2 after transient health_not_ready on attempt 1", func() bool {
+			ms.byokWarmupMu.Lock()
+			defer ms.byokWarmupMu.Unlock()
+			return ms.byokWarmupActive == nil && ms.byokWarmedFP != nil
+		})
+		if healthHits.Load() != 3 {
+			t.Fatalf("healthHits = %d, want 3 (ready, not_ready, ready)", healthHits.Load())
+		}
+		if warmupCalls.Load() != 2 {
+			t.Fatalf("warmupCalls = %d, want 2 (attempt 0 error + attempt 2 success)", warmupCalls.Load())
+		}
+	})
+
+	t.Run("exhausted_on_health_not_ready_leaves_unmarked_for_later_reconcile", func(t *testing.T) {
+		var healthReady atomic.Bool
+		healthReady.Store(true)
+		var healthHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/health" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			hit := healthHits.Add(1)
+			if hit == 1 || healthReady.Load() {
+				_, _ = io.WriteString(w, `{"status":"ok","loaded":true,"service":"strata"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"status":"loading","loaded":false,"service":"strata"}`)
+		}))
+		defer srv.Close()
+
+		stateDir := t.TempDir()
+		if err := SaveByokCredentials(stateDir, ByokCredentials{
+			Schema:           byokCredentialsSchema,
+			Protocol:         "openai-chat",
+			BaseURL:          srv.URL,
+			Path:             "/v1",
+			Endpoint:         "/chat/completions",
+			ModelID:          "Qwen4-35B-A3B",
+			ContextWindow:    24576,
+			SupportedEfforts: []string{"none", "low", "high"},
+			Engine:           "polystrata",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+
+		var warmupCalls atomic.Int32
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     srv.Client(),
+			WarmupPrefix: func(context.Context, PrefixWarmupTarget) (bool, error) {
+				if warmupCalls.Add(1) == 1 {
+					// After attempt 0 fails, server stays not_ready for the remaining retry budget.
+					healthReady.Store(false)
+					return false, errors.New("server restarting")
+				}
+				return true, nil
+			},
+		})
+		ms.prefixWarmupRetryBackoffs = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+		defer ms.Close()
+
+		ms.ReconcileByokPrefixWarmup()
+		waitFor(t, "BYOK exhausts retries on health_not_ready without marking warmed", func() bool {
+			ms.byokWarmupMu.Lock()
+			defer ms.byokWarmupMu.Unlock()
+			return healthHits.Load() == 3 && ms.byokWarmupActive == nil
+		})
+		ms.byokWarmupMu.Lock()
+		warmedAfterExhaustion := ms.byokWarmedFP != nil
+		ms.byokWarmupMu.Unlock()
+		if warmedAfterExhaustion {
+			t.Fatal("exhausting retries on health_not_ready must not mark byokWarmedFP")
+		}
+		if warmupCalls.Load() != 1 {
+			t.Fatalf("warmupCalls after health_not_ready exhaustion = %d, want 1", warmupCalls.Load())
+		}
+
+		// Once the server recovers, a future explicit ReconcileByokPrefixWarmup warms and marks done.
+		healthReady.Store(true)
+		ms.ReconcileByokPrefixWarmup()
+		waitFor(t, "later ReconcileByokPrefixWarmup succeeds once server is ready", func() bool {
+			ms.byokWarmupMu.Lock()
+			defer ms.byokWarmupMu.Unlock()
+			return ms.byokWarmupActive == nil && ms.byokWarmedFP != nil
+		})
+		if warmupCalls.Load() != 2 {
+			t.Fatalf("warmupCalls after recovery Reconcile = %d, want 2", warmupCalls.Load())
 		}
 	})
 }
