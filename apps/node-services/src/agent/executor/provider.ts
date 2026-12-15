@@ -395,6 +395,11 @@ export interface ProviderSessionOptions extends SessionSpec {
   resources: ProviderResourceBundle;
 }
 
+export interface ProviderPresencePrepareOptions {
+  /** True only on a cold presence activation, never on periodic heartbeats. */
+  readonly coldActivation?: boolean;
+}
+
 export interface AgentProvider {
   /** Reserve the execution Context before claiming a durable Run. Always release. */
   acquireRunCapacity?(signal: AbortSignal): Promise<() => void>;
@@ -419,7 +424,10 @@ export interface AgentProvider {
    * start the Provider process early so the first Run adopts it. Every call is
    * an independent hint; the Runtime keeps a prepared process like a parked one.
    */
-  prepareForPresence?(session: RuntimeSession): void;
+  prepareForPresence?(
+    session: RuntimeSession,
+    options?: ProviderPresencePrepareOptions,
+  ): void;
 
   /** Replaces the exact filesystem roots authorized for the next Run. */
   replaceSessionFilesystemAccess?(

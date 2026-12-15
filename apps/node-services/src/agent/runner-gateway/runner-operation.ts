@@ -122,6 +122,8 @@ export interface RunnerProviderPrepareOptions {
   readonly contextViewRef: ContextViewRef;
   /** The reviewed run's authorization flags, so the pre-start argv matches the run's. */
   readonly runContext?: ProviderPrepareRunContext;
+  /** True only on a cold Room-presence activation (not periodic heartbeats). */
+  readonly coldPresence?: boolean;
 }
 
 /** The Context whose parked native process a session compaction compacts. */

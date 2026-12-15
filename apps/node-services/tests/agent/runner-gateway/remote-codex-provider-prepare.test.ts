@@ -513,6 +513,21 @@ describe("RemoteCodexProvider presence prepare", () => {
     expect(startSession).toMatchObject({ threadId: "" });
   });
 
+  it("passes coldPresence only when prepareForPresence is called with coldActivation: true", async () => {
+    const dispatcher = new RecordingDispatcher();
+    const provider = createProvider(dispatcher, { type: "pi" });
+    const session = await provider.createSession(sessionOptions());
+
+    provider.prepareForPresence(session, { coldActivation: true });
+    provider.prepareForPresence(session);
+    provider.prepareForPresence(session, { coldActivation: false });
+
+    expect(dispatcher.prepares).toHaveLength(3);
+    expect(dispatcher.prepares[0]!.options.coldPresence).toBe(true);
+    expect("coldPresence" in dispatcher.prepares[1]!.options).toBe(false);
+    expect("coldPresence" in dispatcher.prepares[2]!.options).toBe(false);
+  });
+
   it("sends again after the gateway declines a prepare", async () => {
     const dispatcher = new RecordingDispatcher();
     dispatcher.prepareResult = undefined;
@@ -565,13 +580,14 @@ describe("RemoteCodexProvider presence prepare after the CLI credential", () => 
     );
     const session = await claudeSession(provider);
 
-    provider.prepareForPresence(session);
+    provider.prepareForPresence(session, { coldActivation: true });
     expect(hook).toHaveBeenCalledWith(expect.any(AbortSignal));
     expect(dispatcher.prepares).toHaveLength(0);
 
     credential.resolve();
     await flush();
     expect(dispatcher.prepares).toHaveLength(1);
+    expect(dispatcher.prepares[0]!.options.coldPresence).toBe(true);
   });
 
   it("sends nothing and logs why when the CLI credential is unavailable", async () => {

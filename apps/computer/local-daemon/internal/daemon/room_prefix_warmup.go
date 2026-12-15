@@ -96,11 +96,7 @@ func (d *Daemon) roomWarmupBaseCtx() context.Context {
 	return context.Background()
 }
 
-// hasActiveRoomWarmupBlocker checks whether draining, active Operations, a
-// locally stopped Agent, or active model invocations should block Layer-2 Room
-// warm-up. Callers must not hold d.roomWarmupMu so d.roomWarmupMu stays
-// strictly a leaf lock.
-func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
+func (d *Daemon) hasActiveRoomWarmupOperationBlocker(agentID string) bool {
 	d.admissionMu.Lock()
 	draining := d.draining
 	d.admissionMu.Unlock()
@@ -111,13 +107,58 @@ func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
 	activeOps := len(d.activeOperations)
 	stopped := agentID != "" && d.locallyStopped[agentID]
 	d.activeMu.Unlock()
-	if activeOps > 0 || stopped {
+	return activeOps > 0 || stopped
+}
+
+// hasActiveRoomWarmupBlocker checks whether draining, active Operations, a
+// locally stopped Agent, or active model invocations should block Layer-2 Room
+// warm-up. Callers must not hold d.roomWarmupMu so d.roomWarmupMu stays
+// strictly a leaf lock.
+func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
+	if d.hasActiveRoomWarmupOperationBlocker(agentID) {
 		return true
 	}
 	d.modelInvokeMu.Lock()
 	activeInvokes := len(d.modelInvokes)
 	d.modelInvokeMu.Unlock()
 	return activeInvokes > 0
+}
+
+// hasNonYieldingRoomWarmupBlocker behaves like hasActiveRoomWarmupBlocker
+// except it allows already-canceled model invocations that are unwinding to
+// stay present while scheduling Layer-2 warm-up. Callers must not hold
+// d.roomWarmupMu.
+func (d *Daemon) hasNonYieldingRoomWarmupBlocker(agentID string) bool {
+	if d.hasActiveRoomWarmupOperationBlocker(agentID) {
+		return true
+	}
+	d.modelInvokeMu.Lock()
+	defer d.modelInvokeMu.Unlock()
+	for _, entry := range d.modelInvokes {
+		if entry == nil || !entry.canceled || entry.done == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// cancelingModelInvokeDone returns one completion channel when every active
+// model invocation is already canceled and unwinding. It returns nil when no
+// model invocations remain or when any non-canceling invocation is present.
+// Callers must not hold d.roomWarmupMu.
+func (d *Daemon) cancelingModelInvokeDone() <-chan struct{} {
+	d.modelInvokeMu.Lock()
+	defer d.modelInvokeMu.Unlock()
+	var waitCh <-chan struct{}
+	for _, entry := range d.modelInvokes {
+		if entry == nil || !entry.canceled || entry.done == nil {
+			return nil
+		}
+		if waitCh == nil {
+			waitCh = entry.done
+		}
+	}
+	return waitCh
 }
 
 func (d *Daemon) pruneRoomPrepareAgentsLocked(now time.Time) {
@@ -371,7 +412,7 @@ func (d *Daemon) maybeScheduleRoomPrefixWarmup(command protocol.Command, spec pr
 	if strings.TrimSpace(effectivePrompt) == "" || (!hasDynamicTail && skillsDir == "") {
 		return
 	}
-	if d.hasActiveRoomWarmupBlocker(agentID) {
+	if d.hasNonYieldingRoomWarmupBlocker(agentID) {
 		return
 	}
 
@@ -441,6 +482,18 @@ func (d *Daemon) maybeScheduleRoomPrefixWarmup(command protocol.Command, spec pr
 			}
 			return
 		case <-timer.C:
+		}
+
+		for {
+			waitCh := d.cancelingModelInvokeDone()
+			if waitCh == nil {
+				break
+			}
+			select {
+			case <-warmCtx.Done():
+				return
+			case <-waitCh:
+			}
 		}
 
 		if d.hasActiveRoomWarmupBlocker(agentID) {

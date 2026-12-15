@@ -1583,7 +1583,8 @@ export class ExecutorRegistry<
         bootstrap,
         source,
       });
-      if (presence) context.prestartProviderForPresence();
+      if (presence)
+        context.prestartProviderForPresence({ coldActivation: true });
       return { status: "restored" };
     } catch (error) {
       // Real input takes over the active intention synchronously. A background

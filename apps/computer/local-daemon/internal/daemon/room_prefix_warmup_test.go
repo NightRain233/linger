@@ -1262,3 +1262,246 @@ func TestRoomPrefixWarmupDrainAndCleanShutdownUnderRace(t *testing.T) {
 		t.Fatal("WaitForOperations did not finish cleanly after Drain")
 	}
 }
+
+func TestRoomPrefixWarmupYieldingModelInvoke(t *testing.T) {
+	t.Run("canceling_model_invoke_waits_for_unwind_then_warms_and_caches", func(t *testing.T) {
+		ws := t.TempDir()
+		resolver := &roomWarmupResolver{spec: defaultRoomWarmupSpec(t, ws)}
+		backend := &roomWarmupBackend{parked: true}
+		models := &fakeLocalModels{engines: map[string]string{roomWarmupTestModel: "polystrata"}}
+
+		invokeStarted := make(chan struct{}, 1)
+		invokeCanceled := make(chan struct{}, 1)
+		releaseUnwind := make(chan struct{})
+		invoker := &callbackModelInvoker{
+			invoke: func(ctx context.Context, _ provider.ModelInvokeRequest) provider.ModelInvokeResult {
+				invokeStarted <- struct{}{}
+				<-ctx.Done()
+				invokeCanceled <- struct{}{}
+				<-releaseUnwind
+				return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled}
+			},
+		}
+
+		warmupDone := make(chan struct{}, 2)
+		var warmupCalls atomic.Int32
+		d, stream := newRoomWarmupTestDaemon(t, resolver, backend, models, invoker, 10*time.Millisecond,
+			func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				warmupDone <- struct{}{}
+				return 5120, nil
+			},
+		)
+
+		// 1. Start a background model_invoke and send cancel:model_invoke (scheduler_yield),
+		// keeping runModelInvoke unwinding while provider.prepare runs.
+		invokeCmd := modelInvokeCommand("invoke-yield", map[string]any{
+			"invoke_id":        "invoke-yield",
+			"model":            roomWarmupTestModel,
+			"mode":             "structured",
+			"reasoning_effort": "none",
+			"input":            "summarize",
+			"output_schema":    map[string]any{"type": "object"},
+		})
+		invokeCmd.RuntimeType = "pi"
+		if err := d.handleModelInvoke(t.Context(), stream, invokeCmd); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-invokeStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("model invoke did not start")
+		}
+
+		cancelCmd := protocol.Command{
+			Type:            protocol.CommandModelInvokeCancel,
+			ProtocolVersion: "2",
+			CommandID:       "cancel-invoke-yield",
+			RunnerID:        "computer-1",
+			Payload:         mustJSON(map[string]any{"invoke_id": "invoke-yield", "reason": "scheduler_yield"}),
+		}
+		if err := d.cancelModelInvoke(cancelCmd); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-invokeCanceled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("model invoke did not observe cancellation")
+		}
+
+		// 2. provider.prepare completes while the canceled model_invoke is still unwinding.
+		if err := d.handleProviderPrepare(t.Context(), stream, piRoomPrepareCommand("prep-yield-1", "agent-1", "room-yield")); err != nil {
+			t.Fatal(err)
+		}
+		if payload := waitForProviderPrepared(t, stream, "prep-yield-1"); payload["outcome"] != "ready" {
+			t.Fatalf("prepare outcome = %v, want ready", payload)
+		}
+
+		// Warm-up must stay parked until the canceled model_invoke finishes unwinding.
+		select {
+		case <-warmupDone:
+			t.Fatal("warmup ran before canceled model_invoke finished unwinding")
+		case <-time.After(50 * time.Millisecond):
+		}
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("warmupCalls while unwinding = %d, want 0", warmupCalls.Load())
+		}
+
+		// 3. Once the canceled model_invoke unwinds and closes done, Layer-2 warm-up executes.
+		close(releaseUnwind)
+		select {
+		case <-warmupDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("warmup did not run after canceled model_invoke finished unwinding")
+		}
+		d.WaitForOperations()
+		if warmupCalls.Load() != 1 {
+			t.Fatalf("warmupCalls after unwind = %d, want 1", warmupCalls.Load())
+		}
+
+		// 4. Repeated prepare deduplicates because the warmed fingerprint was recorded.
+		if err := d.handleProviderPrepare(t.Context(), stream, piRoomPrepareCommand("prep-yield-2", "agent-1", "room-yield")); err != nil {
+			t.Fatal(err)
+		}
+		if payload := waitForProviderPrepared(t, stream, "prep-yield-2"); payload["outcome"] != "ready" {
+			t.Fatalf("second prepare outcome = %v, want ready", payload)
+		}
+		d.WaitForOperations()
+		if warmupCalls.Load() != 1 {
+			t.Fatalf("deduplicated warmupCalls = %d, want 1", warmupCalls.Load())
+		}
+	})
+
+	t.Run("uncanceled_model_invoke_still_blocks_scheduling", func(t *testing.T) {
+		ws := t.TempDir()
+		resolver := &roomWarmupResolver{spec: defaultRoomWarmupSpec(t, ws)}
+		backend := &roomWarmupBackend{parked: true}
+		models := &fakeLocalModels{engines: map[string]string{roomWarmupTestModel: "polystrata"}}
+
+		invokeStarted := make(chan struct{}, 1)
+		releaseInvoke := make(chan struct{})
+		invoker := &callbackModelInvoker{
+			invoke: func(ctx context.Context, _ provider.ModelInvokeRequest) provider.ModelInvokeResult {
+				invokeStarted <- struct{}{}
+				select {
+				case <-releaseInvoke:
+					return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCompleted, Text: "ok"}
+				case <-ctx.Done():
+					return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled}
+				}
+			},
+		}
+
+		var warmupCalls atomic.Int32
+		d, stream := newRoomWarmupTestDaemon(t, resolver, backend, models, invoker, 5*time.Millisecond,
+			func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 5120, nil
+			},
+		)
+
+		invokeCmd := modelInvokeCommand("invoke-active", map[string]any{
+			"invoke_id":        "invoke-active",
+			"model":            roomWarmupTestModel,
+			"mode":             "text",
+			"reasoning_effort": "none",
+			"input":            "ping",
+		})
+		invokeCmd.RuntimeType = "pi"
+		if err := d.handleModelInvoke(t.Context(), stream, invokeCmd); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-invokeStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("active model invoke did not start")
+		}
+
+		if err := d.handleProviderPrepare(t.Context(), stream, piRoomPrepareCommand("prep-blocked", "agent-1", "room-blocked")); err != nil {
+			t.Fatal(err)
+		}
+		if payload := waitForProviderPrepared(t, stream, "prep-blocked"); payload["outcome"] != "ready" {
+			t.Fatalf("prepare outcome = %v, want ready", payload)
+		}
+
+		// Even after the un-canceled invoke later finishes, no warm-up was scheduled.
+		close(releaseInvoke)
+		d.WaitForOperations()
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("warmupCalls = %d, want 0 when un-canceled model_invoke was active", warmupCalls.Load())
+		}
+	})
+
+	t.Run("stuck_canceling_model_invoke_unwinds_cleanly_on_timeout_and_cancel", func(t *testing.T) {
+		ws := t.TempDir()
+		spec := defaultRoomWarmupSpec(t, ws)
+		spec.LocalEngine = "polystrata"
+		resolver := &roomWarmupResolver{spec: spec}
+		backend := &roomWarmupBackend{parked: true}
+		models := &fakeLocalModels{engines: map[string]string{roomWarmupTestModel: "polystrata"}}
+
+		var warmupCalls atomic.Int32
+		d, stream := newRoomWarmupTestDaemon(t, resolver, backend, models, nil, 5*time.Millisecond,
+			func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 5120, nil
+			},
+		)
+
+		// 1. Timeout bounds the wait when a canceled model_invoke never exits.
+		d.roomWarmupTimeout = 40 * time.Millisecond
+		stuckDone := make(chan struct{})
+		d.modelInvokeMu.Lock()
+		d.modelInvokes["stuck-timeout"] = &modelInvoke{
+			id:       "stuck-timeout",
+			cancel:   func() {},
+			canceled: true,
+			done:     stuckDone,
+		}
+		d.modelInvokeMu.Unlock()
+
+		d.maybeScheduleRoomPrefixWarmup(piRoomPrepareCommand("prep-stuck-timeout", "agent-1", "room-stuck-1"), spec)
+
+		waitDone := make(chan struct{})
+		go func() {
+			d.roomWarmupWG.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("roomWarmupWG.Wait did not unwind after warmCtx timeout")
+		}
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("warmupCalls after timeout = %d, want 0", warmupCalls.Load())
+		}
+
+		// 2. Real Run admission (handleOperationStart) cancels the wait immediately with zero leak.
+		d.roomWarmupTimeout = 5 * time.Second
+		d.maybeScheduleRoomPrefixWarmup(piRoomPrepareCommand("prep-stuck-cancel", "agent-1", "room-stuck-2"), spec)
+		time.Sleep(25 * time.Millisecond)
+
+		opStart := startFromPrepare(prepareCommand("op-preempt-stuck"))
+		opStart.RuntimeType = "pi"
+		opStart.AgentID = "agent-1"
+		opStart.ExecutionContextKey = metaRoomKey("agent-1", "room-stuck-2")
+		if err := d.handleOperationStart(t.Context(), stream, opStart); err != nil {
+			t.Fatal(err)
+		}
+
+		cancelWaitDone := make(chan struct{})
+		go func() {
+			d.roomWarmupWG.Wait()
+			close(cancelWaitDone)
+		}()
+		select {
+		case <-cancelWaitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("roomWarmupWG.Wait did not unwind after handleOperationStart")
+		}
+		d.WaitForOperations()
+		if warmupCalls.Load() != 0 {
+			t.Fatalf("warmupCalls after operation preemption = %d, want 0", warmupCalls.Load())
+		}
+	})
+}

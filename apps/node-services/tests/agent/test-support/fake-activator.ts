@@ -16,6 +16,7 @@ import type {
   AgentProvider,
   AgentRun,
   ProviderCompactResult,
+  ProviderPresencePrepareOptions,
   RunResult,
   RuntimeSession,
 } from "../../../src/agent/executor/provider.js";
@@ -83,6 +84,8 @@ export class FakeRuntime {
   /** Inputs the Provider steered into a running Run. */
   readonly providerSteers: AgentInput[] = [];
   readonly runs: HeldRun[] = [];
+  readonly presencePrepares: Array<ProviderPresencePrepareOptions | undefined> =
+    [];
   readonly activations: ContextRuntimeActivationRequest<unknown>[] = [];
   createGate: Deferred | null = null;
   startGate: Deferred | null = null;
@@ -196,8 +199,9 @@ export class FakeRuntime {
     const provider: AgentProvider = {
       createSession: async () => ({ threadId: "thread-fake" }),
       resumeSession: async (session) => session,
-      prepareForPresence: () => {
+      prepareForPresence: (_session, options) => {
         this.calls.push("presence");
+        this.presencePrepares.push(options);
       },
       inspectHistory: async () => {
         this.calls.push("inspectRuntimeHistory");

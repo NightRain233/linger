@@ -7047,10 +7047,15 @@ describe("Execution Context Room presence preparation", () => {
     const fake = harness.fakes.get(encodeExecutionContextRef(ref))!;
     const prestarts = () => fake.calls.filter((call) => call === "presence");
     expect(prestarts()).toHaveLength(1);
+    expect(fake.presencePrepares).toEqual([{ coldActivation: true }]);
 
     harness.manager.prepareContextForPresence(ref, claim);
     await vi.advanceTimersByTimeAsync(0);
     expect(prestarts()).toHaveLength(2);
+    expect(fake.presencePrepares).toEqual([
+      { coldActivation: true },
+      undefined,
+    ]);
   });
 
   it("never prestarts for Room preparation", async () => {

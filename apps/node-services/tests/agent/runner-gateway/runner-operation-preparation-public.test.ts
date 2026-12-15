@@ -12,6 +12,9 @@ import type {
 } from "@linger/wire-contracts/runner-gateway/types";
 import { parseDaemonToAgentEnvelope } from "@linger/wire-contracts/runner-gateway/validator";
 import { LocalMcpRelay } from "../../../src/agent/runner-gateway/local-mcp-relay.js";
+import { CONSTRAINED_LOCAL_PRESENCE_HOLD_MS } from "../../../src/agent/runner-gateway/model-queue.js";
+import { RunnerModelInvokeYieldedError } from "../../../src/agent/runner-gateway/runner-model-invocation.js";
+import { modelCallPolicies } from "../../../src/model-tasks.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 
 import {
@@ -1209,5 +1212,319 @@ describe("RunnerGateway", () => {
       session: { threadId: "" },
       run_context: { permission_review: true },
     });
+  });
+
+  it("cancels active background model_invoke before sending coldPresence prepare on a constrained local Pi model, holds background work without yielding Runs, and keeps heartbeats passive", async () => {
+    vi.useFakeTimers();
+    try {
+      const piModel = "localmodels-lib-qwen3-4b/Qwen3-4B";
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 60_000,
+        createId: sequenceIds(),
+      });
+      const peer = new RecordingPeer();
+      const [codexDiag, claudeDiag, piDiag, antigravityDiag] =
+        runtimeDiagnostics({
+          ready: ["pi"],
+          link: "api",
+        });
+      const piDiagnostics: ReturnType<typeof runtimeDiagnostics> = [
+        codexDiag,
+        claudeDiag,
+        {
+          ...piDiag,
+          models: [
+            {
+              id: piModel,
+              label: "Qwen3 4B",
+              allowed_reasoning_effort: ["low"],
+              link: "api",
+              is_default: true,
+              concurrency: 2,
+            },
+          ],
+        },
+        antigravityDiag,
+      ];
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        {
+          ...contextHello(),
+          daemon_version: "0.78.0",
+          runtimes: ["pi"],
+          runtime_diagnostics: piDiagnostics,
+        },
+        defaultAgentPlacement({
+          workspaceGrantId: "grant-owner",
+          runtime: { type: "pi", model: piModel },
+        }),
+      );
+      await connection.receive({
+        type: "runner.local_models",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-15T00:00:00.000Z",
+        revision: 1,
+        local_models: {
+          available: true,
+          observed_at: "2026-12-15T00:00:00.000Z",
+          tool_version: "0.9.0",
+          pools: [
+            {
+              id: "unified",
+              kind: "unified",
+              total_bytes: 16 * 1024 ** 3,
+              used_bytes: 6 * 1024 ** 3,
+              holders: [],
+            },
+          ],
+          models: [
+            {
+              id: "qwen3-4b:Q4_K_M",
+              name: "Qwen3 4B",
+              description: "",
+              quant: "Q4_K_M",
+              vision: false,
+              fit: "unified",
+              pool: "unified",
+              state: "loaded",
+              pi_model: piModel,
+              concurrency: 2,
+              download_bytes: 1,
+              memory_bytes: 1,
+              context_tokens: 32768,
+              recommended: true,
+              availability: { downloadable: true },
+            },
+          ],
+        },
+      });
+
+      const context = localContextViewIdentity();
+      const prepareTarget = {
+        tenantId: context.tenantId,
+        agentId: context.agentId,
+        runnerId: context.computerId,
+        ownerActorId: "actor-alice",
+        workspaceGrantId: context.workspaceGrantId,
+        executionContextKey: context.executionContextKey,
+        runtimeInstanceId: context.runtimeInstanceId,
+      };
+      const prepareOptions = {
+        runtime: { type: "pi" as const, model: piModel },
+        sessionOptions: { thread_name: "Reviewer" },
+        session: {
+          provider: "pi",
+          sessionId: "12345678-1234-4234-8234-123456789012",
+          lingerMaterialized: false,
+        },
+        contextViewRef: { view_digest: context.viewDigest },
+      };
+
+      const startBackgroundInvoke = (key: string) =>
+        gateway.invokeModel("runner-local", {
+          tenantId: context.tenantId,
+          ownerActorId: "actor-alice",
+          agentId: context.agentId,
+          runtimeType: "pi",
+          model: piModel,
+          mode: "structured",
+          instructions: "extract",
+          input: "facts",
+          outputSchema: { type: "object" },
+          reasoningEffort: "low",
+          timeoutMs: 60_000,
+          queue: {
+            kind: "memory",
+            key,
+            priority: modelCallPolicies.memory.priority,
+          },
+          signal: new AbortController().signal,
+        });
+
+      const firstBg = startBackgroundInvoke("bg-1");
+      await vi.advanceTimersByTimeAsync(0);
+      const firstExecute = peer.sent.find(
+        (envelope) =>
+          envelope.type === "execute" && envelope.kind === "model_invoke",
+      );
+      expect(firstExecute).toBeDefined();
+
+      // Heartbeat prepare (without coldPresence) neither cancels active background calls nor sets a hold.
+      const heartbeat = gateway.prepareProvider(prepareTarget, prepareOptions);
+      expect(heartbeat).toBeDefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        peer.sent.some(
+          (envelope) =>
+            envelope.type === "cancel" && envelope.target === "model_invoke",
+        ),
+      ).toBe(false);
+
+      // Cold presence prepare cancels active background model_invoke STRICTLY BEFORE sending prepare:provider.
+      const beforeCold = peer.sent.length;
+      const cold = gateway.prepareProvider(prepareTarget, {
+        ...prepareOptions,
+        coldPresence: true,
+      });
+      expect(cold).toBeDefined();
+      await vi.advanceTimersByTimeAsync(0);
+      const afterCold = peer.sent.slice(beforeCold);
+      const cancelIndex = afterCold.findIndex(
+        (envelope) =>
+          envelope.type === "cancel" &&
+          envelope.target === "model_invoke" &&
+          envelope.reason === "scheduler_yield",
+      );
+      const prepareIndex = afterCold.findIndex(
+        (envelope) =>
+          envelope.type === "prepare" &&
+          envelope.target === "provider" &&
+          envelope.prepare_id === cold!.prepareId,
+      );
+      expect(cancelIndex).toBeGreaterThanOrEqual(0);
+      expect(prepareIndex).toBeGreaterThan(cancelIndex);
+
+      if (
+        firstExecute?.type !== "execute" ||
+        firstExecute.kind !== "model_invoke"
+      ) {
+        throw new Error("Expected first model_invoke execute");
+      }
+      const firstYielded = expect(firstBg).rejects.toThrow(
+        RunnerModelInvokeYieldedError,
+      );
+      await connection.receive({
+        type: "executed",
+        kind: "model_invoke",
+        command_id: firstExecute.command_id,
+        runner_id: "runner-local",
+        invoke_id: firstExecute.invoke_id,
+        outcome: "canceled",
+        duration_ms: 100,
+      });
+      await firstYielded;
+
+      // New background structured model_invoke is blocked during the 60s presence hold.
+      const blockedBg = startBackgroundInvoke("bg-2");
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_PRESENCE_HOLD_MS - 1);
+      const sentBeforeExpiry = peer.sent.filter(
+        (envelope) =>
+          envelope.type === "execute" && envelope.kind === "model_invoke",
+      );
+      expect(sentBeforeExpiry).toHaveLength(1);
+
+      // A running Agent Run Operation is never yielded by coldPresence prepare.
+      const baseRun = contextRunTarget(context, []);
+      const activeOp = await gateway.startOperation({
+        ...baseRun,
+        runKind: "task",
+        request: {
+          ...baseRun.request,
+          runtime: { type: "pi", model: piModel },
+          session: {
+            provider: "pi",
+            sessionId: "22345678-1234-4234-8234-123456789012",
+            lingerMaterialized: true,
+          },
+        },
+      });
+      const opStart = peer.sent.find(
+        (envelope) => envelope.type === "operation.start",
+      );
+      if (opStart?.type !== "operation.start") {
+        throw new Error("Expected operation.start");
+      }
+      await connection.receive(
+        event(opStart, 1, {
+          type: "operation.accepted",
+          command_id: opStart.command_id,
+          runner_pid: 200,
+        }),
+      );
+      await connection.receive(
+        event(opStart, 2, {
+          type: "operation.event",
+          event: {
+            type: "run.started",
+            turn_id: "turn-1",
+            session: {
+              provider: "pi",
+              sessionId: "22345678-1234-4234-8234-123456789012",
+              lingerMaterialized: true,
+            },
+          },
+        }),
+      );
+      await connection.receive(
+        event(opStart, 3, {
+          type: "operation.event",
+          event: {
+            type: "message.delta",
+            message_id: "m1",
+            delta: "working",
+          },
+        }),
+      );
+
+      gateway.prepareProvider(prepareTarget, {
+        ...prepareOptions,
+        coldPresence: true,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        peer.sent.some(
+          (envelope) =>
+            envelope.type === "cancel" && envelope.target === "operation",
+        ),
+      ).toBe(false);
+
+      await connection.receive(
+        event(opStart, 4, {
+          type: "operation.completed",
+          result: {
+            type: "run",
+            final_response: "working",
+            session: {
+              provider: "pi",
+              sessionId: "22345678-1234-4234-8234-123456789012",
+              lingerMaterialized: true,
+            },
+          },
+        }),
+      );
+      await activeOp.result;
+
+      // Once the refreshed 60s presence hold expires, the queued background call dispatches.
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      const secondExecute = peer.sent
+        .filter(
+          (envelope) =>
+            envelope.type === "execute" && envelope.kind === "model_invoke",
+        )
+        .at(1);
+      expect(secondExecute).toBeDefined();
+      if (
+        secondExecute?.type !== "execute" ||
+        secondExecute.kind !== "model_invoke"
+      ) {
+        throw new Error("Expected second model_invoke execute");
+      }
+      await connection.receive({
+        type: "executed",
+        kind: "model_invoke",
+        command_id: secondExecute.command_id,
+        runner_id: "runner-local",
+        invoke_id: secondExecute.invoke_id,
+        outcome: "completed",
+        text: "{}",
+        duration_ms: 100,
+      });
+      await expect(blockedBg).resolves.toMatchObject({ outcome: "completed" });
+      connection.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

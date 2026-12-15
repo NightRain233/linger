@@ -46,8 +46,10 @@ type ModelInvoker interface {
 // Context, takes no Operation slot and is never written to the ledger: a lost
 // connection or a drain kills its process and nobody replays it.
 type modelInvoke struct {
-	id     string
-	cancel context.CancelFunc
+	id       string
+	cancel   context.CancelFunc
+	canceled bool
+	done     chan struct{}
 }
 
 type modelInvokeRequest struct {
@@ -96,7 +98,7 @@ func (d *Daemon) handleModelInvoke(ctx context.Context, stream transport.Stream,
 		} else {
 			var cancel context.CancelFunc
 			invokeCtx, cancel = context.WithCancel(ctx)
-			entry = &modelInvoke{id: request.InvokeID, cancel: cancel}
+			entry = &modelInvoke{id: request.InvokeID, cancel: cancel, done: make(chan struct{})}
 			d.modelInvokes[request.InvokeID] = entry
 		}
 		d.modelInvokeMu.Unlock()
@@ -204,6 +206,9 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 	d.modelInvokeMu.Lock()
 	if d.modelInvokes[entry.id] == entry {
 		delete(d.modelInvokes, entry.id)
+		if entry.done != nil {
+			close(entry.done)
+		}
 	}
 	d.modelInvokeMu.Unlock()
 	if err := d.sendModelInvoked(context.WithoutCancel(ctx), stream, command, entry.id, result, time.Since(receivedAt)); err != nil {
@@ -393,6 +398,7 @@ func (d *Daemon) cancelModelInvoke(command protocol.Command) error {
 		slog.Info("runner.model.invoke", "phase", "cancel_ignored", "invoke_id", cancel.InvokeID, "cancellation_source", cancel.Reason)
 		return nil
 	}
+	entry.canceled = true
 	entry.cancel()
 	slog.Info("runner.model.invoke", "phase", "cancel_requested", "invoke_id", entry.id, "cancellation_source", cancel.Reason)
 	return nil
@@ -404,6 +410,7 @@ func (d *Daemon) cancelModelInvokes(source string) {
 	d.modelInvokeMu.Lock()
 	defer d.modelInvokeMu.Unlock()
 	for _, entry := range d.modelInvokes {
+		entry.canceled = true
 		entry.cancel()
 		slog.Info("runner.model.invoke", "phase", "cancel_requested", "invoke_id", entry.id, "cancellation_source", source)
 	}

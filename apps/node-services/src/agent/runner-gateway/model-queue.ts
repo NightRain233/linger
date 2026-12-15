@@ -88,8 +88,13 @@ export const CHAIN_NEXT_STEP_MS = 1_000;
 
 /** Cache protection between interactive turns on constrained local models. */
 export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 10 * 60_000;
+/** Background quiet hold after a cold Room-presence activation on a constrained local model. */
+export const CONSTRAINED_LOCAL_PRESENCE_HOLD_MS = 60_000;
 export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
 const MAX_FOREGROUND_QUIET_MS = 2_147_483_647;
+/** Strictly above INTERACTIVE_PRIORITY so RunnerGateway yields only yieldable
+ * background model calls (priority >= 30) and never interrupts active Run Operations. */
+const PRESENCE_BACKGROUND_YIELD_PRIORITY = INTERACTIVE_PRIORITY + 1;
 
 /**
  * Resolves the constrained local-model foreground quiet window from
@@ -446,6 +451,8 @@ interface EndpointState {
   readonly active: number;
   model?: string;
   locality: EndpointLocality;
+  /** Constrained local endpoint-wide quiet hold set by a cold Room-presence activation. */
+  presenceHoldUntil: number;
   wake?: { readonly at: number; readonly timer: ReturnType<typeof setTimeout> };
   /** Operations temporarily suspended while waiting on background tools. */
   suspended: number;
@@ -700,12 +707,43 @@ export class ModelQueue {
     return this.#lease(state, endpoint, work, queuedAt, seq, leaseId);
   }
 
+  /** Holds a constrained local endpoint quiet for background model calls and
+   * yields active background calls while a user enters a Room. */
+  reserveForegroundPresence(endpoint: ModelEndpoint, holdMs: number): void {
+    if (!Number.isFinite(holdMs) || holdMs <= 0) return;
+    const locality = this.#locality(endpoint);
+    if (locality.foregroundHoldMs <= 0) return;
+    const state = this.#state(endpoint);
+    const targetModel = normalizeLocalPiModel(endpoint.model);
+    if (state.model === targetModel) {
+      state.locality = locality;
+    } else if (state.active === 0) {
+      state.model = targetModel;
+      state.locality = locality;
+    }
+    const effectiveHoldMs = Math.min(holdMs, state.locality.foregroundHoldMs);
+    if (effectiveHoldMs <= 0) return;
+    const now = this.now();
+    state.presenceHoldUntil = Math.max(
+      state.presenceHoldUntil,
+      now + effectiveHoldMs,
+    );
+    this.#drain(state);
+  }
+
   /** Waiting work first in line and blocked asks lower work holding places to
    * yield: interactive work clears a place, and non-background work trims
    * background calls left above its steady-state cap after a probe aborts. */
   recheckInteractiveWait(endpoint: ModelEndpoint): void {
     const state = this.#endpoints.get(endpointKey(endpoint));
-    if (state?.waiting.length) this.#drain(state);
+    if (
+      state &&
+      (state.waiting.length > 0 ||
+        (state.locality.foregroundHoldMs > 0 &&
+          state.presenceHoldUntil > this.now()))
+    ) {
+      this.#drain(state);
+    }
   }
 
   /** Re-evaluates the endpoint limit after models or local-model probe state change and wakes waiters. */
@@ -733,12 +771,14 @@ export class ModelQueue {
         const becameLoaded =
           state.locality.hasLoadedModel === false &&
           locality.hasLoadedModel === true;
-        if (
+        const localityChanged =
           !becameLoaded &&
           (locality.modelIdentity !== state.locality.modelIdentity ||
-            locality.foregroundHoldMs !== state.locality.foregroundHoldMs)
-        )
-          state.places.invalidate();
+            locality.foregroundHoldMs !== state.locality.foregroundHoldMs);
+        if (localityChanged) state.places.invalidate();
+        if (locality.foregroundHoldMs <= 0 || localityChanged) {
+          state.presenceHoldUntil = 0;
+        }
         state.locality = locality;
         this.#drain(state);
         continue;
@@ -757,6 +797,7 @@ export class ModelQueue {
         waiter.signal?.removeEventListener("abort", waiter.onAbort);
         waiter.reject(error);
       }
+      state.presenceHoldUntil = 0;
       state.places.invalidate();
       this.#wakeAt(state, Infinity);
       this.#clearGate(state.key);
@@ -814,6 +855,7 @@ export class ModelQueue {
         },
         model: normalizeLocalPiModel(endpoint.model),
         locality: this.#locality(endpoint),
+        presenceHoldUntil: 0,
         suspended: 0,
         activeNonBackground: 0,
         activeBatchLeases: new Map(),
@@ -1098,6 +1140,10 @@ export class ModelQueue {
     const foregroundWarmUntil = constrained
       ? state.places.foregroundWarmUntil
       : 0;
+    const presenceHoldUntil =
+      constrained && state.presenceHoldUntil > now
+        ? state.presenceHoldUntil
+        : 0;
     let earliestTakeoverDeadline = Infinity;
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
@@ -1106,7 +1152,7 @@ export class ModelQueue {
       if (
         (constrained &&
           isBackgroundModelCall(waiter.kind) &&
-          state.activeNonBackground > 0) ||
+          (state.activeNonBackground > 0 || presenceHoldUntil > now)) ||
         (canPreemptBackground && !isBackgroundModelCall(waiter.kind))
       ) {
         continue;
@@ -1121,7 +1167,13 @@ export class ModelQueue {
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
       if (constrained && isBackgroundModelCall(waiter.kind)) {
-        if (state.activeNonBackground > 0 || hasWaitingNonBackground) continue;
+        if (
+          state.activeNonBackground > 0 ||
+          hasWaitingNonBackground ||
+          presenceHoldUntil > now
+        ) {
+          continue;
+        }
         if (foregroundWarmUntil > now && now < earliestTakeoverDeadline) {
           continue;
         }
@@ -1266,6 +1318,7 @@ export class ModelQueue {
     now: number,
   ): void {
     if (state) {
+      state.presenceHoldUntil = 0;
       state.places.invalidate();
       this.#wakeAt(state, Infinity);
     }
@@ -1361,6 +1414,9 @@ export class ModelQueue {
     if (state.model !== next.model) {
       state.model = next.model;
       state.locality = this.#locality({ ...state.endpoint, model: next.model });
+      if (state.locality.foregroundHoldMs <= 0) {
+        state.presenceHoldUntil = 0;
+      }
     }
     state.places.occupy(place, leaseId, next);
     if (isBackgroundModelCall(next.kind) && next.batchKey) {
@@ -1384,6 +1440,7 @@ export class ModelQueue {
     // A resumed lease uses confirmed capacity and stays out of probe samples.
     const backgroundOnly =
       state.activeNonBackground === 0 &&
+      !(state.locality.foregroundHoldMs > 0 && state.presenceHoldUntil > now) &&
       !eligibleWaiting.some(
         (waiter) =>
           waiter.resumeLeaseId !== undefined ||
@@ -1518,6 +1575,12 @@ export class ModelQueue {
     state.waiting.sort((a, b) => a.priority() - b.priority() || a.seq - b.seq);
     const limit = this.#limit(state.key, state.endpoint);
     const now = this.now();
+    if (
+      state.locality.foregroundHoldMs <= 0 ||
+      state.presenceHoldUntil <= now
+    ) {
+      state.presenceHoldUntil = 0;
+    }
     state.places.reconcile(limit.value, now);
     const gate = isByokManagedRange(limit.range)
       ? this.#gates.get(state.key)
@@ -1525,17 +1588,34 @@ export class ModelQueue {
     if (gate) {
       if (now < gate.cooldownUntil) {
         if (state.batchCohort) this.#abortBatchCohort(state, limit);
-        if (state.waiting.some((waiter) => !isWaiterAborted(waiter)))
-          this.#wakeAt(state, gate.cooldownUntil);
+        const hasWaiters = state.waiting.some(
+          (waiter) => !isWaiterAborted(waiter),
+        );
+        if (hasWaiters) {
+          this.#wakeAt(
+            state,
+            state.presenceHoldUntil > now
+              ? Math.min(gate.cooldownUntil, state.presenceHoldUntil)
+              : gate.cooldownUntil,
+          );
+        } else if (state.presenceHoldUntil > now) {
+          this.#wakeAt(state, state.presenceHoldUntil);
+        } else {
+          this.#wakeAt(state, Infinity);
+        }
         this.#notifyQueuePositions(state);
         this.#prune(state);
         return;
       }
       if (gate.halfOpenPending) {
-        this.#wakeAt(state, Infinity);
+        this.#wakeAt(
+          state,
+          state.presenceHoldUntil > now ? state.presenceHoldUntil : Infinity,
+        );
         if (state.batchCohort) this.#abortBatchCohort(state, limit);
         if (gate.halfOpenLeaseId !== undefined) {
           this.#notifyQueuePositions(state);
+          this.#requestYield(state, limit);
           this.#prune(state);
           return;
         }
@@ -1587,7 +1667,13 @@ export class ModelQueue {
     let wakeAt = state.places.nextExpiry;
     if (Number.isFinite(wakeAt)) {
       for (const waiter of state.waiting) {
-        const deadline = this.#waiterLocalityDeadlineAt(state, waiter);
+        let deadline = this.#waiterLocalityDeadlineAt(state, waiter);
+        if (
+          state.presenceHoldUntil > now &&
+          isBackgroundModelCall(waiter.kind)
+        ) {
+          deadline = Math.max(deadline, state.presenceHoldUntil);
+        }
         if (
           !isWaiterAborted(waiter) &&
           state.active < waiterCap(limit, waiter) &&
@@ -1596,6 +1682,9 @@ export class ModelQueue {
           wakeAt = Math.min(wakeAt, deadline);
         }
       }
+    }
+    if (state.presenceHoldUntil > now) {
+      wakeAt = Math.min(wakeAt, state.presenceHoldUntil);
     }
     this.#wakeAt(state, wakeAt);
     this.#requestYield(state, limit);
@@ -1641,6 +1730,13 @@ export class ModelQueue {
         return;
       }
     }
+    if (yieldAllBackground && state.presenceHoldUntil > this.now()) {
+      this.onInteractiveWait(
+        state.endpoint,
+        PRESENCE_BACKGROUND_YIELD_PRIORITY,
+        activeBackground,
+      );
+    }
   }
 
   #notifyQueuePositions(state: EndpointState): void {
@@ -1660,6 +1756,8 @@ export class ModelQueue {
       state.suspended === 0 &&
       state.waiting.length === 0 &&
       state.places.nextExpiry === Infinity &&
+      (state.locality.foregroundHoldMs <= 0 ||
+        state.presenceHoldUntil <= this.now()) &&
       this.#endpoints.get(state.key) === state
     ) {
       const limit = this.#limits.get(state.key);

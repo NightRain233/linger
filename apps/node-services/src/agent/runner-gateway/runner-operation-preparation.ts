@@ -19,6 +19,10 @@ import {
   type LocalRuntimeModelDefinition,
 } from "./local-computer-management.js";
 import { isServingConnection } from "./runner-connections.js";
+import {
+  CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+  resolveQueueEndpoint,
+} from "./model-queue.js";
 import type {
   ConnectedRunner,
   LocalContextRunIdentity,
@@ -41,7 +45,7 @@ export class RunnerOperationPreparation {
     private readonly context: RunnerGatewayContext,
     private readonly owners: Pick<
       RunnerGatewayControllers,
-      "connections" | "lifecycle" | "operations"
+      "connections" | "lifecycle" | "operations" | "queue"
     >,
   ) {}
 
@@ -259,6 +263,19 @@ export class RunnerOperationPreparation {
     });
     if (command.type !== "prepare" || command.target !== "provider") {
       throw new RunnerGatewayProtocolError("Invalid Provider prepare command");
+    }
+    if (options.coldPresence) {
+      this.owners
+        .queue()
+        .reserveForegroundPresence(
+          resolveQueueEndpoint(
+            target.runnerId,
+            runtime.type,
+            runtime.model,
+            this.runtimeModelsForComputer(target.runnerId),
+          ),
+          CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+        );
     }
     void this.owners
       .connections()

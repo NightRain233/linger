@@ -655,11 +655,8 @@ export class RunnerGateway
     const constrainedHardware =
       runtimeType === "pi" &&
       Boolean(connection.localModelsSnapshot?.available) &&
-      endpointLocality(
-        models,
-        connection.localModelsSnapshot,
-        model,
-      ).foregroundHoldMs > 0;
+      endpointLocality(models, connection.localModelsSnapshot, model)
+        .foregroundHoldMs > 0;
     return {
       concurrency: range.initial,
       constrainedHardware,

@@ -4,6 +4,7 @@ import { Occupancy } from "../../../src/agent/runner-gateway/adaptive-limit.js";
 import {
   CHAIN_NEXT_STEP_MS,
   CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+  CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
   endpointConcurrency,
   endpointLocality,
   INTERACTIVE_STALL_MS,
@@ -16,6 +17,7 @@ import { modelSignal } from "../../../src/agent/runner-gateway/runner-model-invo
 import { setAgentLogOptions } from "../../../src/agent/observability/agent-log.js";
 import {
   COMPACTION_PRIORITY,
+  INTERACTIVE_PRIORITY,
   modelCallPolicies,
   runPriorities,
   RunPriority,
@@ -796,6 +798,391 @@ describe("ModelQueue", () => {
         next.value!.release(done);
       },
     );
+  });
+
+  describe("foreground presence hold", () => {
+    const pi: ModelEndpoint = { computerId: "runner-local", runtimeType: "pi" };
+
+    it("holds a constrained endpoint for min(holdMs, foregroundHoldMs), blocks expired background waiters, admits chat, and wakes at expiry", async () => {
+      // Hold is capped by locality.foregroundHoldMs when holdMs is larger.
+      const cappedQueue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => 20_000,
+      );
+      const activeChat = await cappedQueue.acquire(pi, run("c0"), signal);
+      const staleBg = track(
+        cappedQueue.acquire(pi, call("memory", "stale"), signal),
+      );
+      // Wait past staleBg's own 20s locality deadline while chat is active.
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(staleBg.value).toBeUndefined();
+      // Reserve presence (60s requested, capped to 20s foregroundHoldMs) before chat releases.
+      cappedQueue.reserveForegroundPresence(
+        pi,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+      activeChat.release(done);
+      const freshBg = track(
+        cappedQueue.acquire(pi, call("agent_memory", "fresh"), signal),
+      );
+      await flush();
+      // Both stale (expired deadline) and fresh background calls stay blocked during the presence hold.
+      expect(staleBg.value).toBeUndefined();
+      expect(freshBg.value).toBeUndefined();
+
+      // Interactive chat admits immediately during the presence hold.
+      const chatDuringHold = track(cappedQueue.acquire(pi, run("c1"), signal));
+      await flush();
+      expect(chatDuringHold.value).toBeDefined();
+      chatDuringHold.value!.release(done);
+
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(staleBg.value).toBeUndefined();
+      expect(freshBg.value).toBeUndefined();
+
+      // At 20s (capped hold expiry), background wakes automatically (agent_memory before memory).
+      await vi.advanceTimersByTimeAsync(1);
+      expect(freshBg.value).toBeDefined();
+      expect(staleBg.value).toBeUndefined();
+      freshBg.value!.release(done);
+      await flush();
+      expect(staleBg.value).toBeDefined();
+      staleBg.value!.release(done);
+
+      // When foregroundHoldMs exceeds holdMs (default 10m vs 60s), hold lasts holdMs.
+      const normalQueue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      );
+      normalQueue.reserveForegroundPresence(
+        pi,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+      const queuedBg = track(normalQueue.acquire(pi, call("wiki"), signal));
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_PRESENCE_HOLD_MS - 1);
+      expect(queuedBg.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(queuedBg.value).toBeDefined();
+      queuedBg.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("yields active background calls at priority > INTERACTIVE_PRIORITY without preempting Runs and rechecks on empty waiting queue", async () => {
+      const asked = vi.fn();
+      const queue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        asked,
+        undefined,
+        () => true,
+        () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      );
+      const bg = await queue.acquire(pi, call("agent_memory"), signal);
+
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(asked).toHaveBeenCalledTimes(1);
+      expect(asked).toHaveBeenCalledWith(pi, INTERACTIVE_PRIORITY + 1, 1);
+
+      // recheckInteractiveWait re-triggers yield while presenceHoldUntil is active even with no waiters.
+      asked.mockClear();
+      queue.recheckInteractiveWait(pi);
+      expect(asked).toHaveBeenCalledTimes(1);
+      expect(asked).toHaveBeenCalledWith(pi, INTERACTIVE_PRIORITY + 1, 1);
+
+      bg.release({ outcome: "yielded" });
+      asked.mockClear();
+
+      // An active Run Operation (non-background) is never asked to yield for presence.
+      const activeRun = await queue.acquire(pi, task, signal);
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(asked).not.toHaveBeenCalled();
+      activeRun.release(done);
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("retains an idle endpoint's presence hold until expiry and then prunes cleanly with 0 timers", async () => {
+      const queue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      );
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      const lateBg = track(queue.acquire(pi, call("memory"), signal));
+      await flush();
+      expect(lateBg.value).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(lateBg.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lateBg.value).toBeDefined();
+      lateBg.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // A purely idle presence hold with no arrivals at all prunes at expiry.
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("is a complete no-op on unconstrained or cloud endpoints (foregroundHoldMs === 0)", async () => {
+      const asked = vi.fn();
+      const queue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        asked,
+        undefined,
+        () => true,
+        () => 0,
+      );
+      // Idle endpoint: allocates no timers or hold.
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(vi.getTimerCount()).toBe(0);
+      const bg1 = track(queue.acquire(pi, call("memory", "m1"), signal));
+      await flush();
+      expect(bg1.value).toBeDefined();
+
+      // Active background call: no yield requested, no hold set.
+      queue.reserveForegroundPresence(pi, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(asked).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      bg1.value!.release(done);
+
+      const bg2 = track(queue.acquire(pi, call("memory", "m2"), signal));
+      await flush();
+      expect(bg2.value).toBeDefined();
+      bg2.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("clears presenceHoldUntil on rejectWaiters and refreshEndpoint model/eligibility changes", async () => {
+      // 1. rejectWaiters clears an idle or busy endpoint's presence hold and timers.
+      const disconnectQueue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      );
+      disconnectQueue.reserveForegroundPresence(
+        pi,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+      expect(vi.getTimerCount()).toBe(1);
+      disconnectQueue.rejectWaiters(pi.computerId, new Error("offline"));
+      expect(vi.getTimerCount()).toBe(0);
+      const afterReconnect = track(
+        disconnectQueue.acquire(pi, call("memory"), signal),
+      );
+      await flush();
+      expect(afterReconnect.value).toBeDefined();
+      afterReconnect.value!.release(done);
+
+      // 2. refreshEndpoint clears presenceHoldUntil when endpoint becomes unconstrained.
+      let holdMs = CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS;
+      let modelIdentity = "model-a";
+      const refreshQueue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => ({ foregroundHoldMs: holdMs, modelIdentity }),
+      );
+      refreshQueue.reserveForegroundPresence(
+        pi,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+      const blocked = track(refreshQueue.acquire(pi, call("wiki"), signal));
+      await flush();
+      expect(blocked.value).toBeUndefined();
+      holdMs = 0;
+      refreshQueue.refreshEndpoint(pi);
+      await flush();
+      expect(blocked.value).toBeDefined();
+      blocked.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 3. refreshEndpoint clears presenceHoldUntil when the loaded model changes.
+      holdMs = CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS;
+      refreshQueue.reserveForegroundPresence(
+        pi,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+      const blockedByModel = track(
+        refreshQueue.acquire(pi, call("memory"), signal),
+      );
+      await flush();
+      expect(blockedByModel.value).toBeUndefined();
+      modelIdentity = "model-b";
+      refreshQueue.refreshEndpoint(pi);
+      await flush();
+      expect(blockedByModel.value).toBeDefined();
+      blockedByModel.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("yields an active background half-open probe on a constrained BYOK endpoint so foreground work proceeds", async () => {
+      const byok: ModelEndpoint = {
+        computerId: "runner-local",
+        runtimeType: "pi",
+        model: "localmodels-byok/local-qwen",
+      };
+      const asked = vi.fn();
+      const queue = new ModelQueue(
+        () => ({ ...fixed(1), fixed: true }),
+        Date.now,
+        asked,
+        undefined,
+        () => true,
+        () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      );
+      const seed = await queue.acquire(byok, run("seed"), signal);
+      queue.observe(byok, { type: "overload", reason: "rate_limit" });
+      seed.release({ outcome: "rate_limited" });
+
+      const bgProbe = track(queue.acquire(byok, call("memory"), signal));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(bgProbe.value).toBeDefined();
+
+      queue.reserveForegroundPresence(byok, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(asked).toHaveBeenCalledTimes(1);
+      expect(asked).toHaveBeenCalledWith(byok, INTERACTIVE_PRIORITY + 1, 1);
+
+      const foreground = track(queue.acquire(byok, run("chat"), signal));
+      await flush();
+      expect(foreground.value).toBeUndefined();
+
+      bgProbe.value!.release({ outcome: "yielded" });
+      await flush();
+      expect(foreground.value).toBeDefined();
+      foreground.value!.release({ outcome: "operation.completed" });
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("ignores non-finite holdMs values without leaking state or timers", async () => {
+      const queue = new ModelQueue(
+        () => ({ ...fixed(2), pinned: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS,
+      );
+      queue.reserveForegroundPresence(pi, Number.NaN);
+      expect(vi.getTimerCount()).toBe(0);
+      queue.reserveForegroundPresence(pi, Number.POSITIVE_INFINITY);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const bg = track(queue.acquire(pi, call("memory"), signal));
+      await flush();
+      expect(bg.value).toBeDefined();
+      bg.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("clears presenceHoldUntil when a shared byok lane switches to an unconstrained model", async () => {
+      const constrainedByok: ModelEndpoint = {
+        computerId: "runner-local",
+        runtimeType: "pi",
+        model: "localmodels-byok/constrained",
+      };
+      const unconstrainedByok: ModelEndpoint = {
+        computerId: "runner-local",
+        runtimeType: "pi",
+        model: "localmodels-byok/cloud",
+      };
+      const queue = new ModelQueue(
+        () => ({ ...fixed(2), fixed: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        (endpoint) =>
+          endpoint.model === constrainedByok.model
+            ? CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS
+            : 0,
+      );
+
+      queue.reserveForegroundPresence(
+        constrainedByok,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+      expect(vi.getTimerCount()).toBe(1);
+
+      const chat = await queue.acquire(unconstrainedByok, run(), signal);
+      chat.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const bg = track(
+        queue.acquire(unconstrainedByok, call("memory"), signal),
+      );
+      await flush();
+      expect(bg.value).toBeDefined();
+      bg.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Switching back on an idle shared lane sets the hold cleanly for the constrained model.
+      queue.reserveForegroundPresence(
+        constrainedByok,
+        CONSTRAINED_LOCAL_PRESENCE_HOLD_MS,
+      );
+      expect(vi.getTimerCount()).toBe(1);
+      const blocked = track(
+        queue.acquire(constrainedByok, call("memory"), signal),
+      );
+      await flush();
+      expect(blocked.value).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(blocked.value).toBeDefined();
+      blocked.value!.release(done);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("cancels the one-shot wake timer when refreshEndpoint clears a presence hold during cooldown", async () => {
+      const byok: ModelEndpoint = {
+        computerId: "runner-local",
+        runtimeType: "pi",
+        model: "localmodels-byok/local-qwen",
+      };
+      let holdMs = CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS;
+      const queue = new ModelQueue(
+        () => ({ ...fixed(1), fixed: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        () => holdMs,
+      );
+      const seed = await queue.acquire(byok, run("seed"), signal);
+      queue.observe(byok, { type: "overload", reason: "rate_limit" });
+      seed.release({ outcome: "rate_limited" });
+      expect(vi.getTimerCount()).toBe(0);
+
+      queue.reserveForegroundPresence(byok, CONSTRAINED_LOCAL_PRESENCE_HOLD_MS);
+      expect(vi.getTimerCount()).toBe(1);
+
+      holdMs = 0;
+      queue.refreshEndpoint(byok);
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 
   it("starts queued units by priority, then arrival, one at a time on a gateway endpoint", async () => {
