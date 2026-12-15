@@ -115,8 +115,18 @@ const windowsBashHostEnvironmentGuide = "Windows environment: prefer `python` or
 // and removed by assembleResolvedInstructions so the model never sees it.
 const StaticPrefixEndMarker = "<!-- LINGER_STATIC_PREFIX_END -->"
 
+// StaticPrefixSharedSlotMarker is the optional internal slot emitted inside the
+// static prefix between shared cross-role instructions and role-specific static
+// instructions by node-services. Daemon static guides and pinned minimal skills
+// fill this slot so Meta and AlterEgo contexts share one maximal byte prefix.
+// It is always stripped before reaching the model.
+const StaticPrefixSharedSlotMarker = "<!-- LINGER_SHARED_STATIC_PREFIX_SLOT -->"
+
 // PiDaemonStaticGuides returns the trusted Daemon static guides added before
 // StaticPrefixEndMarker for managed Pi Runs, keeping warm-up aligned byte for byte.
+// serviceCommand is retained for signature compatibility and ignored because
+// bound service launch instructions are dynamic tail content placed after
+// StaticPrefixEndMarker.
 func PiDaemonStaticGuides(serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool) []string {
 	return daemonStaticGuidesFor("trusted", "pi", runtime.GOOS, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash)
 }
@@ -125,10 +135,10 @@ func daemonStaticGuidesFor(hostAccess, runtimeType, goos string, serviceCommand 
 	return daemonStaticGuidesForOptions(hostAccess, runtimeType, goos, serviceCommand, toolGuide, hostEnvironmentGuide, apiLink, modelGateway, teamHubCLI, windowsGitBash, "")
 }
 
-func daemonStaticGuidesForOptions(hostAccess, runtimeType, goos string, serviceCommand []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool, codexDirectGuide string) []string {
+func daemonStaticGuidesForOptions(hostAccess, runtimeType, goos string, _ []string, toolGuide, hostEnvironmentGuide string, apiLink, modelGateway, teamHubCLI, windowsGitBash bool, codexDirectGuide string) []string {
 	var guides []string
 	if hostAccess == "trusted" {
-		guides = append(guides, trustedHostServiceInstructions, boundServiceInstructions(serviceCommand))
+		guides = append(guides, trustedHostServiceInstructions)
 	}
 	if toolGuide != "" {
 		guides = append(guides, toolGuide)
@@ -152,15 +162,49 @@ func daemonStaticGuidesForOptions(hostAccess, runtimeType, goos string, serviceC
 	return guides
 }
 
-// AssembleWarmupSystemPrompt combines a static system-prompt prefix from
-// Agent Service with the Daemon's static guides and terminates them with
-// StaticPrefixEndMarker so PolyStrata pins the exact byte prefix of real Runs.
-func AssembleWarmupSystemPrompt(staticPart string, daemonStaticGuides []string) string {
-	staticSection := joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
+// daemonDynamicGuidesFor returns launch-dependent Daemon guides placed right
+// after StaticPrefixEndMarker so changes to the bound executable or config path
+// never invalidate the pinned static prefix.
+func daemonDynamicGuidesFor(hostAccess string, serviceCommand []string) []string {
+	if hostAccess != "trusted" {
+		return nil
+	}
+	return []string{boundServiceInstructions(serviceCommand)}
+}
+
+// AssembleWarmupSystemPromptWithSkills combines a static system-prompt prefix
+// from Agent Service with the Daemon's static guides and optional pinned
+// minimal skill block, terminating them with StaticPrefixEndMarker so
+// PolyStrata pins the exact byte prefix of real Runs. When staticPart contains
+// StaticPrefixSharedSlotMarker, the guides and skillBlock fill that shared slot
+// ahead of role-specific static text and the slot marker is stripped.
+func AssembleWarmupSystemPromptWithSkills(staticPart string, daemonStaticGuides []string, skillBlock string) string {
+	var staticSection string
+	if beforeSlot, afterSlot, hasSlot := strings.Cut(staticPart, StaticPrefixSharedSlotMarker); hasSlot {
+		afterSlot = strings.ReplaceAll(afterSlot, StaticPrefixSharedSlotMarker, "")
+		slotParts := make([]string, 0, len(daemonStaticGuides)+1)
+		slotParts = append(slotParts, daemonStaticGuides...)
+		slotParts = append(slotParts, skillBlock)
+		slotContent := joinNonEmptySections(slotParts...)
+		staticSection = joinNonEmptySections(beforeSlot, slotContent, afterSlot)
+	} else {
+		parts := make([]string, 0, 1+len(daemonStaticGuides)+1)
+		parts = append(parts, staticPart)
+		parts = append(parts, daemonStaticGuides...)
+		parts = append(parts, skillBlock)
+		staticSection = joinNonEmptySections(parts...)
+	}
 	if staticSection == "" {
 		return ""
 	}
 	return staticSection + "\n\n" + StaticPrefixEndMarker
+}
+
+// AssembleWarmupSystemPrompt combines a static system-prompt prefix from
+// Agent Service with the Daemon's static guides and terminates them with
+// StaticPrefixEndMarker so PolyStrata pins the exact byte prefix of real Runs.
+func AssembleWarmupSystemPrompt(staticPart string, daemonStaticGuides []string) string {
+	return AssembleWarmupSystemPromptWithSkills(staticPart, daemonStaticGuides, "")
 }
 
 func shellToolGuide(runtimeType, goos string, teamHubCLI, windowsGitBash bool) string {
@@ -334,10 +378,12 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		r.windowsGitBashEnabled(),
 		r.CodexDirectGuide,
 	)
-	resolvedBase, resolvedDeveloper, systemPrompt, baseHadMarker, devHadMarker, staticPrefixBytes := assembleResolvedInstructions(
+	daemonDynamicGuides := daemonDynamicGuidesFor(command.HostAccess, r.ServiceCommand)
+	resolvedBase, resolvedDeveloper, systemPrompt, baseHadMarker, devHadMarker, staticPrefixBytes, skillsInsertBytes := assembleResolvedInstructions(
 		baseInstructions,
 		developerInstructions,
 		daemonStaticGuides,
+		daemonDynamicGuides,
 	)
 	contextWindow := installation.ContextWindows[request.Runtime.Model]
 	if command.RuntimeType == "pi" && contextWindow <= 0 {
@@ -365,6 +411,8 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		ResumeSessionID:   resumeSessionID, Environment: cloneEnvironment(installation.Environment),
 		ThreadName: request.SessionOptions.ThreadName, SystemPrompt: systemPrompt,
 		StaticPrefixBytes:     staticPrefixBytes,
+		SkillsInsertBytes:     skillsInsertBytes,
+		HasSkillsInsertOffset: baseHadMarker || devHadMarker,
 		BaseInstructions:      request.SessionOptions.BaseInstructions,
 		DeveloperInstructions: request.SessionOptions.DeveloperInstructions,
 		MCPRelays:             append(json.RawMessage(nil), request.RunResources.MCPServers...),
@@ -372,10 +420,10 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		WithoutNativeWebTools: installation.ModelGateway,
 		TenantID:              command.TenantID, OwnerActorID: binding.OwnerActorID, AgentID: command.AgentID,
 	}
-	if baseHadMarker {
+	if baseHadMarker || strings.Contains(baseInstructions, StaticPrefixSharedSlotMarker) {
 		spec.BaseInstructions = &resolvedBase
 	}
-	if devHadMarker || (!baseHadMarker && len(daemonStaticGuides) > 0) {
+	if devHadMarker || (!baseHadMarker && (len(daemonStaticGuides) > 0 || len(daemonDynamicGuides) > 0)) || strings.Contains(developerInstructions, StaticPrefixSharedSlotMarker) {
 		spec.DeveloperInstructions = &resolvedDeveloper
 	}
 	// Strip any untrusted LINGER_CLI_NODE_PATH before binding the locally
@@ -650,29 +698,61 @@ func joinNonEmptySections(parts ...string) string {
 	return strings.Join(nonEmpty, "\n\n")
 }
 
+func assembleStaticSection(staticPart string, daemonStaticGuides []string) (staticSection string, skillsInsertBytes int) {
+	if beforeSlot, afterSlot, hasSlot := strings.Cut(staticPart, StaticPrefixSharedSlotMarker); hasSlot {
+		afterSlot = strings.ReplaceAll(afterSlot, StaticPrefixSharedSlotMarker, "")
+		beforeParts := make([]string, 0, 1+len(daemonStaticGuides))
+		beforeParts = append(beforeParts, beforeSlot)
+		beforeParts = append(beforeParts, daemonStaticGuides...)
+		prefixBeforeGuides := joinNonEmptySections(beforeParts...)
+		staticSection = joinNonEmptySections(prefixBeforeGuides, afterSlot)
+		return staticSection, len(prefixBeforeGuides)
+	}
+	parts := make([]string, 0, 1+len(daemonStaticGuides))
+	parts = append(parts, staticPart)
+	parts = append(parts, daemonStaticGuides...)
+	staticSection = joinNonEmptySections(parts...)
+	return staticSection, len(staticSection)
+}
+
 // assembleResolvedInstructions replaces StaticPrefixEndMarker (in either
-// developer or base instructions) with static Daemon guides and places
-// per-Agent BaseInstructions before the dynamic tail when the slot is in
-// developer instructions. It returns the exact byte length of the static
-// prefix inside systemPrompt when a marker was present, or 0 otherwise.
-// Legacy inputs without the marker keep BaseInstructions first and append
-// guides at the end.
-func assembleResolvedInstructions(base, developer string, daemonStaticGuides []string) (string, string, string, bool, bool, int) {
+// developer or base instructions) with static Daemon guides before the boundary
+// and dynamic Daemon guides right after it, placing per-Agent BaseInstructions
+// in the dynamic tail when the slot is in developer instructions. When the
+// static portion contains StaticPrefixSharedSlotMarker, static Daemon guides
+// fill that shared slot ahead of role-specific static text and
+// skillsInsertBytes records the exact byte offset immediately after those
+// guides. It returns the exact byte length of the static prefix and skill
+// insertion offset inside systemPrompt when a marker was present, or (0, 0)
+// otherwise. Legacy inputs without the marker keep BaseInstructions first and
+// append guides at the end.
+func assembleResolvedInstructions(base, developer string, daemonStaticGuides, daemonDynamicGuides []string) (resolvedBase, resolvedDeveloper, systemPrompt string, baseHadMarker, devHadMarker bool, staticPrefixBytes, skillsInsertBytes int) {
+	dynamicGuides := joinNonEmptySections(daemonDynamicGuides...)
 	if staticPart, dynamicPart, hasMarker := strings.Cut(developer, StaticPrefixEndMarker); hasMarker {
-		staticSection := joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
-		resolvedDeveloper := joinNonEmptySections(staticSection, dynamicPart)
-		systemPrompt := joinNonEmptySections(staticSection, base, dynamicPart)
-		return base, resolvedDeveloper, systemPrompt, false, true, len(staticSection)
+		staticSection, insertBytes := assembleStaticSection(staticPart, daemonStaticGuides)
+		dynamicPart = strings.ReplaceAll(dynamicPart, StaticPrefixSharedSlotMarker, "")
+		cleanBase := strings.ReplaceAll(base, StaticPrefixSharedSlotMarker, "")
+		resolvedDeveloper = joinNonEmptySections(staticSection, dynamicGuides, dynamicPart)
+		systemPrompt = joinNonEmptySections(staticSection, dynamicGuides, cleanBase, dynamicPart)
+		return cleanBase, resolvedDeveloper, systemPrompt, false, true, len(staticSection), insertBytes
 	}
 	if staticPart, dynamicPart, hasMarker := strings.Cut(base, StaticPrefixEndMarker); hasMarker {
-		staticSection := joinNonEmptySections(append([]string{staticPart}, daemonStaticGuides...)...)
-		resolvedBase := joinNonEmptySections(staticSection, dynamicPart)
-		systemPrompt := joinNonEmptySections(resolvedBase, developer)
-		return resolvedBase, developer, systemPrompt, true, false, len(staticSection)
+		staticSection, insertBytes := assembleStaticSection(staticPart, daemonStaticGuides)
+		dynamicPart = strings.ReplaceAll(dynamicPart, StaticPrefixSharedSlotMarker, "")
+		cleanDev := strings.ReplaceAll(developer, StaticPrefixSharedSlotMarker, "")
+		resolvedBase = joinNonEmptySections(staticSection, dynamicGuides, dynamicPart)
+		systemPrompt = joinNonEmptySections(resolvedBase, cleanDev)
+		return resolvedBase, cleanDev, systemPrompt, true, false, len(staticSection), insertBytes
 	}
-	resolvedDeveloper := joinNonEmptySections(append([]string{developer}, daemonStaticGuides...)...)
-	systemPrompt := joinNonEmptySections(base, resolvedDeveloper)
-	return base, resolvedDeveloper, systemPrompt, false, false, 0
+	cleanBase := strings.ReplaceAll(base, StaticPrefixSharedSlotMarker, "")
+	cleanDev := strings.ReplaceAll(developer, StaticPrefixSharedSlotMarker, "")
+	allGuides := make([]string, 0, 1+len(daemonStaticGuides)+len(daemonDynamicGuides))
+	allGuides = append(allGuides, cleanDev)
+	allGuides = append(allGuides, daemonStaticGuides...)
+	allGuides = append(allGuides, daemonDynamicGuides...)
+	resolvedDeveloper = joinNonEmptySections(allGuides...)
+	systemPrompt = joinNonEmptySections(cleanBase, resolvedDeveloper)
+	return cleanBase, resolvedDeveloper, systemPrompt, false, false, 0, 0
 }
 
 const trustedHostServiceInstructions = "When the user asks for a local server or other process that must remain available after this turn, start it through the Computer daemon with `linger-computer daemon service start <name> -- <command> [args...]`. Do not use shell backgrounding or nohup for a persistent service because command-process containment will stop it. Use `linger-computer daemon service stop <name>` before replacing it, and verify the final localhost URL after the managed start returns."

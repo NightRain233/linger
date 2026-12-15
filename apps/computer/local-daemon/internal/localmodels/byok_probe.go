@@ -38,14 +38,14 @@ const (
 	byokPropsProbeTimeout       = 2 * time.Second
 	byokStartupMetadataTimeout  = 5 * time.Second
 	byokPolyStrataStatusTimeout = 1500 * time.Millisecond
-	maxByokURLBytes            = 2048
-	maxByokURLPathBytes        = 256
-	maxByokAPIKeyBytes         = 4096
-	maxByokProbeBytes          = 8 << 20
-	maxByokErrorBytes          = 64 << 10
-	maxByokListedModels        = 1000
-	byokAnthropicAPIVersion    = "2023-06-01"
-	byokUserAgent              = "linger-computer-daemon"
+	maxByokURLBytes             = 2048
+	maxByokURLPathBytes         = 256
+	maxByokAPIKeyBytes          = 4096
+	maxByokProbeBytes           = 8 << 20
+	maxByokErrorBytes           = 64 << 10
+	maxByokListedModels         = 1000
+	byokAnthropicAPIVersion     = "2023-06-01"
+	byokUserAgent               = "linger-computer-daemon"
 
 	// Pi thinking-control modes detected from llama.cpp-compatible /props
 	// chat_template metadata for OpenAI-compatible Chat Completions endpoints.
@@ -308,19 +308,28 @@ type polyStrataStatusInfo struct {
 	HasStructuredOutput bool
 	ConstrainedDecoding *bool
 	StreamBuffered      *bool
+	ThinkingControl     string
 }
 
-func (s polyStrataStatusInfo) disablesNativeJSONSchema() bool {
+func (s polyStrataStatusInfo) nativeJSONSchemaSupport() string {
 	if !s.HasStructuredOutput {
-		return false
-	}
-	if s.StreamBuffered != nil && *s.StreamBuffered {
-		return true
+		return ""
 	}
 	if s.ConstrainedDecoding != nil && !*s.ConstrainedDecoding {
-		return true
+		return piNativeJSONSchemaUnsupported
 	}
-	return false
+	if s.ConstrainedDecoding != nil && *s.ConstrainedDecoding {
+		if s.StreamBuffered != nil && !*s.StreamBuffered {
+			return piNativeJSONSchemaSupportedStreaming
+		}
+		if s.StreamBuffered != nil && *s.StreamBuffered {
+			return piNativeJSONSchemaSupportedBuffered
+		}
+	}
+	if s.StreamBuffered != nil && *s.StreamBuffered {
+		return piNativeJSONSchemaUnsupported
+	}
+	return ""
 }
 
 // fetchPolyStrataStatus performs a short, fail-open GET against a private
@@ -387,7 +396,13 @@ func fetchPolyStrataStatus(ctx context.Context, client *http.Client, baseURL, ap
 			info.StreamBuffered = &sb
 		}
 	}
-	if info.Engine == "" && info.ServingSlots == 0 && !info.HasStructuredOutput {
+	if rawTC, ok := doc["thinking_control"].(string); ok {
+		info.ThinkingControl = normalizePiThinkingControl(rawTC)
+	}
+	if info.ThinkingControl == "" && info.Engine == "polystrata" {
+		info.ThinkingControl = piThinkingControlReasoningEffortNone
+	}
+	if info.Engine == "" && info.ServingSlots == 0 && !info.HasStructuredOutput && info.ThinkingControl == "" {
 		return polyStrataStatusInfo{}, false
 	}
 	return info, true
@@ -1351,13 +1366,18 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 					if wantSlots && statusInfo.ServingSlots > 0 {
 						probedSlots = statusInfo.ServingSlots
 					}
-					if endpoint.Protocol == "openai-chat" && statusInfo.disablesNativeJSONSchema() {
-						nativeJSONSchema = piNativeJSONSchemaUnsupported
+					if endpoint.Protocol == "openai-chat" {
+						if detected := statusInfo.nativeJSONSchemaSupport(); detected != "" {
+							nativeJSONSchema = detected
+						}
+					}
+					if wantThinking && statusInfo.ThinkingControl != "" {
+						thinkingControl = statusInfo.ThinkingControl
 					}
 				}
 			}
 		}
-		if endpoint.Private && ((wantSlots && probedSlots == 0) || wantThinking) {
+		if endpoint.Private && ((wantSlots && probedSlots == 0) || (wantThinking && thinkingControl == "")) {
 			propsBudget := byokLlamaPropsTimeout
 			if deadline, ok := ctx.Deadline(); ok {
 				remaining := time.Until(deadline)
@@ -1373,14 +1393,14 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 					if wantSlots && probedSlots == 0 {
 						probedSlots = extractLlamaPropsSlots(doc, maxByokConcurrency)
 					}
-					if wantThinking {
+					if wantThinking && thinkingControl == "" {
 						if detected := classifyLlamaPropsThinkingControl(doc); detected != "" {
 							thinkingControl = detected
 						} else {
 							thinkingControl = piThinkingControlNone
 						}
 					}
-				} else if wantThinking && definitiveNonLlama {
+				} else if wantThinking && thinkingControl == "" && definitiveNonLlama {
 					thinkingControl = piThinkingControlNone
 				}
 			}

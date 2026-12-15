@@ -1,4 +1,5 @@
 import { defineFeature, type FeatureDeclaration } from "../contracts.js";
+import { CONTEXT_INSTRUCTIONS_FEATURE_ID } from "../context-instructions/feature.js";
 import { TOOL_APPROVAL_FEATURE_ID } from "../tool-approval/feature.js";
 import {
   EMOJI_REACTION_INSTRUCTIONS,
@@ -19,10 +20,14 @@ export const createEmojiReactionFeature = (): FeatureDeclaration =>
     id: EMOJI_REACTION_FEATURE_ID,
     match: { contextKinds: ["meta", "alter_ego"] },
     context: {
-      // Follows the tool approval protocol, which closes the Context's own
-      // instructions.
+      // Shared static guidance placed after tool approval and before
+      // role-specific Context instructions so Meta and AlterEgo share one
+      // leading static prefix.
       ports: {
-        contributeContextInstructions: { after: [TOOL_APPROVAL_FEATURE_ID] },
+        contributeContextInstructions: {
+          after: [TOOL_APPROVAL_FEATURE_ID],
+          before: [CONTEXT_INSTRUCTIONS_FEATURE_ID],
+        },
       },
       create: () => ({
         contributeContextInstructions: (_view, facts) => {

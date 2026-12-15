@@ -2862,4 +2862,51 @@ describe("unfence and local endpoint retry delay", () => {
     });
     expect(rateLimitedLocal.invokeModel).toHaveBeenCalledTimes(3);
   });
+
+  it("attaches rawOutput on invalid_output ModelCallError only when unfence modified the raw text", async () => {
+    const wrappedXml =
+      'Checking now.\n<tool_call>{"name":"recall_memory","arguments":{"query":"roadmap"}}</tool_call>';
+    const rawUnchanged = "Plain non-json prose";
+    const { modelCall } = setup({
+      placements: [alice],
+      outcomes: [completed(wrappedXml), completed(rawUnchanged)],
+    });
+
+    let firstError: unknown;
+    try {
+      await modelCall.call({
+        kind: "voice_live",
+        key: "raw-output-unfence-diff",
+        owner: { tenantId: "tenant_1", ownerActorId: "alice" },
+        schemaName: "answer_schema",
+        outputSchema: schema,
+        input: "Return answer",
+      });
+    } catch (error) {
+      firstError = error;
+    }
+    expect(firstError).toBeInstanceOf(ModelCallError);
+    expect(firstError).toMatchObject({
+      kind: "invalid_output",
+      output: '{"name":"recall_memory","arguments":{"query":"roadmap"}}',
+      rawOutput: wrappedXml,
+    });
+
+    let secondError: unknown;
+    try {
+      await modelCall.call({
+        kind: "voice_live",
+        key: "raw-output-unchanged",
+        owner: { tenantId: "tenant_1", ownerActorId: "alice" },
+        schemaName: "answer_schema",
+        outputSchema: schema,
+        input: "Return answer",
+      });
+    } catch (error) {
+      secondError = error;
+    }
+    expect(secondError).toBeInstanceOf(ModelCallError);
+    expect((secondError as ModelCallError).output).toBe(rawUnchanged);
+    expect((secondError as ModelCallError).rawOutput).toBeUndefined();
+  });
 });

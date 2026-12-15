@@ -378,22 +378,32 @@
   streaming/multi-turn `SessionKey` calls),
   Pi (`--model`, keeping `--system-prompt` purely static, injecting
   `response_format: json_schema` via `before_provider_request` for managed local
-  `llama.cpp` models and probed `openai-chat` BYOK endpoints that enforce it
-  — restricting streaming `stream_deltas: true` BYOK calls to endpoints verified
-  as `supported_streaming` so buffered servers keep low-TTFT token streaming,
-  promoting `reasoning_effort: "none"` to `"low"` on streaming `stream_deltas: true`
+  `llama.cpp` models, managed local `PolyStrata` deployments whose cached
+  `/v1/status` advertises `structured_output.constrained_decoding: true`
+  (requiring `stream_buffered: false` when `stream_deltas: true`, failing closed
+  when omitted or unprobed), and probed `openai-chat` BYOK endpoints (including
+  private `PolyStrata` endpoints synced bidirectionally from `/v1/status`) that
+  enforce it — restricting streaming `stream_deltas: true` calls to endpoints
+  verified as non-buffered (`supported_streaming` or `stream_buffered: false`)
+  so buffered servers keep low-TTFT token streaming, promoting
+  `reasoning_effort: "none"` to `"low"` on streaming `stream_deltas: true`
   `openai-chat` BYOK endpoints verified as `reasoning_effort_none` so compact
-  reasoning stays out of visible content and preserves silent tool-chaining rules,
-  and disabling thinking (`"none"`) on non-streaming `structured` calls where
-  native `json_schema` is active against probed llama.cpp thinking endpoints
-  (`reasoning_effort_none` or `qwen_chat_template`, gated on `"off"` being
-  permitted in `Efforts` for managed local models) while leaving cloud BYOK
-  endpoints untouched, and falling back once to prompt-level schema instructions
-  (`PiNativeJSONSchema: false`) if a non-streaming native `json_schema` call
-  fails —
-  keeping prompt-level schema instructions for `PolyStrata` and non-schema or
-  streaming-buffered BYOK calls, and resident `PiModelSessions` reuse over
-  `pi --mode rpc --no-session --no-tools` for streaming/multi-turn `SessionKey`-scoped calls), and
+  reasoning stays out of visible content and preserves silent tool-chaining
+  rules, disabling thinking (`"none"`) on non-streaming `structured` calls where
+  native `json_schema` is active against probed llama.cpp or `PolyStrata`
+  thinking endpoints (`reasoning_effort_none` or `qwen_chat_template`, gated on
+  `"off"`/`"none"` being permitted in `Efforts` for managed local models;
+  `PolyStrata` specs derive `ThinkingControl` from `/v1/status` with a
+  `reasoning_effort_none` fallback rather than probing `/props`) while leaving
+  cloud BYOK endpoints untouched, and falling back once to stateless
+  prompt-level schema instructions (`PiNativeJSONSchema: false`, cleared
+  `SessionKey`) if a non-streaming call or a Turn-1 (`ExpectedSessionInstanceID == ""`)
+  streaming call fails before emitting any delta (never retrying after a delta
+  is emitted or on delta turns bound to an existing resident session) —
+  keeping prompt-level schema instructions for unprobed/non-constrained
+  `PolyStrata`, `mlx`, non-schema, and streaming-buffered calls, and resident
+  `PiModelSessions` reuse over `pi --mode rpc --no-session --no-tools` for
+  streaming/multi-turn `SessionKey`-scoped calls), and
   Antigravity (isolated headless `agy`
   `--input-format text|stream-json --output-format stream-json` with native
   `--json-schema`, `--gemini_dir`, a `PreToolUse` hook denying all tools except

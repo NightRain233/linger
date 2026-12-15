@@ -285,6 +285,7 @@ export class RunnerGateway
                   this.#connections.localComputerHasWindowsGitBash(computerId),
               },
             ),
+            sharedPrefixSlot: prefixOptions?.sharedPrefixSlot ?? false,
           }),
       });
     }

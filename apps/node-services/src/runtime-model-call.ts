@@ -299,6 +299,9 @@ export class ModelCallError extends Error {
   /** The model's text when it did not match the schema, for a correction,
    * or what it streamed before it timed out or passed its output cap. */
   readonly output?: string;
+  /** Unprocessed raw model text before `unfence()` extraction when it differs
+   * from `output` on `invalid_output` rejections. */
+  readonly rawOutput?: string;
   /** The model identifier reported by the Runtime when output was produced. */
   readonly model?: string;
   /** Whether the Runtime kept resident session state for this attempt. */
@@ -319,6 +322,7 @@ export class ModelCallError extends Error {
     message: string,
     options?: ErrorOptions & {
       readonly output?: string;
+      readonly rawOutput?: string;
       readonly model?: string;
       readonly statefulSession?: boolean;
       readonly sessionInstanceId?: string;
@@ -329,6 +333,7 @@ export class ModelCallError extends Error {
   ) {
     super(message, options);
     this.output = options?.output;
+    this.rawOutput = options?.rawOutput;
     this.model = options?.model;
     this.statefulSession = options?.statefulSession;
     this.sessionInstanceId = options?.sessionInstanceId;
@@ -1388,6 +1393,7 @@ async function executeCall(
           `Model output for ${call.schemaName} was rejected: ${problem}`,
           {
             output: answer,
+            ...(text !== answer ? { rawOutput: text } : {}),
             model,
             statefulSession,
             ...(sessionInstanceId ? { sessionInstanceId } : {}),

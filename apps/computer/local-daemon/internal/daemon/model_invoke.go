@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -228,9 +229,10 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 	timeout := time.Duration(request.TimeoutMS) * time.Millisecond
 	invokeCtx, cancelInvoke := context.WithTimeout(ctx, provider.ModelInvokeTimeout(timeout))
 	var (
-		finished    atomic.Bool
-		deltaMu     sync.Mutex
-		deltaClosed bool
+		finished     atomic.Bool
+		emittedDelta atomic.Bool
+		deltaMu      sync.Mutex
+		deltaClosed  bool
 	)
 	defer func() {
 		finished.Store(true)
@@ -267,6 +269,7 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 				}
 				chunk = chunk[len(part):]
 				n := seq.Add(1) - 1
+				emittedDelta.Store(true)
 				if err := d.sendModelInvokeDelta(invokeCtx, stream, command, entry.id, n, part); err != nil {
 					return
 				}
@@ -287,7 +290,8 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 	result := d.networkUnavailableModelInvoke(ctx, entry.id, command.RuntimeType, model, d.modelInvoker.Invoke(ctx, invokeReq))
 	if piNativeJSONSchema &&
 		request.Mode == provider.ModelInvokeStructured &&
-		!request.StreamDeltas &&
+		strings.TrimSpace(request.ExpectedSessionInstanceID) == "" &&
+		(!request.StreamDeltas || !emittedDelta.Load()) &&
 		result.Outcome == provider.ModelInvokeFailed &&
 		!result.SessionMismatch &&
 		ctx.Err() == nil &&
@@ -295,8 +299,25 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		// Some OpenAI-compatible proxies/servers reject complex or long
 		// response_format json_schema calls with HTTP 502 while handling the
 		// exact same prompt cleanly under prompt-level schema instructions.
+		// Streaming structured calls also fall back while zero deltas have
+		// reached the caller; once any delta is emitted, retrying is forbidden
+		// to prevent duplicating streamed speech. Delta turns bound to an
+		// existing resident session (ExpectedSessionInstanceID != "") skip
+		// fallback so the caller re-seeds cleanly, and fallback runs stateless
+		// (empty SessionKey) so it never retains a non-native resident Pi
+		// session whose signature would mismatch Turn 2.
 		fallbackReq := invokeReq
 		fallbackReq.PiNativeJSONSchema = false
+		fallbackReq.SessionKey = ""
+		fallbackReq.ExpectedSessionInstanceID = ""
+		fallbackReq.ReasoningEffort = d.resolveModelInvokeThinkingLevel(
+			command.RuntimeType,
+			model,
+			request.Mode,
+			request.ReasoningEffort,
+			request.StreamDeltas,
+			false,
+		)
 		if deadline, ok := invokeCtx.Deadline(); ok {
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
@@ -307,6 +328,7 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		slog.Warn("runner.model.invoke.native_schema_fallback",
 			"invoke_id", entry.id,
 			"model", model,
+			"stream_deltas", request.StreamDeltas,
 			"reason", result.Reason,
 		)
 		result = d.networkUnavailableModelInvoke(ctx, entry.id, command.RuntimeType, model, d.modelInvoker.Invoke(ctx, fallbackReq))

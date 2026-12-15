@@ -92,6 +92,16 @@ type OperationSpec struct {
 	// immediately before StaticPrefixEndMarker was stripped; zero when no
 	// marker was present or the static prefix was empty.
 	StaticPrefixBytes int
+	// SkillsInsertBytes is the byte offset inside the static prefix where a
+	// pinned minimal <skills> block should be inserted. When
+	// StaticPrefixSharedSlotMarker was present it points immediately after the
+	// static Daemon guides (ahead of role-specific static text); otherwise it
+	// equals StaticPrefixBytes.
+	SkillsInsertBytes int
+	// HasSkillsInsertOffset reports that SkillsInsertBytes was explicitly
+	// computed from a static prefix boundary (including byte offset 0 when
+	// StaticPrefixSharedSlotMarker starts the prompt with no static guides).
+	HasSkillsInsertOffset bool
 	// SkillsIndexed reports that SystemPrompt already embeds the minimal Pi
 	// skill index so the native Pi adapter must not append a duplicate block.
 	SkillsIndexed         bool

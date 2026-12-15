@@ -2029,6 +2029,12 @@ func TestProbeByokUpstreamPolyStrataStatus(t *testing.T) {
 	if creds.NativeJSONSchema != piNativeJSONSchemaUnsupported {
 		t.Fatalf("NativeJSONSchema = %q, want %q", creds.NativeJSONSchema, piNativeJSONSchemaUnsupported)
 	}
+	if creds.ThinkingControl != piThinkingControlReasoningEffortNone {
+		t.Fatalf("ThinkingControl = %q, want %q", creds.ThinkingControl, piThinkingControlReasoningEffortNone)
+	}
+	if propsHits.Load() != 0 {
+		t.Fatalf("expected zero /props probes when PolyStrata /v1/status supplies slots and thinking control, got %d", propsHits.Load())
+	}
 	if schemaHits.Load() != 0 {
 		t.Fatalf("expected zero native json_schema chat probes when /v1/status reports stream_buffered=true, got %d", schemaHits.Load())
 	}
@@ -2036,8 +2042,59 @@ func TestProbeByokUpstreamPolyStrataStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := LoadByokCredentials(stateDir)
-	if err != nil || loaded == nil || loaded.Engine != "polystrata" || loaded.ProbedSlots != 8 || loaded.NativeJSONSchema != piNativeJSONSchemaUnsupported {
+	if err != nil || loaded == nil || loaded.Engine != "polystrata" || loaded.ProbedSlots != 8 || loaded.NativeJSONSchema != piNativeJSONSchemaUnsupported || loaded.ThinkingControl != piThinkingControlReasoningEffortNone {
 		t.Fatalf("reloaded creds = %+v, %v", loaded, err)
+	}
+
+	// 1b. Upgraded PolyStrata with XGrammar streaming skips both /props and dummy chat schema probe.
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 4, "requested": 4},
+		"structured_output": {
+			"formats": ["json_object", "json_schema"],
+			"method": "xgrammar",
+			"constrained_decoding": true,
+			"stream_buffered": false
+		}
+	}`)
+	upgradedCreds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+	if err != nil {
+		t.Fatalf("ProbeByokUpstream(upgraded PolyStrata): %v", err)
+	}
+	if upgradedCreds.NativeJSONSchema != piNativeJSONSchemaSupportedStreaming {
+		t.Fatalf("upgraded NativeJSONSchema = %q, want %q", upgradedCreds.NativeJSONSchema, piNativeJSONSchemaSupportedStreaming)
+	}
+	if upgradedCreds.ThinkingControl != piThinkingControlReasoningEffortNone {
+		t.Fatalf("upgraded ThinkingControl = %q, want %q", upgradedCreds.ThinkingControl, piThinkingControlReasoningEffortNone)
+	}
+	if propsHits.Load() != 0 || schemaHits.Load() != 0 {
+		t.Fatalf("upgraded PolyStrata probed props=%d schema=%d, want 0/0", propsHits.Load(), schemaHits.Load())
+	}
+
+	// 1c. Constrained decoding with buffered streaming maps to supported_buffered and explicit thinking_control is preserved.
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 4, "requested": 4},
+		"thinking_control": "qwen_chat_template",
+		"structured_output": {
+			"constrained_decoding": true,
+			"stream_buffered": true
+		}
+	}`)
+	bufferedCreds, err := ProbeByokUpstream(t.Context(), srv.Client(), ep)
+	if err != nil {
+		t.Fatalf("ProbeByokUpstream(buffered PolyStrata): %v", err)
+	}
+	if bufferedCreds.NativeJSONSchema != piNativeJSONSchemaSupportedBuffered {
+		t.Fatalf("buffered NativeJSONSchema = %q, want %q", bufferedCreds.NativeJSONSchema, piNativeJSONSchemaSupportedBuffered)
+	}
+	if bufferedCreds.ThinkingControl != piThinkingControlQwenChatTemplate {
+		t.Fatalf("buffered ThinkingControl = %q, want %q", bufferedCreds.ThinkingControl, piThinkingControlQwenChatTemplate)
+	}
+	if schemaHits.Load() != 0 {
+		t.Fatalf("buffered PolyStrata ran dummy schema probe %d times, want 0", schemaHits.Load())
 	}
 
 	// 2. Fail-open when /v1/status returns 404: falls back cleanly to /props total_slots.

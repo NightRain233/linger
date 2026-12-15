@@ -351,8 +351,8 @@ func (d *Daemon) clearRoomWarmupSlot(gen uint64) {
 }
 
 // maybeScheduleRoomPrefixWarmup schedules one detached, single-flight,
-// best-effort Layer-2 ephemeral warm-up for a fresh single-Agent PolyStrata
-// Meta Room after provider.prepare parks a Pi process.
+// best-effort Layer-2 ephemeral warm-up for a single-Agent PolyStrata Meta Room
+// after provider.prepare parks a Pi process.
 func (d *Daemon) maybeScheduleRoomPrefixWarmup(command protocol.Command, spec provider.OperationSpec) {
 	if d == nil || d.warmupRoomPrefix == nil {
 		return
@@ -362,9 +362,6 @@ func (d *Daemon) maybeScheduleRoomPrefixWarmup(command protocol.Command, spec pr
 	}
 	agentID, roomID, ok := parseMetaRoomContextKey(command.ExecutionContextKey)
 	if !ok {
-		return
-	}
-	if strings.TrimSpace(spec.ResumeSessionID) != "" {
 		return
 	}
 	// provider.prepare currently carries empty MCPRelays; checking spec.MCPRelays

@@ -14,11 +14,16 @@ import {
   LOCAL_MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   STATIC_PREFIX_END_MARKER,
+  STATIC_PREFIX_SHARED_SLOT_MARKER,
+  stripStaticPrefixSharedSlotMarker,
   type InstructionTier,
   type ShellDialect,
   renderStaticPrefixBundle,
 } from "../../../src/agent/prompt/index.js";
 import { renderMinimalMetaInstructions } from "../../../src/agent/prompt/minimal-meta-instructions.js";
+import { PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL } from "../../../src/agent/prompt/personal-knowledge-policy.js";
+import { TOOL_APPROVAL_PROTOCOL_MINIMAL } from "../../../src/agent/prompt/tool-approval-protocol.js";
+import { EMOJI_REACTION_INSTRUCTIONS_MINIMAL } from "../../../src/agent/agent-features/emoji-reaction/index.js";
 import type { ExecutionContextRef } from "../../../src/agent/executor/context-ref.js";
 import { makeTestFeatureContext } from "./fixtures.js";
 
@@ -225,10 +230,20 @@ describe("renderStaticPrefixBundle", () => {
       });
       // Minimal Meta static prefix (~1,800 tok max) leaves room for dynamic tail,
       // Daemon ToolGuide, minimal skill index, and ~1,450 tok Pi/MCP tool schemas.
-      expect(bundle.prefixes.meta.minimal.length).toBeLessThanOrEqual(7_600);
-      expect(bundle.prefixes.alter_ego.minimal.length).toBeLessThanOrEqual(
-        4_200,
+      // Strip the Daemon-consumed shared-slot marker when checking model-visible bytes.
+      const sharedSlotPrefix = `${STATIC_PREFIX_SHARED_SLOT_MARKER}\n\n`;
+      expect(bundle.prefixes.meta.minimal.startsWith(sharedSlotPrefix)).toBe(
+        true,
       );
+      expect(
+        bundle.prefixes.alter_ego.minimal.startsWith(sharedSlotPrefix),
+      ).toBe(true);
+      expect(
+        bundle.prefixes.meta.minimal.slice(sharedSlotPrefix.length).length,
+      ).toBeLessThanOrEqual(7_600);
+      expect(
+        bundle.prefixes.alter_ego.minimal.slice(sharedSlotPrefix.length).length,
+      ).toBeLessThanOrEqual(4_200);
       expect(bundle.prefixes.meta.minimal.length).toBeLessThan(
         bundle.prefixes.meta.compact.length * 0.5,
       );
@@ -262,6 +277,67 @@ describe("renderStaticPrefixBundle", () => {
       expect(withoutApps.prefixes.meta.minimal).not.toContain(
         "run teamhub apps connect <app-key>",
       );
+    },
+  );
+
+  it.each(["posix", "windows", "windows-pi"] as const)(
+    "shares one byte-for-byte leading minimal static prefix across Meta and AlterEgo before role divergence (shellDialect=%s)",
+    (shellDialect) => {
+      const bundle = renderStaticPrefixBundle({
+        connectedApps: false,
+        permissionReview: true,
+        shellDialect,
+      });
+      const expectedShared = [
+        STATIC_PREFIX_SHARED_SLOT_MARKER,
+        TOOL_APPROVAL_PROTOCOL_MINIMAL,
+        EMOJI_REACTION_INSTRUCTIONS_MINIMAL,
+        PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL,
+      ].join("\n\n");
+      const metaMinimal = bundle.prefixes.meta.minimal;
+      const alterEgoMinimal = bundle.prefixes.alter_ego.minimal;
+
+      expect(metaMinimal.startsWith(`${expectedShared}\n\n`)).toBe(true);
+      expect(alterEgoMinimal.startsWith(`${expectedShared}\n\n`)).toBe(true);
+
+      let commonLength = 0;
+      const limit = Math.min(metaMinimal.length, alterEgoMinimal.length);
+      while (
+        commonLength < limit &&
+        metaMinimal[commonLength] === alterEgoMinimal[commonLength]
+      ) {
+        commonLength += 1;
+      }
+      expect(commonLength).toBeGreaterThanOrEqual(expectedShared.length + 2);
+      expect(commonLength).toBeGreaterThan(1_000);
+      expect(metaMinimal.slice(expectedShared.length + 2)).toMatch(
+        /^## How a turn works/u,
+      );
+      expect(alterEgoMinimal.slice(expectedShared.length + 2)).toMatch(
+        /^<personality_spec>/u,
+      );
+
+      // Without permissionReview, emoji-reaction and personal knowledge policy still lead identically.
+      const withoutReview = renderStaticPrefixBundle({
+        connectedApps: false,
+        permissionReview: false,
+        shellDialect,
+      });
+      const expectedSharedNoReview = [
+        STATIC_PREFIX_SHARED_SLOT_MARKER,
+        EMOJI_REACTION_INSTRUCTIONS_MINIMAL,
+        PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL,
+      ].join("\n\n");
+      expect(
+        withoutReview.prefixes.meta.minimal.startsWith(
+          `${expectedSharedNoReview}\n\n`,
+        ),
+      ).toBe(true);
+      expect(
+        withoutReview.prefixes.alter_ego.minimal.startsWith(
+          `${expectedSharedNoReview}\n\n`,
+        ),
+      ).toBe(true);
     },
   );
 
@@ -389,4 +465,90 @@ describe("renderStaticPrefixBundle", () => {
       }
     },
   );
+
+  it("strips STATIC_PREFIX_SHARED_SLOT_MARKER from all variants when sharedPrefixSlot is false", () => {
+    const withSlot = renderStaticPrefixBundle({
+      connectedApps: true,
+      permissionReview: true,
+    });
+    const withoutSlot = renderStaticPrefixBundle({
+      connectedApps: true,
+      permissionReview: true,
+      sharedPrefixSlot: false,
+    });
+
+    expect(withoutSlot.marker).toBe(STATIC_PREFIX_END_MARKER);
+    for (const kind of ["meta", "alter_ego"] as const) {
+      for (const tier of ["full", "compact", "minimal"] as const) {
+        expect(withSlot.prefixes[kind][tier]).toContain(
+          STATIC_PREFIX_SHARED_SLOT_MARKER,
+        );
+        expect(withoutSlot.prefixes[kind][tier]).not.toContain(
+          STATIC_PREFIX_SHARED_SLOT_MARKER,
+        );
+        expect(withoutSlot.prefixes[kind][tier]).toBe(
+          stripStaticPrefixSharedSlotMarker(withSlot.prefixes[kind][tier]),
+        );
+      }
+    }
+  });
+});
+
+describe("stripStaticPrefixSharedSlotMarker", () => {
+  it("returns input unchanged when the marker is absent", () => {
+    const plain = "  leading space\n\n\nparagraph two  \n";
+    expect(stripStaticPrefixSharedSlotMarker(plain)).toBe(plain);
+    expect(stripStaticPrefixSharedSlotMarker("")).toBe("");
+  });
+
+  it("removes leading, mid-prompt, trailing, standalone, and repeated markers without disturbing other whitespace", () => {
+    const marker = STATIC_PREFIX_SHARED_SLOT_MARKER;
+    expect(stripStaticPrefixSharedSlotMarker(marker)).toBe("");
+    expect(stripStaticPrefixSharedSlotMarker(`${marker}\n\nrest`)).toBe("rest");
+    expect(stripStaticPrefixSharedSlotMarker(`a\n\n${marker}\n\nb`)).toBe(
+      "a\n\nb",
+    );
+    expect(stripStaticPrefixSharedSlotMarker(`a\n\n${marker}`)).toBe("a");
+
+    // Codex layout: marker appears after <execution-responsibility> and before STATIC_PREFIX_END_MARKER.
+    const codexPrompt = [
+      "<execution-responsibility>\nCarry requests to completion.\n</execution-responsibility>",
+      marker,
+      "Static rules",
+      STATIC_PREFIX_END_MARKER,
+      "Dynamic tail",
+    ].join("\n\n");
+    expect(stripStaticPrefixSharedSlotMarker(codexPrompt)).toBe(
+      [
+        "<execution-responsibility>\nCarry requests to completion.\n</execution-responsibility>",
+        "Static rules",
+        STATIC_PREFIX_END_MARKER,
+        "Dynamic tail",
+      ].join("\n\n"),
+    );
+
+    // Repeated occurrences collapse cleanly across leading, mid-prompt, trailing, and adjacent positions.
+    expect(stripStaticPrefixSharedSlotMarker(`${marker}\n\n${marker}`)).toBe(
+      "",
+    );
+    expect(
+      stripStaticPrefixSharedSlotMarker(`${marker}\n\n${marker}\n\nrest`),
+    ).toBe("rest");
+    expect(
+      stripStaticPrefixSharedSlotMarker(`a\n\n${marker}\n\n${marker}\n\nb`),
+    ).toBe("a\n\nb");
+    expect(
+      stripStaticPrefixSharedSlotMarker(`a\n\n${marker}\n\n${marker}`),
+    ).toBe("a");
+    expect(
+      stripStaticPrefixSharedSlotMarker(`a\n\n${marker}${marker}\n\nb`),
+    ).toBe("a\n\nb");
+
+    // Unrelated whitespace and extra blank lines remain intact.
+    expect(
+      stripStaticPrefixSharedSlotMarker(
+        `  lead\n\n\n${marker}\n\n  trail\n\n\n`,
+      ),
+    ).toBe("  lead\n\n\n  trail\n\n\n");
+  });
 });

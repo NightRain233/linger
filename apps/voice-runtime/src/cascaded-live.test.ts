@@ -5533,4 +5533,242 @@ describe("CascadedLiveSession", () => {
       await session.close();
     }
   });
+
+  it("removes unanswered user history entry when an LLM turn errors with zero speech and zero tool calls", async () => {
+    const asr = createFakeAsr();
+    // 5 turns, each 8 speech windows (256 ms) + 12 silence windows (384 ms).
+    const vad = createScriptedVad(
+      Array.from({ length: 5 }, () => [
+        ...Array<boolean>(8).fill(true),
+        ...Array<boolean>(12).fill(false),
+      ]).flat(),
+    );
+    const llmCalls: CascadedLlmTurnInput[] = [];
+
+    const session = await CascadedLiveSession.open({
+      voiceSessionId: "vs_err_rollback",
+      asr: asr.provider,
+      vad,
+      eotDetector: { predict: async () => 0.9 },
+      setup: {
+        instructions: "Speak concisely.",
+        tools: [],
+        history: [],
+        tenantId: "tenant_1",
+        liveEngine: "cascaded",
+      },
+      llmStream: async function* (input) {
+        llmCalls.push(input);
+        if (llmCalls.length === 1) {
+          yield { type: "delta", text: "You have standup at ten." };
+          yield {
+            type: "done",
+            effort: "none",
+            statefulSession: true,
+            sessionInstanceId: "inst_ok_1",
+          };
+          return;
+        }
+        if (llmCalls.length === 2) {
+          // Turn 2 errors via provider error event with zero speech and zero tool calls.
+          yield {
+            type: "error",
+            code: "invalid_output",
+            message: "Model output was not JSON",
+          };
+          return;
+        }
+        if (llmCalls.length === 3) {
+          yield { type: "delta", text: "Standup is at ten sharp." };
+          yield {
+            type: "done",
+            effort: "none",
+            statefulSession: true,
+            sessionInstanceId: "inst_ok_2",
+          };
+          return;
+        }
+        if (llmCalls.length === 4) {
+          // Turn 4 errors via thrown exception with zero speech and zero tool calls.
+          throw new Error("upstream stream reset");
+        }
+        yield { type: "delta", text: "Your afternoon is free." };
+        yield { type: "done", effort: "none", statefulSession: false };
+      },
+      tts: {
+        synthesize: async () => ({
+          pcm: syntheticSpeechPcm(0.1),
+          sampleRate: 24_000,
+        }),
+      },
+    });
+
+    try {
+      const iter = session.events()[Symbol.asyncIterator]();
+      const frame32ms = new Int16Array(768);
+      let offsetMs = 0;
+
+      const speakTurn = async (text: string): Promise<LiveEvent[]> => {
+        for (let i = 0; i < 8; i += 1) {
+          await session.appendAudio(frame32ms);
+        }
+        await asr.push({
+          kind: "final",
+          text,
+          startOffsetMs: offsetMs,
+          endOffsetMs: offsetMs + 256,
+        });
+        offsetMs += 640;
+        for (let i = 0; i < 12; i += 1) {
+          await session.appendAudio(frame32ms);
+        }
+        return collectUntil(iter, (ev) => ev.type === "response_finished");
+      };
+
+      // Turn 1 succeeds and seeds epoch 0.
+      await speakTurn("What is on my schedule?");
+      expect(llmCalls).toHaveLength(1);
+      expect(llmCalls[0]?.sessionKey).toMatch(/:0$/);
+
+      // Turn 2 fails with invalid_output (0 speech, 0 tool calls).
+      const turn2Events = await speakTurn("Check my pending follow-ups.");
+      expect(
+        turn2Events.some(
+          (ev) => ev.type === "provider_error" && ev.code === "invalid_output",
+        ),
+      ).toBe(true);
+      expect(llmCalls).toHaveLength(2);
+
+      // Turn 3 re-seeds on epoch 1 WITHOUT Turn 2's orphaned USER entry.
+      await speakTurn("What time is standup again?");
+      expect(llmCalls).toHaveLength(3);
+      expect(llmCalls[2]?.sessionKey).toMatch(/:1$/);
+      expect(llmCalls[2]?.expectedSessionInstanceId).toBeUndefined();
+      expect(llmCalls[2]?.input).toContain("## Conversation");
+      expect(llmCalls[2]?.input).toContain("USER: What is on my schedule?");
+      expect(llmCalls[2]?.input).toContain(
+        "ASSISTANT: You have standup at ten.",
+      );
+      expect(llmCalls[2]?.input).toContain("USER: What time is standup again?");
+      expect(llmCalls[2]?.input).not.toContain("Check my pending follow-ups.");
+
+      // Turn 4 throws an exception (0 speech, 0 tool calls).
+      const turn4Events = await speakTurn("Check something broken.");
+      expect(
+        turn4Events.some(
+          (ev) =>
+            ev.type === "provider_error" && ev.code === "cascaded_llm_error",
+        ),
+      ).toBe(true);
+      expect(llmCalls).toHaveLength(4);
+
+      // Turn 5 re-seeds on epoch 2 WITHOUT Turn 4's orphaned USER entry.
+      await speakTurn("How is my afternoon?");
+      expect(llmCalls).toHaveLength(5);
+      expect(llmCalls[4]?.sessionKey).toMatch(/:2$/);
+      expect(llmCalls[4]?.input).toContain("USER: How is my afternoon?");
+      expect(llmCalls[4]?.input).not.toContain("Check something broken.");
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("keeps both user and spoken assistant entries intact when an LLM turn errors after speaking partial speech", async () => {
+    const asr = createFakeAsr();
+    const vad = createScriptedVad([
+      ...Array<boolean>(8).fill(true),
+      ...Array<boolean>(12).fill(false),
+      ...Array<boolean>(8).fill(true),
+      ...Array<boolean>(12).fill(false),
+    ]);
+    const llmCalls: CascadedLlmTurnInput[] = [];
+
+    const session = await CascadedLiveSession.open({
+      voiceSessionId: "vs_partial_err_keep",
+      asr: asr.provider,
+      vad,
+      eotDetector: { predict: async () => 0.9 },
+      setup: {
+        instructions: "Speak concisely.",
+        tools: [],
+        history: [],
+        tenantId: "tenant_1",
+        liveEngine: "cascaded",
+      },
+      llmStream: async function* (input) {
+        llmCalls.push(input);
+        if (llmCalls.length === 1) {
+          yield {
+            type: "delta",
+            text: "The launch is on track for Friday. ",
+          };
+          yield {
+            type: "error",
+            code: "invalid_output",
+            message: "truncated json tail",
+          };
+          return;
+        }
+        yield { type: "delta", text: "Tuesday looks clear as well." };
+        yield { type: "done", effort: "none", statefulSession: false };
+      },
+      tts: {
+        synthesize: async () => ({
+          pcm: syntheticSpeechPcm(0.1),
+          sampleRate: 24_000,
+        }),
+      },
+    });
+
+    try {
+      const iter = session.events()[Symbol.asyncIterator]();
+      const frame32ms = new Int16Array(768);
+
+      // Turn 1 speaks partial speech before erroring.
+      for (let i = 0; i < 8; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      await asr.push({
+        kind: "final",
+        text: "Give me the project update.",
+        startOffsetMs: 0,
+        endOffsetMs: 256,
+      });
+      for (let i = 0; i < 12; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      const turn1Events = await collectUntil(
+        iter,
+        (ev) => ev.type === "response_finished",
+      );
+      expect(turn1Events.some((ev) => ev.type === "audio_started")).toBe(true);
+      expect(turn1Events.some((ev) => ev.type === "provider_error")).toBe(true);
+
+      // Turn 2 re-seeds with BOTH Turn 1's user message AND the partial spoken reply.
+      for (let i = 0; i < 8; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      await asr.push({
+        kind: "final",
+        text: "And what about Tuesday?",
+        startOffsetMs: 640,
+        endOffsetMs: 900,
+      });
+      for (let i = 0; i < 12; i += 1) {
+        await session.appendAudio(frame32ms);
+      }
+      await collectUntil(iter, (ev) => ev.type === "response_finished");
+
+      expect(llmCalls).toHaveLength(2);
+      expect(llmCalls[1]?.sessionKey).toMatch(/:1$/);
+      expect(llmCalls[1]?.input).toContain("## Conversation");
+      expect(llmCalls[1]?.input).toContain("USER: Give me the project update.");
+      expect(llmCalls[1]?.input).toContain(
+        "ASSISTANT: The launch is on track for Friday.",
+      );
+      expect(llmCalls[1]?.input).toContain("USER: And what about Tuesday?");
+    } finally {
+      await session.close();
+    }
+  });
 });

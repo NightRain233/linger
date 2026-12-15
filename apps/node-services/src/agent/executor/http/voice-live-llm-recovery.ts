@@ -74,6 +74,355 @@ export function parseVoiceLiveTurnOutput(
   return { speech: parsed.speech, tool_calls: toolCalls };
 }
 
+const OPEN_THINK_OR_TOOL_RE = /<(?:think(?:\s[^>]*)?|tool_call\s*)>/giu;
+const CLOSE_THINK_RE = /<\/think\s*>/giu;
+const CLOSE_TOOL_CALL_RE = /<\/tool_call\s*>/giu;
+const GREEDY_ORPHAN_THINK_CLOSE_RE = /^[\s\S]*<\/think\s*>/iu;
+const UNCLOSED_THINK_TAIL_RE = /<think\b[\s\S]*$/iu;
+const BROKEN_JSON_PREFIX_RE = /^(?:```(?:json)?[ \t]*\r?\n)?\s*\{/iu;
+const STRAY_TOOL_MARKUP_RE =
+  /<\/?tool_call\b|<\/?function(?:\s*=|\s*>)|<\/?parameter(?:\s*=|\s*>)/iu;
+const XML_FUNCTION_BLOCK_RE =
+  /^<function\s*=\s*([^>]+?)>([\s\S]*?)<\/function\s*>$/iu;
+const JSON_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/u;
+
+function extractOutsideSegmentsAndToolCalls(rawText: string):
+  | {
+      readonly outsideSegments: string[];
+      readonly toolCallBodies: string[];
+    }
+  | undefined {
+  const openRe = new RegExp(OPEN_THINK_OR_TOOL_RE.source, "giu");
+  const closeThinkRe = new RegExp(CLOSE_THINK_RE.source, "giu");
+  const closeToolRe = new RegExp(CLOSE_TOOL_CALL_RE.source, "giu");
+
+  const outsideSegments: string[] = [""];
+  const toolCallBodies: string[] = [];
+  let pos = 0;
+
+  while (pos < rawText.length) {
+    openRe.lastIndex = pos;
+    const openMatch = openRe.exec(rawText);
+    if (!openMatch) {
+      outsideSegments[outsideSegments.length - 1] += rawText.slice(pos);
+      break;
+    }
+    outsideSegments[outsideSegments.length - 1] += rawText.slice(
+      pos,
+      openMatch.index,
+    );
+    const tagLower = openMatch[0].toLowerCase();
+    const afterOpen = openRe.lastIndex;
+
+    if (tagLower.startsWith("<think")) {
+      closeThinkRe.lastIndex = afterOpen;
+      const closeThink = closeThinkRe.exec(rawText);
+      if (!closeThink) {
+        // Unclosed <think> runs to EOF so reasoning never leaks or fires tools.
+        outsideSegments[outsideSegments.length - 1] += " ";
+        break;
+      }
+      outsideSegments[outsideSegments.length - 1] += " ";
+      pos = closeThinkRe.lastIndex;
+      continue;
+    }
+
+    closeToolRe.lastIndex = afterOpen;
+    const closeTool = closeToolRe.exec(rawText);
+    if (!closeTool) {
+      return undefined;
+    }
+    toolCallBodies.push(rawText.slice(afterOpen, closeTool.index));
+    outsideSegments.push("");
+    pos = closeToolRe.lastIndex;
+  }
+
+  // Strip orphan closing </think> tags (including repeated closing tags from
+  // template-prefilled reasoning) strictly on outside segments so literal
+  // </think> text inside <tool_call> parameters is never truncated.
+  let lastOrphanThinkSegIdx = -1;
+  for (let i = outsideSegments.length - 1; i >= 0; i -= 1) {
+    if (/<\/think\s*>/iu.test(outsideSegments[i]!)) {
+      lastOrphanThinkSegIdx = i;
+      break;
+    }
+  }
+  let keptOutside = outsideSegments;
+  let keptToolBodies = toolCallBodies;
+  if (lastOrphanThinkSegIdx >= 0) {
+    const trimmedSegment = outsideSegments[lastOrphanThinkSegIdx]!.replace(
+      GREEDY_ORPHAN_THINK_CLOSE_RE,
+      " ",
+    );
+    keptOutside = [
+      trimmedSegment,
+      ...outsideSegments.slice(lastOrphanThinkSegIdx + 1),
+    ];
+    keptToolBodies = toolCallBodies.slice(lastOrphanThinkSegIdx);
+  }
+
+  for (let i = 0; i < keptOutside.length; i += 1) {
+    keptOutside[i] = keptOutside[i]!.replace(UNCLOSED_THINK_TAIL_RE, " ");
+  }
+
+  return { outsideSegments: keptOutside, toolCallBodies: keptToolBodies };
+}
+
+function normalizeXmlParameterValue(rawValue: string): string {
+  return rawValue.replace(/^\r?\n/u, "").replace(/\r?\n$/u, "");
+}
+
+function resolveSchemaPropertyType(
+  toolSchema: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): string | undefined {
+  if (!toolSchema || !isRecord(toolSchema.properties)) return undefined;
+  const prop = toolSchema.properties[key];
+  if (!isRecord(prop) || typeof prop.type !== "string") return undefined;
+  return prop.type;
+}
+
+function coerceXmlParameterValue(
+  value: string,
+  declaredType: string | undefined,
+): unknown {
+  if (declaredType === "string") {
+    return value;
+  }
+  const trimmed = value.trim();
+  if (declaredType === "boolean") {
+    if (trimmed === "true") return true;
+    if (trimmed === "false") return false;
+    return value;
+  }
+  if (declaredType === "integer" || declaredType === "number") {
+    if (JSON_NUMBER_RE.test(trimmed)) {
+      const num = Number(trimmed);
+      if (
+        Number.isFinite(num) &&
+        (declaredType !== "integer" || Number.isSafeInteger(num))
+      ) {
+        return num;
+      }
+    }
+    return value;
+  }
+  if (declaredType === "array") {
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  }
+  if (declaredType === "object") {
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (isRecord(parsed)) return parsed;
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  }
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed === "null") return null;
+  if (JSON_NUMBER_RE.test(trimmed)) {
+    const num = Number(trimmed);
+    const isIntegerLiteral = /^-?(?:0|[1-9]\d*)$/u.test(trimmed);
+    if (
+      Number.isFinite(num) &&
+      (!isIntegerLiteral || Number.isSafeInteger(num))
+    ) {
+      return num;
+    }
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed) || Array.isArray(parsed)) return parsed;
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function parseXmlFunctionParameters(
+  fnBody: string,
+  toolSchema: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> | undefined {
+  const args = Object.create(null) as Record<string, unknown>;
+  const paramOpenRe = /<parameter\s*=\s*([^>]+?)>/giuy;
+  const paramCloseRe = /<\/parameter\s*>/giu;
+  const nestedParamOpenRe = /<parameter\s*=/iu;
+  const len = fnBody.length;
+  let pos = 0;
+
+  while (pos < len) {
+    while (pos < len && /\s/u.test(fnBody[pos]!)) {
+      pos += 1;
+    }
+    if (pos >= len) break;
+    paramOpenRe.lastIndex = pos;
+    const openMatch = paramOpenRe.exec(fnBody);
+    if (!openMatch || openMatch.index !== pos) {
+      return undefined;
+    }
+    const key = openMatch[1]!.trim();
+    if (
+      !key ||
+      /[\s<>]/u.test(key) ||
+      key === "__proto__" ||
+      key === "constructor" ||
+      key === "prototype"
+    ) {
+      return undefined;
+    }
+    const valueStart = paramOpenRe.lastIndex;
+    paramCloseRe.lastIndex = valueStart;
+    const closeMatch = paramCloseRe.exec(fnBody);
+    if (!closeMatch) {
+      return undefined;
+    }
+    const rawValue = fnBody.slice(valueStart, closeMatch.index);
+    if (nestedParamOpenRe.test(rawValue)) {
+      return undefined;
+    }
+    const normalizedValue = normalizeXmlParameterValue(rawValue);
+    const declaredType = resolveSchemaPropertyType(toolSchema, key);
+    args[key] = coerceXmlParameterValue(normalizedValue, declaredType);
+    pos = paramCloseRe.lastIndex;
+  }
+
+  return args;
+}
+
+function parseSingleXmlToolCall(
+  rawInner: string,
+  allowedToolNames: ReadonlySet<string>,
+  toolParameterSchemas?: ReadonlyMap<string, Readonly<Record<string, unknown>>>,
+): VoiceLiveTurnToolCall | undefined {
+  const inner = rawInner.trim();
+  if (!inner) return undefined;
+
+  const fnMatch = XML_FUNCTION_BLOCK_RE.exec(inner);
+  if (fnMatch) {
+    const name = fnMatch[1]!.trim();
+    if (!name || !allowedToolNames.has(name)) {
+      return undefined;
+    }
+    const argsObj = parseXmlFunctionParameters(
+      fnMatch[2]!,
+      toolParameterSchemas?.get(name),
+    );
+    if (!argsObj) {
+      return undefined;
+    }
+    let serialized: string;
+    let reparsed: unknown;
+    try {
+      serialized = JSON.stringify(argsObj);
+      reparsed = JSON.parse(serialized);
+    } catch {
+      return undefined;
+    }
+    if (!isRecord(reparsed)) {
+      return undefined;
+    }
+    return { name, arguments_json: serialized };
+  }
+
+  const jsonCandidate = stripOuterCodeFence(inner);
+  if (!jsonCandidate.startsWith("{")) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonCandidate);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed) || typeof parsed.name !== "string") {
+    return undefined;
+  }
+  const name = parsed.name.trim();
+  if (!name || !allowedToolNames.has(name)) {
+    return undefined;
+  }
+  let argsObj: Record<string, unknown>;
+  if (typeof parsed.arguments === "string") {
+    let parsedArgs: unknown;
+    try {
+      parsedArgs = JSON.parse(parsed.arguments);
+    } catch {
+      return undefined;
+    }
+    if (!isRecord(parsedArgs)) {
+      return undefined;
+    }
+    argsObj = parsedArgs;
+  } else if (isRecord(parsed.arguments)) {
+    argsObj = parsed.arguments;
+  } else {
+    return undefined;
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(argsObj);
+  } catch {
+    return undefined;
+  }
+  return { name, arguments_json: serialized };
+}
+
+/**
+ * Narrow fallback parser for older/unconstrained local models that emit Qwen
+ * native `<tool_call>` markup instead of the structured JSON turn schema.
+ * Requires at least one well-formed, allowlisted `<tool_call>` block and
+ * rejects any malformed, unclosed, or unlisted tool call wholesale.
+ */
+export function parseVoiceLiveTurnXmlFallback(
+  rawText: string,
+  allowedToolNames: ReadonlySet<string>,
+  toolParameterSchemas?: ReadonlyMap<string, Readonly<Record<string, unknown>>>,
+): VoiceLiveTurnOutput | undefined {
+  if (!rawText) return undefined;
+  const extracted = extractOutsideSegmentsAndToolCalls(rawText);
+  if (!extracted || extracted.toolCallBodies.length === 0) {
+    return undefined;
+  }
+  if (BROKEN_JSON_PREFIX_RE.test(extracted.outsideSegments[0]!.trimStart())) {
+    return undefined;
+  }
+  const withoutToolCalls = extracted.outsideSegments.join(" ");
+  if (STRAY_TOOL_MARKUP_RE.test(withoutToolCalls)) {
+    return undefined;
+  }
+  const toolCalls: VoiceLiveTurnToolCall[] = [];
+  for (const body of extracted.toolCallBodies) {
+    const parsedCall = parseSingleXmlToolCall(
+      body,
+      allowedToolNames,
+      toolParameterSchemas,
+    );
+    if (!parsedCall) {
+      return undefined;
+    }
+    toolCalls.push(parsedCall);
+  }
+  if (toolCalls.length === 0) {
+    return undefined;
+  }
+  const speech = withoutToolCalls.replace(/\s+/gu, " ").trim();
+  return { speech, tool_calls: toolCalls };
+}
+
 function decodeJsonSingleEscape(ch: string): string | undefined {
   switch (ch) {
     case '"':

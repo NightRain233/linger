@@ -14,6 +14,10 @@ import {
 import { INTERACTIVE_STALL_MS } from "../../../src/agent/runner-gateway/model-queue.js";
 import { setAgentLogOptions } from "../../../src/agent/observability/agent-log.js";
 import { OPERATION_OUTCOME_UNKNOWN } from "../../../src/agent/runner-gateway/runner-operation.js";
+import {
+  STATIC_PREFIX_END_MARKER,
+  STATIC_PREFIX_SHARED_SLOT_MARKER,
+} from "../../../src/agent/prompt/index.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import { readyContextScope } from "../test-support/ready-context-view.js";
 import { runtimeDiagnostics } from "./runtime-diagnostics-fixture.js";
@@ -4566,4 +4570,109 @@ describe("Pi tool execution model slot release", () => {
       connection.disconnect();
     }
   });
+
+  it.each([
+    { daemonVersion: "0.79.0", preserveMarker: false },
+    { daemonVersion: "0.80.0", preserveMarker: true },
+    { daemonVersion: "dev", preserveMarker: true },
+  ])(
+    "gates STATIC_PREFIX_SHARED_SLOT_MARKER in operation.start session_options by Computer version ($daemonVersion)",
+    async ({ daemonVersion, preserveMarker }) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        createId: sequenceIds(),
+      });
+      const peer = new RecordingPeer();
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        { ...contextHello(), daemon_version: daemonVersion },
+        defaultAgentPlacement({ workspaceGrantId: "grant-owner" }),
+      );
+      try {
+        const context = localContextViewIdentity();
+        const baseInstructions = [
+          "<execution-responsibility>\nCarry work through verification.\n</execution-responsibility>",
+          STATIC_PREFIX_SHARED_SLOT_MARKER,
+          "Static base rules",
+          STATIC_PREFIX_END_MARKER,
+          "Dynamic base tail",
+        ].join("\n\n");
+        const developerInstructions = [
+          STATIC_PREFIX_SHARED_SLOT_MARKER,
+          "Static developer rules",
+          STATIC_PREFIX_END_MARKER,
+          "Dynamic developer tail",
+        ].join("\n\n");
+        const baseTarget = contextRunTarget(context);
+        const sessionOptions = {
+          thread_name: "Reviewer",
+          base_instructions: baseInstructions,
+          developer_instructions: developerInstructions,
+        };
+        const operation = await gateway.startOperation({
+          ...baseTarget,
+          request: {
+            ...baseTarget.request,
+            session_options: sessionOptions,
+          },
+        });
+        const start = peer.sent.find(
+          (command) => command.type === "operation.start",
+        );
+        if (start?.type !== "operation.start") {
+          throw new Error("Expected operation.start");
+        }
+        // Caller-owned session_options are never mutated in place.
+        expect(sessionOptions.base_instructions).toBe(baseInstructions);
+        expect(sessionOptions.developer_instructions).toBe(
+          developerInstructions,
+        );
+        if (preserveMarker) {
+          expect(start.request.session_options.base_instructions).toBe(
+            baseInstructions,
+          );
+          expect(start.request.session_options.developer_instructions).toBe(
+            developerInstructions,
+          );
+        } else {
+          expect(start.request.session_options.base_instructions).toBe(
+            [
+              "<execution-responsibility>\nCarry work through verification.\n</execution-responsibility>",
+              "Static base rules",
+              STATIC_PREFIX_END_MARKER,
+              "Dynamic base tail",
+            ].join("\n\n"),
+          );
+          expect(start.request.session_options.developer_instructions).toBe(
+            [
+              "Static developer rules",
+              STATIC_PREFIX_END_MARKER,
+              "Dynamic developer tail",
+            ].join("\n\n"),
+          );
+        }
+        await connection.receive(
+          event(start, 1, {
+            type: "operation.accepted",
+            command_id: start.command_id,
+            runner_pid: 100,
+          }),
+        );
+        await connection.receive(
+          event(start, 2, {
+            type: "operation.completed",
+            result: {
+              type: "run",
+              final_response: "done",
+              session: { thread_id: "thread-1" },
+            },
+          }),
+        );
+        await operation.result;
+      } finally {
+        connection.disconnect();
+      }
+    },
+  );
 });

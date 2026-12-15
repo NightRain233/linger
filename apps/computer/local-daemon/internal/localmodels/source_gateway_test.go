@@ -1496,3 +1496,205 @@ func TestStartupByokMetadataRefreshUpdatesPolyStrataSlotsAndSchema(t *testing.T)
 		t.Fatalf("defaultThinkingLevel for 256K multi-level PolyStrata = %q, want low", got)
 	}
 }
+
+func TestRefreshByokMetadataPolyStrataBidirectionalSyncAndThinkingHeal(t *testing.T) {
+	var (
+		propsHits  atomic.Int32
+		schemaHits atomic.Int32
+		statusBody atomic.Value
+	)
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 4, "requested": 4},
+		"structured_output": {"constrained_decoding": true, "stream_buffered": false}
+	}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"Qwen4-35B-A3B","context_window":262144,"supported_reasoning_efforts":["none","low","medium","high","xhigh"]}]}`)
+		case "/v1/status":
+			_, _ = io.WriteString(w, statusBody.Load().(string))
+		case "/props":
+			propsHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/chat/completions":
+			schemaHits.Add(1)
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"OK"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	// Start from pre-upgrade PolyStrata poly.10 saved metadata: unsupported schema
+	// and ThinkingControl="none" from an older /props 404 probe.
+	oldCreds := ByokCredentials{
+		Schema:           byokCredentialsSchema,
+		Protocol:         "openai-chat",
+		BaseURL:          srv.URL,
+		Path:             "/v1",
+		Endpoint:         "/chat/completions",
+		APIKey:           "sk-strata",
+		ModelID:          "Qwen4-35B-A3B",
+		ContextWindow:    262144,
+		SupportedEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+		ProbedSlots:      4,
+		Engine:           "polystrata",
+		ThinkingControl:  piThinkingControlNone,
+		NativeJSONSchema: piNativeJSONSchemaUnsupported,
+		KeySaved:         true,
+	}
+	if err := SaveByokCredentials(stateDir, oldCreds); err != nil {
+		t.Fatal(err)
+	}
+	piDir, _, err := WriteByokPiProfile(stateDir, oldCreds, srv.URL+"/v1", "openai-completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": "localmodels-byok/Qwen4-35B-A3B",
+		"model_label":   "Qwen4-35B-A3B",
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": piDir},
+	})
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     srv.Client(),
+	})
+	defer ms.Close()
+
+	// 1. Upgrade: unsupported -> supported_streaming and ThinkingControl "none" -> "reasoning_effort_none".
+	if !ms.RefreshByokMetadata(t.Context()) {
+		t.Fatal("expected RefreshByokMetadata to upgrade PolyStrata NativeJSONSchema and heal ThinkingControl")
+	}
+	if propsHits.Load() != 0 {
+		t.Fatalf("/props hits = %d, want 0", propsHits.Load())
+	}
+	upgraded, err := LoadByokCredentials(stateDir)
+	if err != nil || upgraded == nil {
+		t.Fatalf("LoadByokCredentials(upgraded) = %+v, %v", upgraded, err)
+	}
+	if upgraded.NativeJSONSchema != piNativeJSONSchemaSupportedStreaming ||
+		upgraded.NativeJSONSchemaProbeVersion != byokNativeJSONSchemaProbeVersion {
+		t.Fatalf("upgraded NativeJSONSchema=%q probeVersion=%d, want %q/%d",
+			upgraded.NativeJSONSchema, upgraded.NativeJSONSchemaProbeVersion,
+			piNativeJSONSchemaSupportedStreaming, byokNativeJSONSchemaProbeVersion)
+	}
+	if upgraded.ThinkingControl != piThinkingControlReasoningEffortNone {
+		t.Fatalf("healed ThinkingControl = %q, want %q", upgraded.ThinkingControl, piThinkingControlReasoningEffortNone)
+	}
+	if !ms.SupportsByokNativeJSONSchema("localmodels-byok/Qwen4-35B-A3B", true) ||
+		!ms.SupportsByokNativeJSONSchema("localmodels-byok/Qwen4-35B-A3B", false) {
+		t.Fatal("expected SupportsByokNativeJSONSchema=true for both streaming and non-streaming after upgrade")
+	}
+	if !ms.SupportsByokThinkingDisable("localmodels-byok/Qwen4-35B-A3B") ||
+		!ms.SupportsByokReasoningEffortControl("localmodels-byok/Qwen4-35B-A3B") {
+		t.Fatal("expected BYOK thinking disable and reasoning effort control after ThinkingControl heal")
+	}
+	// Pi models.json was resynced with off -> "none".
+	byokModel := readRawPiModelJSON(t, piDir, byokPiProviderID)
+	levelMap, _ := byokModel["thinkingLevelMap"].(map[string]any)
+	if gotOff, _ := levelMap["off"].(string); gotOff != "none" {
+		t.Fatalf("models.json thinkingLevelMap.off = %#v, want \"none\"", levelMap["off"])
+	}
+
+	// Repeating with unchanged live /v1/status is a no-op.
+	if ms.RefreshByokMetadata(t.Context()) {
+		t.Fatal("expected second RefreshByokMetadata with unchanged /v1/status to return false")
+	}
+
+	// 2. Downgrade: server flips back to constrained_decoding=false -> unsupported.
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 4, "requested": 4},
+		"structured_output": {"constrained_decoding": false, "stream_buffered": true}
+	}`)
+	if !ms.RefreshByokMetadata(t.Context()) {
+		t.Fatal("expected RefreshByokMetadata to downgrade NativeJSONSchema to unsupported")
+	}
+	downgraded, err := LoadByokCredentials(stateDir)
+	if err != nil || downgraded == nil {
+		t.Fatalf("LoadByokCredentials(downgraded) = %+v, %v", downgraded, err)
+	}
+	if downgraded.NativeJSONSchema != piNativeJSONSchemaUnsupported {
+		t.Fatalf("downgraded NativeJSONSchema = %q, want %q", downgraded.NativeJSONSchema, piNativeJSONSchemaUnsupported)
+	}
+	if ms.SupportsByokNativeJSONSchema("localmodels-byok/Qwen4-35B-A3B", false) ||
+		ms.SupportsByokNativeJSONSchema("localmodels-byok/Qwen4-35B-A3B", true) {
+		t.Fatal("expected SupportsByokNativeJSONSchema=false after downgrade")
+	}
+
+	// 2b. Bidirectional thinking_control switch: reasoning_effort_none -> qwen_chat_template -> none.
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 4, "requested": 4},
+		"thinking_control": "qwen_chat_template",
+		"structured_output": {"constrained_decoding": false, "stream_buffered": true}
+	}`)
+	if !ms.RefreshByokMetadata(t.Context()) {
+		t.Fatal("expected RefreshByokMetadata to switch ThinkingControl to qwen_chat_template")
+	}
+	switchedQwen, err := LoadByokCredentials(stateDir)
+	if err != nil || switchedQwen == nil || switchedQwen.ThinkingControl != piThinkingControlQwenChatTemplate {
+		t.Fatalf("switched ThinkingControl = %+v, %v, want %q", switchedQwen, err, piThinkingControlQwenChatTemplate)
+	}
+	qwenModel := readRawPiModelJSON(t, piDir, byokPiProviderID)
+	compatMap, _ := qwenModel["compat"].(map[string]any)
+	if gotFmt, _ := compatMap["thinkingFormat"].(string); gotFmt != "qwen-chat-template" {
+		t.Fatalf("models.json compat.thinkingFormat = %#v, want qwen-chat-template", compatMap["thinkingFormat"])
+	}
+
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 4, "requested": 4},
+		"thinking_control": "none",
+		"structured_output": {"constrained_decoding": false, "stream_buffered": true}
+	}`)
+	if !ms.RefreshByokMetadata(t.Context()) {
+		t.Fatal("expected RefreshByokMetadata to switch ThinkingControl to none")
+	}
+	switchedNone, err := LoadByokCredentials(stateDir)
+	if err != nil || switchedNone == nil || switchedNone.ThinkingControl != piThinkingControlNone {
+		t.Fatalf("switched ThinkingControl(none) = %+v, %v, want %q", switchedNone, err, piThinkingControlNone)
+	}
+	if ms.SupportsByokThinkingDisable("localmodels-byok/Qwen4-35B-A3B") {
+		t.Fatal("expected SupportsByokThinkingDisable=false after /v1/status switched thinking_control to none")
+	}
+	if propsHits.Load() != 0 {
+		t.Fatalf("/props hits after bidirectional thinking switches = %d, want 0", propsHits.Load())
+	}
+
+	// 3. Backfill path also adopts supported_streaming from /v1/status without a dummy completion probe.
+	statusBody.Store(`{
+		"service": "strata",
+		"loaded": true,
+		"concurrency": {"serving": 4, "requested": 4},
+		"structured_output": {"constrained_decoding": true, "stream_buffered": false}
+	}`)
+	downgraded.NativeJSONSchema = ""
+	downgraded.NativeJSONSchemaProbeVersion = 0
+	if err := SaveByokCredentials(stateDir, *downgraded); err != nil {
+		t.Fatal(err)
+	}
+	updated, transient := ms.backfillByokNativeJSONSchema(t.Context(), *downgraded)
+	if !updated || transient {
+		t.Fatalf("backfillByokNativeJSONSchema = (updated=%v, transient=%v), want (true, false)", updated, transient)
+	}
+	if schemaHits.Load() != 0 {
+		t.Fatalf("backfill ran %d dummy chat schema probes, want 0", schemaHits.Load())
+	}
+	backfilled, err := LoadByokCredentials(stateDir)
+	if err != nil || backfilled == nil || backfilled.NativeJSONSchema != piNativeJSONSchemaSupportedStreaming {
+		t.Fatalf("backfilled creds = %+v, %v", backfilled, err)
+	}
+}

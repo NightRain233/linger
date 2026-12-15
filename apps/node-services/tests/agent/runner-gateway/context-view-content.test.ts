@@ -10,6 +10,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RuntimeViewPlan } from "../../../src/agent/executor/workspace.js";
 import { encodeExecutionContextRef } from "../../../src/agent/executor/context-ref.js";
 import {
+  STATIC_PREFIX_SHARED_SLOT_MARKER,
+  renderStaticPrefixBundle,
+} from "../../../src/agent/prompt/index.js";
+import {
   createContextViewContent,
   type ContextViewContent,
 } from "../../../src/agent/runner-gateway/context-view-content.js";
@@ -312,5 +316,76 @@ describe("Context View content", () => {
       new Request(`${fallbackUrl}/static-prefixes/v1`),
     );
     expect(disabled.status).toBe(404);
+  });
+
+  it("gates STATIC_PREFIX_SHARED_SLOT_MARKER on the shared_prefix_slot query parameter", async () => {
+    const receivedOptions: Array<{
+      readonly windowsGitBash?: boolean;
+      readonly sharedPrefixSlot?: boolean;
+    }> = [];
+    const views = createContextViewContent({
+      publicOrigin: "https://agent.example",
+      signingKey: "k".repeat(32),
+      isCurrentConnection: (computerId, epoch) =>
+        `${computerId}:${epoch}` === "computer-1:1",
+      staticPrefixes: (_computerId, prefixOptions) => {
+        receivedOptions.push(prefixOptions ?? {});
+        return renderStaticPrefixBundle({
+          connectedApps: false,
+          permissionReview: true,
+          sharedPrefixSlot: prefixOptions?.sharedPrefixSlot ?? false,
+        });
+      },
+    });
+    const url = views.contentUrl("computer-1", 1);
+    const fetchBundle = async (query = "") => {
+      const response = await views.handle(
+        token(url),
+        "static-prefixes",
+        "v1",
+        new Request(`${url}/static-prefixes/v1${query}`),
+      );
+      expect(response.status).toBe(200);
+      return (await response.json()) as {
+        prefixes: {
+          meta: { full: string; compact: string; minimal: string };
+          alter_ego: { full: string; compact: string; minimal: string };
+        };
+      };
+    };
+
+    const legacy = await fetchBundle();
+    const explicitZero = await fetchBundle("?shared_prefix_slot=0");
+    const explicitFalse = await fetchBundle("?shared_prefix_slot=false");
+    const optInOne = await fetchBundle("?shared_prefix_slot=1");
+    const optInTrue = await fetchBundle(
+      "?shared_prefix_slot=true&windows_git_bash=1",
+    );
+
+    expect(receivedOptions).toEqual([
+      { sharedPrefixSlot: false },
+      { sharedPrefixSlot: false },
+      { sharedPrefixSlot: false },
+      { sharedPrefixSlot: true },
+      { windowsGitBash: true, sharedPrefixSlot: true },
+    ]);
+    for (const bundle of [legacy, explicitZero, explicitFalse]) {
+      for (const kind of ["meta", "alter_ego"] as const) {
+        for (const tier of ["full", "compact", "minimal"] as const) {
+          expect(bundle.prefixes[kind][tier]).not.toContain(
+            STATIC_PREFIX_SHARED_SLOT_MARKER,
+          );
+        }
+      }
+    }
+    for (const bundle of [optInOne, optInTrue]) {
+      for (const kind of ["meta", "alter_ego"] as const) {
+        for (const tier of ["full", "compact", "minimal"] as const) {
+          expect(bundle.prefixes[kind][tier]).toContain(
+            STATIC_PREFIX_SHARED_SLOT_MARKER,
+          );
+        }
+      }
+    }
   });
 });

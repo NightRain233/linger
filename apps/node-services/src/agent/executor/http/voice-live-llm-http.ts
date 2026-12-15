@@ -8,6 +8,7 @@ import {
 } from "../../../runtime-model-call.js";
 import {
   parseVoiceLiveTurnOutput,
+  parseVoiceLiveTurnXmlFallback,
   remainingStreamSuffix,
   StreamingJsonStringFieldExtractor,
   type VoiceLiveTurnOutput,
@@ -16,6 +17,7 @@ import {
 
 export {
   parseVoiceLiveTurnOutput,
+  parseVoiceLiveTurnXmlFallback,
   remainingStreamSuffix,
   StreamingJsonStringFieldExtractor,
   type VoiceLiveTurnOutput,
@@ -439,6 +441,7 @@ interface VoiceLiveTurnExecutionContext {
   readonly startedAt: number;
   readonly deadlineMs: number;
   readonly push: (event: string, data: unknown) => void;
+  readonly logEvent?: VoiceLiveLlmRouteDeps["logEvent"];
 }
 
 function createTargetFallbackInvoker(
@@ -489,9 +492,14 @@ async function streamStructuredLiveTurn(
     startedAt,
     deadlineMs,
     push,
+    logEvent,
   } = ctx;
   const allowedToolNameList = parsed.tools.map((tool) => tool.name);
   const allowedToolNames = new Set(allowedToolNameList);
+  const toolParameterSchemas = new Map<
+    string,
+    Readonly<Record<string, unknown>>
+  >(parsed.tools.map((tool) => [tool.name, tool.parameters]));
   const outputSchema = buildVoiceLiveTurnOutputSchema(allowedToolNameList);
   const isWarmupTurn = parsed.warmup === true;
   let emittedAnyDelta = false;
@@ -529,9 +537,11 @@ async function streamStructuredLiveTurn(
   }): Promise<StructuredAttemptResult> => {
     const speechExtractor = new StreamingJsonStringFieldExtractor("speech");
     let streamedSpeech = "";
-    let attempt: StructuredAttemptResult;
+    let rawStreamedOutput = "";
+    let modelResult: Awaited<ReturnType<ModelCall["call"]>> | undefined;
+    let attempt: StructuredAttemptResult | undefined;
     try {
-      const result = await invokeWithTargetFallback((target) =>
+      modelResult = await invokeWithTargetFallback((target) =>
         modelCall.call({
           kind: "voice_live",
           key: options.attemptKey,
@@ -553,6 +563,7 @@ async function streamStructuredLiveTurn(
           schemaName: "voice_live_turn",
           outputSchema,
           onDelta: (chunk: string) => {
+            rawStreamedOutput += chunk;
             const extracted = speechExtractor.push(chunk);
             if (!extracted) return;
             streamedSpeech += extracted;
@@ -561,6 +572,72 @@ async function streamStructuredLiveTurn(
           },
         }),
       );
+    } catch (error) {
+      if (error instanceof ModelCallError && error.kind === "invalid_output") {
+        const rawOutput = typeof error.output === "string" ? error.output : "";
+        const parsedTurn = rawOutput
+          ? parseVoiceLiveTurnOutput(rawOutput, allowedToolNames)
+          : undefined;
+        if (parsedTurn) {
+          attempt = {
+            speech: parsedTurn.speech,
+            rawCalls: parsedTurn.tool_calls,
+            model: error.model ?? "unknown",
+            statefulSession: error.statefulSession === true,
+            ...(error.statefulSession === true && error.sessionInstanceId
+              ? { sessionInstanceId: error.sessionInstanceId }
+              : {}),
+            streamedSpeech,
+          };
+        } else if (!isWarmupTurn && !emittedAnyDelta) {
+          const candidates = new Set<string>();
+          for (const candidate of [
+            rawOutput,
+            typeof error.rawOutput === "string" ? error.rawOutput : "",
+            rawStreamedOutput,
+          ]) {
+            if (candidate.length > 0) {
+              candidates.add(candidate);
+            }
+          }
+          let xmlFallback: VoiceLiveTurnOutput | undefined;
+          for (const candidate of candidates) {
+            xmlFallback = parseVoiceLiveTurnXmlFallback(
+              candidate,
+              allowedToolNames,
+              toolParameterSchemas,
+            );
+            if (xmlFallback) break;
+          }
+          if (!xmlFallback) {
+            throw error;
+          }
+          logEvent?.("warn", "voice_live.xml_tool_call_fallback", {
+            turn_key: options.attemptKey,
+            model: error.model ?? "unknown",
+            tool_count: xmlFallback.tool_calls.length,
+            tool_names: xmlFallback.tool_calls.map((call) => call.name),
+            has_speech: xmlFallback.speech.length > 0,
+            had_stateful_session: error.statefulSession === true,
+          });
+          attempt = {
+            speech: xmlFallback.speech,
+            rawCalls: xmlFallback.tool_calls,
+            model: error.model ?? "unknown",
+            // Force session rotation so the resident thread does not carry XML
+            // tool-call turns forward and reinforce non-JSON drift.
+            statefulSession: false,
+            streamedSpeech,
+          };
+        } else {
+          throw error;
+        }
+      } else {
+        throw error;
+      }
+    }
+    if (!attempt) {
+      const result = modelResult!;
       const validated = parseVoiceLiveTurnOutput(
         JSON.stringify(result.output),
         allowedToolNames,
@@ -589,28 +666,6 @@ async function streamStructuredLiveTurn(
           : {}),
         streamedSpeech,
       };
-    } catch (error) {
-      if (error instanceof ModelCallError && error.kind === "invalid_output") {
-        const rawOutput = typeof error.output === "string" ? error.output : "";
-        const parsedTurn = rawOutput
-          ? parseVoiceLiveTurnOutput(rawOutput, allowedToolNames)
-          : undefined;
-        if (!parsedTurn) {
-          throw error;
-        }
-        attempt = {
-          speech: parsedTurn.speech,
-          rawCalls: parsedTurn.tool_calls,
-          model: error.model ?? "unknown",
-          statefulSession: error.statefulSession === true,
-          ...(error.statefulSession === true && error.sessionInstanceId
-            ? { sessionInstanceId: error.sessionInstanceId }
-            : {}),
-          streamedSpeech,
-        };
-      } else {
-        throw error;
-      }
     }
     return ensureNonEmptyTurn(attempt);
   };
@@ -872,6 +927,7 @@ export function registerVoiceLiveLlmRoute(
             startedAt,
             deadlineMs: startedAt + parsed.timeoutMs,
             push,
+            ...(deps.logEvent ? { logEvent: deps.logEvent } : {}),
           };
           try {
             if (parsed.tools.length > 0) {

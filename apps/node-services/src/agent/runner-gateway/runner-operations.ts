@@ -12,6 +12,7 @@ import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
   FIRST_STOP_HOOK_COMPUTER_VERSION,
+  filterSessionOptionsForDaemon,
   isComputerVersionAtLeast,
   LocalComputerOfflineError,
   resolveOperationModel,
@@ -949,10 +950,21 @@ function filterOperationTargetForDaemon(
       daemonVersion,
       FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
     ) && target.request.previous_session !== undefined;
-  if (!stripStopHook && !stripPreviousSession) {
+  const filteredSessionOptions = filterSessionOptionsForDaemon(
+    target.request.session_options,
+    daemonVersion,
+  );
+  if (
+    !stripStopHook &&
+    !stripPreviousSession &&
+    filteredSessionOptions === target.request.session_options
+  ) {
     return target;
   }
-  const filteredRequest = { ...target.request };
+  const filteredRequest = {
+    ...target.request,
+    session_options: filteredSessionOptions,
+  };
   if (stripStopHook) {
     const filteredRunContext = { ...filteredRequest.run_context };
     delete filteredRunContext.stop_hook;

@@ -1664,8 +1664,10 @@ func TestModelInvokeFallsBackFromPiNativeJSONSchemaOnFailure(t *testing.T) {
 	d.dialNetwork = func(context.Context, string, string) error { return nil }
 	t.Cleanup(d.WaitForOperations)
 
-	// Non-streaming structured call: first native json_schema attempt fails,
-	// second attempt falls back to prompt-level schema (PiNativeJSONSchema=false).
+	// Non-streaming structured call: first native json_schema attempt fails
+	// (with thinking disabled for grammar enforcement), second attempt falls
+	// back to prompt-level schema (PiNativeJSONSchema=false) and restores the
+	// requested reasoning effort.
 	invoker.results = []provider.ModelInvokeResult{
 		{Outcome: provider.ModelInvokeFailed, Reason: "Pi background call did not complete"},
 		{Outcome: provider.ModelInvokeCompleted, Text: `{"answer":"fallback-ok"}`, Model: "localmodels-byok/qwen4-35b"},
@@ -1686,35 +1688,117 @@ func TestModelInvokeFallsBackFromPiNativeJSONSchemaOnFailure(t *testing.T) {
 	if !first.PiNativeJSONSchema || second.PiNativeJSONSchema {
 		t.Fatalf("PiNativeJSONSchema sequence = [%v, %v], want [true, false]", first.PiNativeJSONSchema, second.PiNativeJSONSchema)
 	}
+	if first.ReasoningEffort != "none" || second.ReasoningEffort != "low" {
+		t.Fatalf("ReasoningEffort sequence = [%q, %q], want [\"none\", \"low\"]", first.ReasoningEffort, second.ReasoningEffort)
+	}
 	if receipt["outcome"] != "completed" || receipt["text"] != `{"answer":"fallback-ok"}` {
 		t.Fatalf("unexpected receipt after fallback: %+v", receipt)
 	}
 
-	// Streaming structured calls never double-run on failure.
+	// Turn-1 streaming structured call (SessionKey set, ExpectedSessionInstanceID empty)
+	// failing with ZERO deltas emitted falls back stateless (cleared SessionKey)
+	// to prompt-level schema (PiNativeJSONSchema=false) and succeeds cleanly.
+	d.modelInvokeDelta.Store(true)
+	invoker.deltas = nil
 	invoker.results = []provider.ModelInvokeResult{
 		{Outcome: provider.ModelInvokeFailed, Reason: "Pi background call did not complete"},
+		{Outcome: provider.ModelInvokeCompleted, Text: `{"answer":"stream-fallback-ok"}`, Model: "localmodels-byok/qwen4-35b", StatefulSession: false},
 	}
-	streamCmd := modelInvokeCommand("stream-no-fallback", map[string]any{
+	streamZeroDeltaCmd := modelInvokeCommand("stream-zero-delta-fallback", map[string]any{
+		"model":            "localmodels-byok/qwen4-35b",
+		"mode":             "structured",
+		"reasoning_effort": "low",
+		"stream_deltas":    true,
+		"session_key":      "voice-session-turn-1",
+	})
+	streamZeroDeltaCmd.RuntimeType = "pi"
+	if err := d.handleModelInvoke(context.Background(), stream, streamZeroDeltaCmd); err != nil {
+		t.Fatal(err)
+	}
+	streamFirst := <-invoker.started
+	streamSecond := <-invoker.started
+	streamZeroReceipt := waitForModelInvoked(t, stream, "stream-zero-delta-fallback")
+	if !streamFirst.PiNativeJSONSchema || streamSecond.PiNativeJSONSchema {
+		t.Fatalf("streaming 0-delta PiNativeJSONSchema sequence = [%v, %v], want [true, false]",
+			streamFirst.PiNativeJSONSchema, streamSecond.PiNativeJSONSchema)
+	}
+	if streamFirst.SessionKey != "voice-session-turn-1" || streamSecond.SessionKey != "" || streamSecond.ExpectedSessionInstanceID != "" {
+		t.Fatalf("streaming 0-delta fallback session fields = first(%q) second(key=%q, expected=%q), want first(voice-session-turn-1) second(empty)",
+			streamFirst.SessionKey, streamSecond.SessionKey, streamSecond.ExpectedSessionInstanceID)
+	}
+	if stateful, _ := streamZeroReceipt["stateful_session"].(bool); stateful {
+		t.Fatalf("streaming 0-delta stateless fallback returned stateful_session=true: %+v", streamZeroReceipt)
+	}
+	if streamZeroReceipt["outcome"] != "completed" || streamZeroReceipt["text"] != `{"answer":"stream-fallback-ok"}` {
+		t.Fatalf("unexpected receipt after streaming 0-delta fallback: %+v", streamZeroReceipt)
+	}
+
+	// Turn-2+ delta turn bound to an existing resident session (ExpectedSessionInstanceID != "")
+	// NEVER executes native-schema fallback even on 0-delta failure so the caller
+	// can re-seed the conversation cleanly.
+	callsBeforeDeltaTurn := invoker.calls()
+	invoker.deltas = nil
+	invoker.results = []provider.ModelInvokeResult{
+		{Outcome: provider.ModelInvokeFailed, Reason: "native schema error on turn 2"},
+		{Outcome: provider.ModelInvokeCompleted, Text: `{"answer":"must-not-run"}`, Model: "localmodels-byok/qwen4-35b"},
+	}
+	streamDeltaTurnCmd := modelInvokeCommand("stream-delta-turn-no-fallback", map[string]any{
+		"model":                        "localmodels-byok/qwen4-35b",
+		"mode":                         "structured",
+		"reasoning_effort":             "low",
+		"stream_deltas":                true,
+		"session_key":                  "voice-session-turn-2",
+		"expected_session_instance_id": "inst-1",
+	})
+	streamDeltaTurnCmd.RuntimeType = "pi"
+	if err := d.handleModelInvoke(context.Background(), stream, streamDeltaTurnCmd); err != nil {
+		t.Fatal(err)
+	}
+	deltaFirst := <-invoker.started
+	streamDeltaTurnReceipt := waitForModelInvoked(t, stream, "stream-delta-turn-no-fallback")
+	if !deltaFirst.PiNativeJSONSchema || deltaFirst.ExpectedSessionInstanceID != "inst-1" {
+		t.Fatalf("delta turn first req = (schema=%v, expected=%q), want (true, inst-1)",
+			deltaFirst.PiNativeJSONSchema, deltaFirst.ExpectedSessionInstanceID)
+	}
+	if streamDeltaTurnReceipt["outcome"] != "failed" {
+		t.Fatalf("delta turn outcome = %v, want failed", streamDeltaTurnReceipt["outcome"])
+	}
+	if gotCalls := invoker.calls() - callsBeforeDeltaTurn; gotCalls != 1 {
+		t.Fatalf("delta turn invoker calls = %d, want 1 (no fallback when ExpectedSessionInstanceID is set)", gotCalls)
+	}
+
+	// Streaming structured call failing AFTER emitting >=1 delta NEVER falls
+	// back, preventing duplicate or corrupted streamed speech.
+	callsBeforePartial := invoker.calls()
+	invoker.deltas = []string{`{"speech":"Hello`}
+	invoker.results = []provider.ModelInvokeResult{
+		{Outcome: provider.ModelInvokeFailed, Reason: "stream interrupted after partial delta"},
+		{Outcome: provider.ModelInvokeCompleted, Text: `{"speech":"must-not-run"}`, Model: "localmodels-byok/qwen4-35b"},
+	}
+	streamPartialCmd := modelInvokeCommand("stream-partial-delta-no-fallback", map[string]any{
 		"model":            "localmodels-byok/qwen4-35b",
 		"mode":             "structured",
 		"reasoning_effort": "low",
 		"stream_deltas":    true,
 	})
-	streamCmd.RuntimeType = "pi"
-	if err := d.handleModelInvoke(context.Background(), stream, streamCmd); err != nil {
+	streamPartialCmd.RuntimeType = "pi"
+	if err := d.handleModelInvoke(context.Background(), stream, streamPartialCmd); err != nil {
 		t.Fatal(err)
 	}
 	<-invoker.started
-	streamReceipt := waitForModelInvoked(t, stream, "stream-no-fallback")
-	if streamReceipt["outcome"] != "failed" {
-		t.Fatalf("stream outcome = %v, want failed", streamReceipt["outcome"])
+	streamPartialReceipt := waitForModelInvoked(t, stream, "stream-partial-delta-no-fallback")
+	if streamPartialReceipt["outcome"] != "failed" {
+		t.Fatalf("stream partial-delta outcome = %v, want failed", streamPartialReceipt["outcome"])
 	}
-	if gotCalls := invoker.calls(); gotCalls != 3 {
-		t.Fatalf("total invoker calls = %d, want 3 (no streaming fallback)", gotCalls)
+	if gotCalls := invoker.calls() - callsBeforePartial; gotCalls != 1 {
+		t.Fatalf("partial-delta streaming invoker calls = %d, want 1 (no fallback after delta)", gotCalls)
 	}
+	invoker.deltas = nil
+	d.modelInvokeDelta.Store(false)
 
 	// Offline host: networkUnavailableModelInvoke runs before fallback, so the
 	// call stops immediately as unavailable without spawning a second Pi process.
+	callsBeforeOffline := invoker.calls()
 	d.dialNetwork = func(context.Context, string, string) error { return fmt.Errorf("no route to host") }
 	invoker.results = []provider.ModelInvokeResult{
 		{Outcome: provider.ModelInvokeFailed, Reason: "dial tcp: no route to host"},
@@ -1734,8 +1818,8 @@ func TestModelInvokeFallsBackFromPiNativeJSONSchemaOnFailure(t *testing.T) {
 	if offlineReceipt["outcome"] != "unavailable" {
 		t.Fatalf("offline outcome = %v, want unavailable", offlineReceipt["outcome"])
 	}
-	if gotCalls := invoker.calls(); gotCalls != 4 {
-		t.Fatalf("total invoker calls = %d, want 4 (no offline fallback)", gotCalls)
+	if gotCalls := invoker.calls() - callsBeforeOffline; gotCalls != 1 {
+		t.Fatalf("offline invoker calls = %d, want 1 (no offline fallback)", gotCalls)
 	}
 
 	// Exhausted timeout budget: when the first attempt finishes after the
@@ -2010,4 +2094,136 @@ func TestModelInvokeDeltaRespectsTimeoutAndNeverRacesAfterTerminal(t *testing.T)
 			t.Fatalf("terminalIdx=%d deltaCount=%d, want terminal present and deltaCount=1", terminalIdx, deltaCount)
 		}
 	})
+}
+
+type streamingAwareLocalModels struct {
+	*fakeLocalModels
+	streamingNativeSchema map[string]bool
+}
+
+func (s *streamingAwareLocalModels) SupportsNativeJSONSchema(piModel string, streaming bool) bool {
+	if streaming && s.streamingNativeSchema != nil {
+		if allow, ok := s.streamingNativeSchema[piModel]; ok {
+			return allow
+		}
+	}
+	return s.fakeLocalModels.SupportsNativeJSONSchema(piModel, streaming)
+}
+
+func TestModelInvokePolyStrataXGrammarStructuredAndThinkingDisable(t *testing.T) {
+	invoker := newFakeModelInvoker()
+	close(invoker.release)
+	stream := &fakeStream{}
+	const polyModel = "localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M"
+	const polyBufferedModel = "localmodels-lib-gemma-4-buf/Gemma-4-Buf"
+
+	baseLib := &fakeLocalModels{
+		managedPiDir: t.TempDir(),
+		nativeJSONSchema: map[string]bool{
+			polyModel:         true,
+			polyBufferedModel: true,
+		},
+		engines: map[string]string{
+			polyModel:         "polystrata",
+			polyBufferedModel: "polystrata",
+		},
+		piSpecs: map[string]localmodels.DirectPiModelSpec{
+			polyModel: {
+				PiModel:         polyModel,
+				Engine:          "polystrata",
+				Efforts:         []string{"none", "low", "medium", "high"},
+				ThinkingControl: "reasoning_effort_none",
+			},
+			polyBufferedModel: {
+				PiModel:         polyBufferedModel,
+				Engine:          "polystrata",
+				Efforts:         []string{"low", "medium", "high"},
+				ThinkingControl: "reasoning_effort_none",
+			},
+		},
+	}
+	library := &streamingAwareLocalModels{
+		fakeLocalModels: baseLib,
+		streamingNativeSchema: map[string]bool{
+			polyModel:         true,
+			polyBufferedModel: false,
+		},
+	}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		ControlPlane:      fakeControlPlane{stream: stream},
+		IdentityStore:     fakeStore{},
+		OperationResolver: prepareOperationResolver{workingDirectory: t.TempDir()},
+		LocalModels:       library,
+		ModelInvoker:      invoker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.dialNetwork = func(context.Context, string, string) error { return nil }
+	t.Cleanup(d.WaitForOperations)
+
+	for _, tc := range []struct {
+		id           string
+		model        string
+		effort       string
+		streamDeltas bool
+		wantSchema   bool
+		wantEffort   string
+	}{
+		{
+			id:           "polystrata-xgrammar-non-streaming-disables-thinking",
+			model:        polyModel,
+			effort:       "medium",
+			streamDeltas: false,
+			wantSchema:   true,
+			wantEffort:   "none",
+		},
+		{
+			id:           "polystrata-xgrammar-streaming-enables-schema-keeps-effort",
+			model:        polyModel,
+			effort:       "low",
+			streamDeltas: true,
+			wantSchema:   true,
+			wantEffort:   "low",
+		},
+		{
+			id:           "polystrata-buffered-non-streaming-no-none-effort-keeps-effort",
+			model:        polyBufferedModel,
+			effort:       "medium",
+			streamDeltas: false,
+			wantSchema:   true,
+			wantEffort:   "medium",
+		},
+		{
+			id:           "polystrata-buffered-streaming-disables-schema",
+			model:        polyBufferedModel,
+			effort:       "low",
+			streamDeltas: true,
+			wantSchema:   false,
+			wantEffort:   "low",
+		},
+	} {
+		cmd := modelInvokeCommand(tc.id, map[string]any{
+			"model":            tc.model,
+			"mode":             "structured",
+			"reasoning_effort": tc.effort,
+			"stream_deltas":    tc.streamDeltas,
+		})
+		cmd.RuntimeType = "pi"
+		if err := d.handleModelInvoke(context.Background(), stream, cmd); err != nil {
+			t.Fatal(err)
+		}
+		got := <-invoker.started
+		waitForModelInvoked(t, stream, tc.id)
+		if got.PiNativeJSONSchema != tc.wantSchema {
+			t.Fatalf("%s: PiNativeJSONSchema = %v, want %v", tc.id, got.PiNativeJSONSchema, tc.wantSchema)
+		}
+		if got.ReasoningEffort != tc.wantEffort {
+			t.Fatalf("%s: ReasoningEffort = %q, want %q", tc.id, got.ReasoningEffort, tc.wantEffort)
+		}
+		if got.LocalEngine != "polystrata" {
+			t.Fatalf("%s: LocalEngine = %q, want polystrata", tc.id, got.LocalEngine)
+		}
+	}
 }

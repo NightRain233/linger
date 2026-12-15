@@ -21,7 +21,10 @@ import {
   type RuntimePreparation,
   type RuntimePreparationInput,
 } from "./contracts.js";
-import { STATIC_PREFIX_END_MARKER } from "../prompt/prefix-boundary.js";
+import {
+  STATIC_PREFIX_END_MARKER,
+  STATIC_PREFIX_SHARED_SLOT_MARKER,
+} from "../prompt/prefix-boundary.js";
 import type { AgentInput, RunEvent } from "../executor/provider.js";
 import type { ExecutionContextRef } from "../executor/context-ref.js";
 import type { Message, AgentCapability, AgentType } from "../executor/types.js";
@@ -58,7 +61,7 @@ const scopePorts = (
 /**
  * Validates the complete catalog once: unique identities, nonempty scope port
  * declarations, valid match shapes, existing references, and acyclic
- * same-scope/same-port `after` edges.
+ * same-scope/same-port `after` and `before` edges.
  */
 export const assertValidFeatureCatalog = (
   features: readonly FeatureDeclaration[],
@@ -116,6 +119,18 @@ export const assertValidFeatureCatalog = (
               `Feature ${feature.id} orders ${scope}.${port} after ${reference}, which does not declare that port`,
             );
         }
+        for (const reference of order?.before ?? []) {
+          const target = byId.get(reference);
+          if (!target)
+            throw new Error(
+              `Feature ${feature.id} orders before unknown feature ${reference}`,
+            );
+          const targetPorts = scopePorts(target, scope);
+          if (!targetPorts || !(port in targetPorts))
+            throw new Error(
+              `Feature ${feature.id} orders ${scope}.${port} before ${reference}, which does not declare that port`,
+            );
+        }
         for (const reference of order?.requires ?? []) {
           const target = byId.get(reference);
           if (!target)
@@ -136,10 +151,16 @@ export const assertValidFeatureCatalog = (
       for (const port of Object.keys(scopePorts(feature, scope) ?? {}))
         ports.add(port);
     for (const port of ports) {
-      const edges = new Map<string, readonly string[]>();
+      const edges = new Map<string, string[]>();
+      const addEdge = (from: string, to: string): void => {
+        const list = edges.get(from);
+        if (list) list.push(to);
+        else edges.set(from, [to]);
+      };
       for (const feature of features) {
         const order = scopePorts(feature, scope)?.[port];
-        if (order?.after?.length) edges.set(feature.id, order.after);
+        for (const after of order?.after ?? []) addEdge(feature.id, after);
+        for (const before of order?.before ?? []) addEdge(before, feature.id);
       }
       assertAcyclic(edges, `${scope}.${port}`);
     }
@@ -274,7 +295,8 @@ const assertHandlersMatchPorts = <H>(
 
 /**
  * Deterministic per-port order: topological on same-scope/same-port `after`
- * edges with the stable feature id as tie-break. No implicit parallelism.
+ * and `before` edges with the stable feature id as tie-break. No implicit
+ * parallelism.
  */
 const orderedHandlers = <H, K extends keyof H & string>(
   bound: readonly BoundFeature<H>[],
@@ -295,16 +317,30 @@ const orderedHandlers = <H, K extends keyof H & string>(
     entries.map((entry) => [entry.entry.feature.id, entry]),
   );
   const incoming = new Map<string, number>();
-  const outgoing = new Map<string, string[]>();
+  const outgoing = new Map<string, Set<string>>();
   for (const { entry } of entries) {
-    incoming.set(entry.feature.id, incoming.get(entry.feature.id) ?? 0);
+    incoming.set(entry.feature.id, 0);
+  }
+  const addDirectedEdge = (from: string, to: string): void => {
+    if (!entriesById.has(from) || !entriesById.has(to)) return;
+    let targets = outgoing.get(from);
+    if (!targets) {
+      targets = new Set<string>();
+      outgoing.set(from, targets);
+    }
+    if (targets.has(to)) return;
+    targets.add(to);
+    incoming.set(to, (incoming.get(to) ?? 0) + 1);
+  };
+  for (const { entry } of entries) {
     const order = (
       entry.declaration.ports as Record<string, FeaturePortOrder | undefined>
     )[port];
     for (const after of order?.after ?? []) {
-      if (!entriesById.has(after)) continue;
-      incoming.set(entry.feature.id, (incoming.get(entry.feature.id) ?? 0) + 1);
-      outgoing.set(after, [...(outgoing.get(after) ?? []), entry.feature.id]);
+      addDirectedEdge(after, entry.feature.id);
+    }
+    for (const before of order?.before ?? []) {
+      addDirectedEdge(entry.feature.id, before);
     }
   }
   const ready = [...incoming.entries()]
@@ -546,9 +582,12 @@ export const composeContextFeatures = (input: {
       }
       if (dynamicParts.length === 0) return staticParts.join("\n\n");
       if (staticParts.length === 0) return dynamicParts.join("\n\n");
-      return [...staticParts, STATIC_PREFIX_END_MARKER, ...dynamicParts].join(
-        "\n\n",
-      );
+      return [
+        STATIC_PREFIX_SHARED_SLOT_MARKER,
+        ...staticParts,
+        STATIC_PREFIX_END_MARKER,
+        ...dynamicParts,
+      ].join("\n\n");
     },
     notificationContext(notificationInput) {
       return orderedHandlers(bound, "contributeNotificationContext").flatMap(

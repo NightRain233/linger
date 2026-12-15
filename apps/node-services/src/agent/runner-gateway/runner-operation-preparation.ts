@@ -10,6 +10,7 @@ import {
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_STOP_HOOK_COMPUTER_VERSION,
+  filterSessionOptionsForDaemon,
   findRuntimeModel,
   isComputerVersionAtLeast,
   LocalRuntimeAuthenticationRequiredError,
@@ -237,6 +238,10 @@ export class RunnerOperationPreparation {
       options.runContext,
       connection.hello.daemon_version,
     );
+    const sessionOptions = filterSessionOptionsForDaemon(
+      options.sessionOptions,
+      connection.hello.daemon_version,
+    );
     const command = parseAgentToDaemonEnvelope({
       type: "prepare",
       target: "provider",
@@ -257,7 +262,7 @@ export class RunnerOperationPreparation {
       runtime_instance_id: target.runtimeInstanceId,
       context_view_ref: contextViewRefIdentity(options.contextViewRef),
       runtime,
-      session_options: options.sessionOptions,
+      session_options: sessionOptions,
       session: options.session,
       ...(runContext !== undefined ? { run_context: runContext } : {}),
     });

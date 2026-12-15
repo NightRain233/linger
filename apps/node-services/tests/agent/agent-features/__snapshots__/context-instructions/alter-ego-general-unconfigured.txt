@@ -1,3 +1,5 @@
+<!-- LINGER_SHARED_STATIC_PREFIX_SLOT -->
+
 <personality_spec>
 # Communication Constitution
 

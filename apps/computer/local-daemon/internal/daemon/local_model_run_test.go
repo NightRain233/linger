@@ -568,7 +568,7 @@ func (f *fakeLocalModels) EngineForModel(piModel string) string {
 	return f.engines[piModel]
 }
 
-func (f *fakeLocalModels) SupportsNativeJSONSchema(piModel string) bool {
+func (f *fakeLocalModels) SupportsNativeJSONSchema(piModel string, _ bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.nativeJSONSchema[piModel]

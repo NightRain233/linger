@@ -2,7 +2,10 @@ package native
 
 import (
 	"cmp"
+	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -35,36 +39,185 @@ const (
 	// piSkillHintMaxRunes caps a skill's inline routing text. The first
 	// sentence of a description is usually the routing text, so a whole
 	// sentence fits; a word cut would make the model misread the skill.
-	piSkillHintMaxRunes            = 160
-	piMaxDiscoveredSkillViews      = 64
-	piMaxDiscoveredSkillSignatures = 8
-	piLegacyLocalPrefix            = "localmodels-library/"
-	piLocalProviderPrefix          = "localmodels-lib-"
+	piSkillHintMaxRunes             = 160
+	piMaxDiscoveredSkillViews       = 64
+	piMaxDiscoveredSkillSignatures  = 8
+	piLegacyLocalPrefix             = "localmodels-library/"
+	piLocalProviderPrefix           = "localmodels-lib-"
+	pinnedMinimalSkillsFileVersion  = 1
+	pinnedMinimalSkillsMaxFileBytes = 1 << 20
 )
 
 // PiSkillEntry holds one skill directory name and its compact inline routing
 // hint parsed from SKILL.md frontmatter.
 type PiSkillEntry struct {
-	Name string
-	Hint string
+	Name string `json:"name"`
+	Hint string `json:"hint,omitempty"`
+}
+
+type pinnedMinimalSkillsFile struct {
+	Version int                       `json:"version"`
+	ByModel map[string][]PiSkillEntry `json:"by_model"`
 }
 
 // PinnedMinimalSkillsCache stores the minimal-tier Pi skill entries pinned
 // during prefix warm-up, keyed by normalized Pi model ID with monotonic
-// generation fencing against superseded or invalidated warm-ups.
+// generation fencing against superseded or invalidated warm-ups. When backed by
+// a path, Begin (when clearing a recorded pin), Commit, Set, Invalidate, and
+// InvalidateAll persist the latest state atomically so Daemon restarts keep
+// PolyStrata RAM pins aligned.
 type PinnedMinimalSkillsCache struct {
-	mu      sync.RWMutex
-	nextGen uint64
-	genBy   map[string]uint64
-	byModel map[string][]PiSkillEntry
+	mu           sync.RWMutex
+	nextGen      uint64
+	genBy        map[string]uint64
+	byModel      map[string][]PiSkillEntry
+	stateRev     uint64
+	path         string
+	persistMu    sync.Mutex
+	persistedRev uint64
 }
 
-// NewPinnedMinimalSkillsCache returns an empty PinnedMinimalSkillsCache.
+// NewPinnedMinimalSkillsCache returns an empty in-memory PinnedMinimalSkillsCache.
 func NewPinnedMinimalSkillsCache() *PinnedMinimalSkillsCache {
 	return &PinnedMinimalSkillsCache{
 		genBy:   make(map[string]uint64),
 		byModel: make(map[string][]PiSkillEntry),
 	}
+}
+
+// NewPinnedMinimalSkillsCacheWithPath returns a PinnedMinimalSkillsCache backed
+// by path. Any existing valid JSON snapshot is loaded best-effort; missing or
+// corrupt files are ignored so startup never fails.
+func NewPinnedMinimalSkillsCacheWithPath(path string) *PinnedMinimalSkillsCache {
+	cache := NewPinnedMinimalSkillsCache()
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return cache
+	}
+	cache.path = trimmed
+	if loaded, err := loadPinnedMinimalSkillsFile(trimmed); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Debug("pi.pinned_minimal_skills_load_ignored", "path", trimmed, "error", err)
+		}
+	} else {
+		cache.byModel = loaded
+	}
+	return cache
+}
+
+func loadPinnedMinimalSkillsFile(path string) (map[string][]PiSkillEntry, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("pinned minimal skills file is not a regular file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, pinnedMinimalSkillsMaxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > pinnedMinimalSkillsMaxFileBytes {
+		return nil, errors.New("pinned minimal skills file exceeds size limit")
+	}
+	var payload pinnedMinimalSkillsFile
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, err
+	}
+	if payload.Version != pinnedMinimalSkillsFileVersion {
+		return nil, errors.New("unsupported pinned minimal skills version")
+	}
+	loaded := make(map[string][]PiSkillEntry, len(payload.ByModel))
+	for model, entries := range payload.ByModel {
+		key := normalizePinnedMinimalSkillsModelKey(model)
+		if key == "" || len(entries) == 0 {
+			continue
+		}
+		valid := make([]PiSkillEntry, 0, len(entries))
+		for _, entry := range entries {
+			if strings.TrimSpace(entry.Name) == "" {
+				continue
+			}
+			valid = append(valid, entry)
+		}
+		if len(valid) > 0 {
+			loaded[key] = valid
+		}
+	}
+	return loaded, nil
+}
+
+func writePinnedMinimalSkillsFile(path string, snapshot map[string][]PiSkillEntry) error {
+	encoded, err := json.Marshal(pinnedMinimalSkillsFile{
+		Version: pinnedMinimalSkillsFileVersion,
+		ByModel: snapshot,
+	})
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(dir, ".pinned-minimal-skills-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	_, err = temp.Write(encoded)
+	if err == nil {
+		err = temp.Sync()
+	}
+	if closeErr := temp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Chmod(tempName, 0o600)
+	}
+	if err == nil {
+		err = privatefs.ReplaceFile(tempName, path)
+	}
+	if err != nil {
+		_ = os.Remove(tempName)
+		return err
+	}
+	return nil
+}
+
+// persistLatest snapshots the latest in-memory map under persistMu -> mu.RLock
+// and atomically replaces the backing file so concurrent mutations never write
+// an older state over a newer one.
+func (c *PinnedMinimalSkillsCache) persistLatest() {
+	if c == nil || c.path == "" {
+		return
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+
+	c.mu.RLock()
+	rev := c.stateRev
+	if rev <= c.persistedRev {
+		c.mu.RUnlock()
+		return
+	}
+	snapshot := make(map[string][]PiSkillEntry, len(c.byModel))
+	for model, entries := range c.byModel {
+		if len(entries) > 0 {
+			snapshot[model] = slices.Clone(entries)
+		}
+	}
+	c.mu.RUnlock()
+
+	if err := writePinnedMinimalSkillsFile(c.path, snapshot); err != nil {
+		slog.Debug("pi.pinned_minimal_skills_save_failed", "path", c.path, "error", err)
+		return
+	}
+	c.persistedRev = rev
 }
 
 func normalizePinnedMinimalSkillsModelKey(model string) string {
@@ -86,14 +239,21 @@ func (c *PinnedMinimalSkillsCache) Begin(model string) uint64 {
 		return 0
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.genBy == nil {
 		c.genBy = make(map[string]uint64)
 	}
 	c.nextGen++
 	gen := c.nextGen
 	c.genBy[key] = gen
-	delete(c.byModel, key)
+	_, hadEntry := c.byModel[key]
+	if hadEntry {
+		delete(c.byModel, key)
+		c.stateRev++
+	}
+	c.mu.Unlock()
+	if hadEntry {
+		c.persistLatest()
+	}
 	return gen
 }
 
@@ -108,18 +268,21 @@ func (c *PinnedMinimalSkillsCache) Commit(model string, gen uint64, entries []Pi
 		return false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.genBy[key] != gen {
+		c.mu.Unlock()
 		return false
 	}
 	if len(entries) == 0 {
 		delete(c.byModel, key)
-		return true
+	} else {
+		if c.byModel == nil {
+			c.byModel = make(map[string][]PiSkillEntry)
+		}
+		c.byModel[key] = slices.Clone(entries)
 	}
-	if c.byModel == nil {
-		c.byModel = make(map[string][]PiSkillEntry)
-	}
-	c.byModel[key] = slices.Clone(entries)
+	c.stateRev++
+	c.mu.Unlock()
+	c.persistLatest()
 	return true
 }
 
@@ -134,13 +297,15 @@ func (c *PinnedMinimalSkillsCache) Invalidate(model string) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.genBy == nil {
 		c.genBy = make(map[string]uint64)
 	}
 	c.nextGen++
 	c.genBy[key] = c.nextGen
 	delete(c.byModel, key)
+	c.stateRev++
+	c.mu.Unlock()
+	c.persistLatest()
 }
 
 // InvalidateAll clears every pinned entry and fences every in-flight Begin
@@ -150,10 +315,12 @@ func (c *PinnedMinimalSkillsCache) InvalidateAll() {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.nextGen++
 	clear(c.genBy)
 	clear(c.byModel)
+	c.stateRev++
+	c.mu.Unlock()
+	c.persistLatest()
 }
 
 // Set atomically stores a defensive copy of entries for model, or removes model
@@ -167,7 +334,6 @@ func (c *PinnedMinimalSkillsCache) Set(model string, entries []PiSkillEntry) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.genBy == nil {
 		c.genBy = make(map[string]uint64)
 	}
@@ -175,12 +341,15 @@ func (c *PinnedMinimalSkillsCache) Set(model string, entries []PiSkillEntry) {
 	c.genBy[key] = c.nextGen
 	if len(entries) == 0 {
 		delete(c.byModel, key)
-		return
+	} else {
+		if c.byModel == nil {
+			c.byModel = make(map[string][]PiSkillEntry)
+		}
+		c.byModel[key] = slices.Clone(entries)
 	}
-	if c.byModel == nil {
-		c.byModel = make(map[string][]PiSkillEntry)
-	}
-	c.byModel[key] = slices.Clone(entries)
+	c.stateRev++
+	c.mu.Unlock()
+	c.persistLatest()
 }
 
 // Get returns a defensive copy of the pinned minimal skill entries for model,

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -165,9 +166,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 	if useMinimalSkills && strings.TrimSpace(r.ContextViewsDir) != "" {
 		pinnedSkills = native.DiscoverCommonMinimalSkills(r.ContextViewsDir)
 	}
-	if skillBlock := native.FormatPiMinimalSkillIndex(pinnedSkills); skillBlock != "" {
-		guides = append(guides, skillBlock)
-	}
+	skillBlock := native.FormatPiMinimalSkillIndex(pinnedSkills)
 	if r.TempBase != "" {
 		if err := os.MkdirAll(r.TempBase, 0o700); err != nil {
 			return false, fmt.Errorf("create prefix warm-up temp root: %w", err)
@@ -232,7 +231,7 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 		entries = entries[:1]
 	}
 	for _, entry := range entries {
-		assembled := lingercontext.AssembleWarmupSystemPrompt(entry.prefix, guides)
+		assembled := lingercontext.AssembleWarmupSystemPromptWithSkills(entry.prefix, guides, skillBlock)
 		if assembled == "" {
 			continue
 		}
@@ -348,7 +347,8 @@ func (r *PrefixWarmupRunner) WarmupEphemeralSystemPrompt(ctx context.Context, re
 }
 
 // applyPinnedMinimalSkills embeds a model's warmed minimal <skills> block
-// immediately before the static-prefix boundary of a Pi OperationSpec when the
+// inside the static prefix of a Pi OperationSpec (at SkillsInsertBytes when
+// HasSkillsInsertOffset is set, or at StaticPrefixBytes otherwise) when the
 // live context window uses the minimal skill index and every pinned (Name,
 // Hint) entry matches the Run's workspace byte for byte. Any extra workspace
 // skills are appended at the tail in <additional-skills>.
@@ -371,14 +371,37 @@ func (d *Daemon) applyPinnedMinimalSkills(spec *provider.OperationSpec) {
 	if !matched {
 		return
 	}
-	staticPrefix := spec.SystemPrompt[:spec.StaticPrefixBytes]
+	insertAt := spec.StaticPrefixBytes
+	if spec.HasSkillsInsertOffset && spec.SkillsInsertBytes >= 0 && spec.SkillsInsertBytes <= spec.StaticPrefixBytes {
+		insertAt = spec.SkillsInsertBytes
+	}
+	before := spec.SystemPrompt[:insertAt]
+	afterStatic := spec.SystemPrompt[insertAt:spec.StaticPrefixBytes]
 	tail := spec.SystemPrompt[spec.StaticPrefixBytes:]
+	if insertAt > 0 && afterStatic != "" && !strings.HasPrefix(afterStatic, "\n\n") {
+		return
+	}
 	if tail != "" && !strings.HasPrefix(tail, "\n\n") {
 		return
 	}
+	oldStaticLen := spec.StaticPrefixBytes
+	var newStatic string
+	var newSkillsInsert int
+	if insertAt == 0 {
+		if afterStatic != "" {
+			newStatic = prefixBlock + "\n\n" + afterStatic
+		} else {
+			newStatic = prefixBlock
+		}
+		newSkillsInsert = len(prefixBlock)
+	} else {
+		inserted := "\n\n" + prefixBlock
+		newStatic = before + inserted + afterStatic
+		newSkillsInsert = insertAt + len(inserted)
+	}
 	rest := strings.TrimPrefix(tail, "\n\n")
-	parts := make([]string, 0, 4)
-	parts = append(parts, staticPrefix, prefixBlock)
+	parts := make([]string, 0, 3)
+	parts = append(parts, newStatic)
 	if strings.TrimSpace(rest) != "" {
 		parts = append(parts, rest)
 	}
@@ -386,7 +409,9 @@ func (d *Daemon) applyPinnedMinimalSkills(spec *provider.OperationSpec) {
 		parts = append(parts, extraBlock)
 	}
 	spec.SystemPrompt = strings.Join(parts, "\n\n")
-	spec.StaticPrefixBytes = len(staticPrefix) + len("\n\n") + len(prefixBlock)
+	spec.StaticPrefixBytes += len(newStatic) - oldStaticLen
+	spec.SkillsInsertBytes = newSkillsInsert
+	spec.HasSkillsInsertOffset = true
 	spec.SkillsIndexed = true
 }
 
@@ -400,14 +425,16 @@ func (r *PrefixWarmupRunner) httpClient() *http.Client {
 func (r *PrefixWarmupRunner) staticPrefixes(ctx context.Context, contentURL string, windowsGitBash *bool) (staticPrefixBundle, bool, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, defaultPrefixFetchTimeout)
 	defer cancel()
-	endpoint := contentURL + "/static-prefixes/v1"
+	query := url.Values{}
+	query.Set("shared_prefix_slot", "1")
 	if windowsGitBash != nil {
 		if *windowsGitBash {
-			endpoint += "?windows_git_bash=1"
+			query.Set("windows_git_bash", "1")
 		} else {
-			endpoint += "?windows_git_bash=0"
+			query.Set("windows_git_bash", "0")
 		}
 	}
+	endpoint := contentURL + "/static-prefixes/v1?" + query.Encode()
 	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return staticPrefixBundle{}, false, err

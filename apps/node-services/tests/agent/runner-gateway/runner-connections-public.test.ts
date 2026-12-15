@@ -22,7 +22,10 @@ import {
   testRegistryOf,
 } from "../test-support/runner-gateway.js";
 import { TeamHubRuntimeStateError } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
-import { renderStaticPrefixBundle } from "../../../src/agent/prompt/index.js";
+import {
+  STATIC_PREFIX_SHARED_SLOT_MARKER,
+  renderStaticPrefixBundle,
+} from "../../../src/agent/prompt/index.js";
 import { runtimeDiagnostics } from "./runtime-diagnostics-fixture.js";
 
 import {
@@ -1235,9 +1238,25 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         connectedApps: false,
         permissionReview: true,
         shellDialect: "posix",
+        sharedPrefixSlot: false,
       }).prefixes,
     );
+    expect(first.prefixes.meta.full).not.toContain(
+      STATIC_PREFIX_SHARED_SLOT_MARKER,
+    );
     expect(first.prefixes.meta.full).toContain("<tool-approval-protocol>");
+    const firstWithSharedSlot = await fetchPrefixes(1, "?shared_prefix_slot=1");
+    expect(firstWithSharedSlot.prefixes).toEqual(
+      renderStaticPrefixBundle({
+        connectedApps: false,
+        permissionReview: true,
+        shellDialect: "posix",
+        sharedPrefixSlot: true,
+      }).prefixes,
+    );
+    expect(firstWithSharedSlot.prefixes.meta.full).toContain(
+      STATIC_PREFIX_SHARED_SLOT_MARKER,
+    );
     conn1.disconnect();
 
     flags = { connectedApps: true, permissionReview: false };
@@ -1248,6 +1267,7 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         connectedApps: true,
         permissionReview: false,
         shellDialect: "posix",
+        sharedPrefixSlot: false,
       }).prefixes,
     );
     expect(second.prefixes.meta.full).not.toContain("<tool-approval-protocol>");
@@ -1264,6 +1284,7 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         connectedApps: true,
         permissionReview: false,
         shellDialect: "windows-pi",
+        sharedPrefixSlot: false,
       }).prefixes,
     );
     expect(windowsFallback.prefixes.meta.full).toContain("powershell");
@@ -1285,6 +1306,7 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         connectedApps: true,
         permissionReview: false,
         shellDialect: "windows-pi",
+        sharedPrefixSlot: false,
       }).prefixes,
     );
     // Warm-up requests carrying ?windows_git_bash=1 never race WebSocket diagnostics.
@@ -1297,6 +1319,7 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         connectedApps: true,
         permissionReview: false,
         shellDialect: "posix",
+        sharedPrefixSlot: false,
       }).prefixes,
     );
     await winBashConn.receive({
@@ -1314,6 +1337,7 @@ describe("RunnerGateway local Computer reconnect wait", () => {
         connectedApps: true,
         permissionReview: false,
         shellDialect: "posix",
+        sharedPrefixSlot: false,
       }).prefixes,
     );
     expect(windowsDualShell.prefixes.meta.full).toContain("<<'EOF'");

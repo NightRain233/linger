@@ -970,13 +970,16 @@ func TestRoomPrefixWarmupEligibilityGuards(t *testing.T) {
 		wantSuffix string
 	}{
 		{
-			name:       "resumed_session_skipped",
+			name:       "resumed_session_warmed",
 			runtime:    "pi",
 			contextKey: metaRoomKey("agent-1", "room-resumed"),
 			engine:     "polystrata",
 			parked:     true,
-			mutate:     func(s *provider.OperationSpec) { s.ResumeSessionID = "existing-session" },
-			wantWarmup: false,
+			mutate: func(s *provider.OperationSpec) {
+				s.CreateProviderSessionID = ""
+				s.ResumeSessionID = "existing-session"
+			},
+			wantWarmup: true,
 		},
 		{
 			name:       "llama_cpp_engine_skipped",
@@ -1504,4 +1507,104 @@ func TestRoomPrefixWarmupYieldingModelInvoke(t *testing.T) {
 			t.Fatalf("warmupCalls after operation preemption = %d, want 0", warmupCalls.Load())
 		}
 	})
+}
+
+func TestRoomPrefixWarmupResumedRoomWarmsDeduplicatesAndCancelsOnOperationStart(t *testing.T) {
+	ws := t.TempDir()
+	spec := defaultRoomWarmupSpec(t, ws)
+	spec.CreateProviderSessionID = ""
+	spec.ResumeSessionID = "existing-pi-session-42"
+
+	resolver := &roomWarmupResolver{spec: spec}
+	backend := &roomWarmupBackend{parked: true}
+	models := &fakeLocalModels{engines: map[string]string{roomWarmupTestModel: "polystrata"}}
+
+	started := make(chan struct{}, 2)
+	canceled := make(chan struct{}, 1)
+	blockSecond := atomic.Bool{}
+	var calls atomic.Int32
+	var seenReq RoomPrefixWarmupRequest
+	var mu sync.Mutex
+
+	d, stream := newRoomWarmupTestDaemon(t, resolver, backend, models, nil, 10*time.Millisecond,
+		func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error) {
+			n := calls.Add(1)
+			mu.Lock()
+			seenReq = req
+			mu.Unlock()
+			started <- struct{}{}
+			if n == 2 && blockSecond.Load() {
+				<-ctx.Done()
+				canceled <- struct{}{}
+				return 0, ctx.Err()
+			}
+			return 5200, nil
+		},
+	)
+
+	// 1. First prepare for a resumed Meta Room executes Layer-2 warm-up cleanly.
+	if err := d.handleProviderPrepare(t.Context(), stream, piRoomPrepareCommand("prep-resumed-1", "agent-1", "room-resumed-1")); err != nil {
+		t.Fatal(err)
+	}
+	if payload := waitForProviderPrepared(t, stream, "prep-resumed-1"); payload["outcome"] != "ready" {
+		t.Fatalf("prepare outcome = %v, want ready", payload)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("resumed room warmup did not start")
+	}
+	d.WaitForOperations()
+	if calls.Load() != 1 {
+		t.Fatalf("resumed room warmup calls = %d, want 1", calls.Load())
+	}
+	mu.Lock()
+	if seenReq.Model != roomWarmupTestModel || seenReq.SystemPrompt != roomWarmupFullPrompt || seenReq.WorkingDir != ws {
+		t.Fatalf("unexpected resumed room warmup request: %+v", seenReq)
+	}
+	mu.Unlock()
+
+	// 2. Repeated prepare for the same resumed Room deduplicates within TTL.
+	if err := d.handleProviderPrepare(t.Context(), stream, piRoomPrepareCommand("prep-resumed-2", "agent-1", "room-resumed-1")); err != nil {
+		t.Fatal(err)
+	}
+	if payload := waitForProviderPrepared(t, stream, "prep-resumed-2"); payload["outcome"] != "ready" {
+		t.Fatalf("second prepare outcome = %v, want ready", payload)
+	}
+	d.WaitForOperations()
+	if calls.Load() != 1 {
+		t.Fatalf("deduplicated resumed room warmup calls = %d, want 1", calls.Load())
+	}
+
+	// 3. In-flight warm-up on a resumed Room is canceled immediately by operation.start.
+	d.InvalidateRoomPrefixWarmups()
+	blockSecond.Store(true)
+	if err := d.handleProviderPrepare(t.Context(), stream, piRoomPrepareCommand("prep-resumed-3", "agent-1", "room-resumed-1")); err != nil {
+		t.Fatal(err)
+	}
+	if payload := waitForProviderPrepared(t, stream, "prep-resumed-3"); payload["outcome"] != "ready" {
+		t.Fatalf("third prepare outcome = %v, want ready", payload)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("resumed room second warmup did not start")
+	}
+
+	opStart := startFromPrepare(prepareCommand("op-resumed-1"))
+	opStart.RuntimeType = "pi"
+	opStart.AgentID = "agent-1"
+	opStart.ExecutionContextKey = metaRoomKey("agent-1", "room-resumed-1")
+	if err := d.handleOperationStart(t.Context(), stream, opStart); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("operation.start did not cancel in-flight resumed room warmup")
+	}
+	d.WaitForOperations()
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
+	}
 }

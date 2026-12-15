@@ -28,6 +28,7 @@ import type {
   LocalTtsSynthesizeCommand,
   LocalTtsSynthesizeResult,
 } from "./runner-local-tts.js";
+import { stripStaticPrefixSharedSlotMarker } from "../prompt/prefix-boundary.js";
 import type {
   BrowserConnectionStatus,
   ByokConfigInput,
@@ -38,6 +39,7 @@ import type {
   LocalModelsSnapshot,
   ModelSourceStatus,
   RuntimeSetupStatus,
+  SessionOptions,
 } from "@linger/wire-contracts/runner-gateway/types";
 
 export type LocalRuntimeType = "claude" | "codex" | "pi" | "antigravity";
@@ -188,6 +190,14 @@ export const FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION = "0.78.0";
 // welcomed with `antigravity_model_source`).
 export const FIRST_RUNTIME_SETUP_COMPUTER_VERSION = "0.79.0";
 
+// The first release whose Context resolver consumes and strips
+// `STATIC_PREFIX_SHARED_SLOT_MARKER` from `session_options` instructions.
+// Older Daemons only strip `STATIC_PREFIX_END_MARKER` and would forward the
+// shared-slot HTML comment literally to the model, so Agent Service strips it
+// for releases below this floor (`"dev"` builds return `true` via
+// `isComputerVersionAtLeast`).
+export const FIRST_SHARED_STATIC_PREFIX_SLOT_COMPUTER_VERSION = "0.80.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */
@@ -208,6 +218,50 @@ export const isComputerVersionAtLeast = (
   }
   return true;
 };
+
+/**
+ * Strips `STATIC_PREFIX_SHARED_SLOT_MARKER` from `session_options` for Daemons
+ * older than {@link FIRST_SHARED_STATIC_PREFIX_SLOT_COMPUTER_VERSION} so they
+ * never send the literal HTML comment to a model.
+ */
+export function filterSessionOptionsForDaemon(
+  sessionOptions: SessionOptions,
+  daemonVersion: string,
+): SessionOptions {
+  if (
+    isComputerVersionAtLeast(
+      daemonVersion,
+      FIRST_SHARED_STATIC_PREFIX_SLOT_COMPUTER_VERSION,
+    )
+  ) {
+    return sessionOptions;
+  }
+  const baseInstructions =
+    sessionOptions.base_instructions === undefined
+      ? undefined
+      : stripStaticPrefixSharedSlotMarker(sessionOptions.base_instructions);
+  const developerInstructions =
+    sessionOptions.developer_instructions === undefined
+      ? undefined
+      : stripStaticPrefixSharedSlotMarker(
+          sessionOptions.developer_instructions,
+        );
+  if (
+    baseInstructions === sessionOptions.base_instructions &&
+    developerInstructions === sessionOptions.developer_instructions
+  ) {
+    return sessionOptions;
+  }
+  return {
+    ...sessionOptions,
+    ...(baseInstructions === undefined
+      ? {}
+      : { base_instructions: baseInstructions }),
+    ...(developerInstructions === undefined
+      ? {}
+      : { developer_instructions: developerInstructions }),
+  };
+}
 
 /** Local Computer Context executors and parked Codex share this idle window. */
 export const LOCAL_COMPUTER_IDLE_TIMEOUT_MS = 20 * 60 * 1000;

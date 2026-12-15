@@ -47,13 +47,14 @@ export interface FeatureMatch {
 }
 
 /**
- * Ordering and dependency metadata declared on one port binding. `after` only
- * orders handlers that declare the same port in the same scope; `requires`
- * declares membership dependencies that must be matched whenever this feature
- * is matched in that scope.
+ * Ordering and dependency metadata declared on one port binding. `after` and
+ * `before` only order handlers that declare the same port in the same scope;
+ * `requires` declares membership dependencies that must be matched whenever
+ * this feature is matched in that scope.
  */
 export interface FeaturePortOrder {
   readonly after?: readonly string[];
+  readonly before?: readonly string[];
   readonly requires?: readonly string[];
 }
 

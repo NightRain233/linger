@@ -248,7 +248,7 @@ func run(args []string) (resultErr error) {
 		activeModelSource.Load().WithPiSettingsSync(fn)
 	}
 	var warmupPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
-	pinnedMinimalSkills := native.NewPinnedMinimalSkillsCache()
+	pinnedMinimalSkills := native.NewPinnedMinimalSkillsCacheWithPath(filepath.Join(computer.StateDirectory, "pinned-minimal-skills.json"))
 	invalidatePinnedMinimalSkills := func(piModel string) {
 		if strings.TrimSpace(piModel) == "" {
 			pinnedMinimalSkills.InvalidateAll()

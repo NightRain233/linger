@@ -510,8 +510,13 @@ func TestPrefixWarmupRunnerPassesWindowsGitBashQueryParamWhenNegotiated(t *testi
 		t.Fatalf("windows_git_bash=1 Warmup = (%t, %v)", done, err)
 	}
 
-	if len(seenQueries) != 3 || seenQueries[0] != "" || seenQueries[1] != "windows_git_bash=0" || seenQueries[2] != "windows_git_bash=1" {
-		t.Fatalf("queries = %q, want [\"\", \"windows_git_bash=0\", \"windows_git_bash=1\"]", seenQueries)
+	wantQueries := []string{
+		"shared_prefix_slot=1",
+		"shared_prefix_slot=1&windows_git_bash=0",
+		"shared_prefix_slot=1&windows_git_bash=1",
+	}
+	if !reflect.DeepEqual(seenQueries, wantQueries) {
+		t.Fatalf("queries = %q, want %q", seenQueries, wantQueries)
 	}
 	if len(seenBashPaths) != 6 || seenBashPaths[0] != "" || seenBashPaths[2] != "" || seenBashPaths[4] != runner.WindowsGitBashPath {
 		t.Fatalf("profile WindowsGitBashPaths = %q", seenBashPaths)
@@ -1362,4 +1367,446 @@ func TestPrefixWarmupRunnerWarmupEphemeralSystemPrompt(t *testing.T) {
 	if opens.Load() != opensBefore || runCalls.Load() != runsBefore {
 		t.Fatalf("validation failures invoked MCP or Pi: opens=%d/%d runs=%d/%d", opens.Load(), opensBefore, runCalls.Load(), runsBefore)
 	}
+}
+
+func TestPrefixWarmupAndApplyPinnedMinimalSkillsParity(t *testing.T) {
+	const (
+		toolGuide  = "StaticToolGuide"
+		teamHubBin = "/opt/linger/cli"
+		model24K   = "localmodels-lib-qwen4/Qwen4-24K"
+		sharedCore = "SharedStaticCore"
+		metaRole   = "MetaRoleInstructions"
+		alterRole  = "AlterEgoRoleInstructions"
+	)
+	warmupServiceCmd := []string{"/opt/dev/linger-computer", "--config", "/tmp/dev.json"}
+	runServiceCmd := []string{"/Applications/Linger.app/Contents/MacOS/linger-computer-daemon", "--config", "/Users/u/prod.json"}
+
+	contextViewsDir := t.TempDir()
+	universal := []native.PiSkillEntry{
+		{Name: "alpha", Hint: "Alpha workflow"},
+		{Name: "beta", Hint: "Beta workflow"},
+		{Name: "gamma", Hint: "Gamma workflow"},
+	}
+	exactWS := filepath.Join(contextViewsDir, "view-general", "workspace")
+	supersetWS := filepath.Join(contextViewsDir, "view-anotherme", "workspace")
+	for _, entry := range universal {
+		writeWarmupSkillFixture(t, exactWS, entry.Name, entry.Hint+".")
+		writeWarmupSkillFixture(t, supersetWS, entry.Name, entry.Hint+".")
+	}
+	extraEntries := []native.PiSkillEntry{
+		{Name: "extra-1", Hint: "Extra skill one"},
+		{Name: "extra-2", Hint: "Extra skill two"},
+	}
+	for _, entry := range extraEntries {
+		writeWarmupSkillFixture(t, supersetWS, entry.Name, entry.Hint+".")
+	}
+	wantExtraBlock := native.FormatPiAdditionalSkillIndex(extraEntries)
+
+	for _, tc := range []struct {
+		name           string
+		withSharedSlot bool
+		metaStatic     string
+		alterStatic    string
+	}{
+		{
+			name:           "legacy_without_shared_slot",
+			withSharedSlot: false,
+			metaStatic:     "MetaStaticCore",
+			alterStatic:    "AlterEgoStaticCore",
+		},
+		{
+			name:           "with_leading_shared_slot_marker",
+			withSharedSlot: true,
+			metaStatic:     lingercontext.StaticPrefixSharedSlotMarker + "\n\n" + metaRole,
+			alterStatic:    lingercontext.StaticPrefixSharedSlotMarker + "\n\n" + alterRole,
+		},
+		{
+			name:           "with_mid_shared_slot_marker",
+			withSharedSlot: true,
+			metaStatic:     sharedCore + "\n\n" + lingercontext.StaticPrefixSharedSlotMarker + "\n\n" + metaRole,
+			alterStatic:    sharedCore + "\n\n" + lingercontext.StaticPrefixSharedSlotMarker + "\n\n" + alterRole,
+		},
+	} {
+		name := tc.name
+		withSharedSlot := tc.withSharedSlot
+		metaStatic := tc.metaStatic
+		alterStatic := tc.alterStatic
+
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/conn/static-prefixes/v1" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version":                          1,
+					"marker":                           lingercontext.StaticPrefixEndMarker,
+					"compact_max_context_tokens":       128 * 1024,
+					"minimal_max_context_tokens":       32 * 1024,
+					"local_minimal_max_context_tokens": 64 * 1024,
+					"prefixes": map[string]any{
+						"meta":      map[string]any{"full": metaStatic, "compact": metaStatic, "minimal": metaStatic},
+						"alter_ego": map[string]any{"full": alterStatic, "compact": alterStatic, "minimal": alterStatic},
+					},
+				})
+			}))
+			defer server.Close()
+
+			cache := native.NewPinnedMinimalSkillsCache()
+			warmedByPin := make(map[string]string)
+			runner := &PrefixWarmupRunner{
+				ContentURL: func() string { return server.URL + "/conn" },
+				PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+					return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+				},
+				ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+				ServiceCommand:      warmupServiceCmd,
+				ToolGuide:           toolGuide,
+				TeamHubCLI:          true,
+				ContextViewsDir:     contextViewsDir,
+				PinnedSkills:        cache,
+				HTTPClient:          server.Client(),
+				RunWarmupWithEffort: func(_ context.Context, _ native.Profile, _ string, instructionsFile, _, _ string, pin native.StrataPinSpec, _ json.RawMessage) error {
+					raw, err := os.ReadFile(instructionsFile)
+					if err != nil {
+						return err
+					}
+					warmedByPin[pin.Name] = string(raw)
+					return nil
+				},
+			}
+
+			done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+				ModelID:       "qwen4-24k",
+				PiModel:       model24K,
+				Engine:        "polystrata",
+				ContextTokens: 24 * 1024,
+			})
+			if err != nil || !done {
+				t.Fatalf("Warmup = (%t, %v), want (true, nil)", done, err)
+			}
+
+			wantMetaPrefix := strings.TrimSuffix(warmedByPin["linger-meta"], "\n\n"+lingercontext.StaticPrefixEndMarker)
+			wantAlterPrefix := strings.TrimSuffix(warmedByPin["linger-alter-ego"], "\n\n"+lingercontext.StaticPrefixEndMarker)
+			if strings.Contains(wantMetaPrefix, lingercontext.StaticPrefixSharedSlotMarker) ||
+				strings.Contains(wantAlterPrefix, lingercontext.StaticPrefixSharedSlotMarker) {
+				t.Fatalf("shared slot marker leaked into warmup prompt")
+			}
+
+			d := &Daemon{
+				pinnedMinimalSkills: cache,
+				localModels: &pinnedSkillsLocalModels{
+					fakeLocalModels: &fakeLocalModels{},
+					effectiveWindow: 24 * 1024,
+					managedPiDir:    "/tmp/pi-agent",
+				},
+			}
+
+			resolveAndApply := func(workspace, devInstr, baseInstr string) (string, int, int, bool) {
+				t.Helper()
+				resolver := lingercontext.ExecutionResolver{
+					ServiceCommand: runServiceCmd,
+					TeamHubCLIBin:  teamHubBin,
+					ToolGuide:      toolGuide,
+					CLICredentials: pinnedSkillsFakeCLI{},
+					Providers: map[string]lingercontext.ProviderInstallation{
+						"pi": {
+							Type: "pi", ExecutablePath: "/local/bin/pi", ModelGateway: true, APILink: true,
+							DefaultModel:   model24K,
+							ContextWindows: map[string]int{model24K: 24 * 1024},
+						},
+					},
+					WorkspaceGrants: map[string]lingercontext.WorkspaceGrant{
+						"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: workspace},
+					},
+					Views: pinnedSkillsTestViews{root: workspace},
+					Registrations: map[string]lingercontext.RegistrationBinding{
+						"reg-pi": {RegistrationID: "reg-pi", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "pi", Status: registration.StatusOnline},
+					},
+				}
+				cmd := protocol.Command{
+					TenantID: "tenant-acme", AgentID: "agent-1", RegistrationID: "reg-pi", AssignmentRevision: 1,
+					WorkspaceGrantID: "grant-local", RuntimeType: "pi", HostAccess: "trusted",
+					ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+				}
+				reqBytes, err := json.Marshal(map[string]any{
+					"kind":    "run.start",
+					"runtime": map[string]any{"type": "pi", "model": model24K},
+					"session_options": map[string]any{
+						"thread_name":            "Test",
+						"base_instructions":      baseInstr,
+						"developer_instructions": devInstr,
+					},
+					"session": map[string]any{},
+					"input":   map[string]any{"type": "text", "text": "Hi"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				spec, err := resolver.Resolve(t.Context(), cmd, reqBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.applyLocalModelPiProfile(&spec)
+				spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)
+				d.applyPinnedMinimalSkills(&spec)
+				return spec.SystemPrompt, spec.StaticPrefixBytes, spec.SkillsInsertBytes, spec.SkillsIndexed
+			}
+
+			metaPrompt, metaStaticBytes, metaSkillsInsert, metaIndexed := resolveAndApply(
+				exactWS,
+				metaStatic+"\n\n"+lingercontext.StaticPrefixEndMarker+"\n\nDynamicMeta",
+				"Agent Persona",
+			)
+			if !metaIndexed {
+				t.Fatal("meta SkillsIndexed = false, want true")
+			}
+			if metaPrompt[:metaStaticBytes] != wantMetaPrefix {
+				t.Fatalf("meta static prefix parity mismatch:\nresolve=%q\nwarmup =%q", metaPrompt[:metaStaticBytes], wantMetaPrefix)
+			}
+			if !strings.Contains(metaPrompt[metaStaticBytes:], "/Applications/Linger.app/Contents/MacOS/linger-computer-daemon") {
+				t.Fatalf("runServiceCmd missing from meta dynamic tail: %q", metaPrompt[metaStaticBytes:])
+			}
+
+			alterPrompt, alterStaticBytes, alterSkillsInsert, alterIndexed := resolveAndApply(
+				exactWS,
+				"",
+				alterStatic+"\n\n"+lingercontext.StaticPrefixEndMarker+"\n\nDynamicAlterEgo",
+			)
+			if !alterIndexed {
+				t.Fatal("alter_ego SkillsIndexed = false, want true")
+			}
+			if alterPrompt[:alterStaticBytes] != wantAlterPrefix {
+				t.Fatalf("alter_ego static prefix parity mismatch:\nresolve=%q\nwarmup =%q", alterPrompt[:alterStaticBytes], wantAlterPrefix)
+			}
+
+			if withSharedSlot {
+				if metaSkillsInsert != alterSkillsInsert || metaPrompt[:metaSkillsInsert] != alterPrompt[:alterSkillsInsert] {
+					t.Fatalf("Meta and AlterEgo diverged inside shared slot:\nmeta (%d)=%q\nalter(%d)=%q",
+						metaSkillsInsert, metaPrompt[:metaSkillsInsert], alterSkillsInsert, alterPrompt[:alterSkillsInsert])
+				}
+				if !strings.Contains(metaPrompt[:metaSkillsInsert], "<skills>\n") {
+					t.Fatalf("shared slot prefix missing embedded <skills>: %q", metaPrompt[:metaSkillsInsert])
+				}
+				if !strings.HasSuffix(metaPrompt[:metaStaticBytes], "\n\n"+metaRole) ||
+					!strings.HasSuffix(alterPrompt[:alterStaticBytes], "\n\n"+alterRole) {
+					t.Fatalf("role-specific static suffix not preserved after skills:\nmeta=%q\nalter=%q",
+						metaPrompt[:metaStaticBytes], alterPrompt[:alterStaticBytes])
+				}
+			}
+
+			// Superset workspace still matches Warmup() static prefix byte-for-byte and puts extras at the tail.
+			supersetPrompt, supersetStaticBytes, _, supersetIndexed := resolveAndApply(
+				supersetWS,
+				metaStatic+"\n\n"+lingercontext.StaticPrefixEndMarker+"\n\nDynamicMeta",
+				"Agent Persona",
+			)
+			if !supersetIndexed || supersetPrompt[:supersetStaticBytes] != wantMetaPrefix ||
+				!strings.HasSuffix(supersetPrompt, "\n\nDynamicMeta\n\n"+wantExtraBlock) {
+				t.Fatalf("superset parity mismatch: indexed=%t staticMatch=%t prompt=%q",
+					supersetIndexed, supersetPrompt[:supersetStaticBytes] == wantMetaPrefix, supersetPrompt)
+			}
+		})
+	}
+}
+
+func TestDaemonApplyPinnedMinimalSkillsRestartPersistenceAndZeroSkillPin(t *testing.T) {
+	const (
+		toolGuide  = "StaticToolGuide"
+		teamHubBin = "/opt/linger/cli"
+		model24K   = "localmodels-lib-qwen4/Qwen4-24K"
+		sharedCore = "SharedStaticCore"
+		metaRole   = "MetaRoleInstructions"
+	)
+
+	stateDir := t.TempDir()
+	contextViewsDir := filepath.Join(stateDir, "context-views")
+	universal := []native.PiSkillEntry{
+		{Name: "alpha", Hint: "Alpha workflow"},
+		{Name: "beta", Hint: "Beta workflow"},
+	}
+	generalWS := filepath.Join(contextViewsDir, "view-general", "workspace")
+	anotherWS := filepath.Join(contextViewsDir, "view-another", "workspace")
+	for _, entry := range universal {
+		writeWarmupSkillFixture(t, generalWS, entry.Name, entry.Hint+".")
+		writeWarmupSkillFixture(t, anotherWS, entry.Name, entry.Hint+".")
+	}
+	writeWarmupSkillFixture(t, anotherWS, "extra", "Extra workflow.")
+
+	metaStatic := sharedCore + "\n\n" + lingercontext.StaticPrefixSharedSlotMarker + "\n\n" + metaRole
+	guides := lingercontext.PiDaemonStaticGuides(nil, toolGuide, "", true, true, true, false)
+	wantStaticPrefix := strings.TrimSuffix(
+		lingercontext.AssembleWarmupSystemPromptWithSkills(metaStatic, guides, native.FormatPiMinimalSkillIndex(universal)),
+		"\n\n"+lingercontext.StaticPrefixEndMarker,
+	)
+
+	resolveMeta := func(t *testing.T, workspace, staticPrefix, hostAccess, tool string, withCLI bool) (protocol.Command, lingercontext.ExecutionResolver, json.RawMessage) {
+		t.Helper()
+		resolver := lingercontext.ExecutionResolver{
+			ToolGuide: tool,
+			Providers: map[string]lingercontext.ProviderInstallation{
+				"pi": {
+					Type: "pi", ExecutablePath: "/local/bin/pi", ModelGateway: true, APILink: true,
+					DefaultModel:   model24K,
+					ContextWindows: map[string]int{model24K: 24 * 1024},
+				},
+			},
+			WorkspaceGrants: map[string]lingercontext.WorkspaceGrant{
+				"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: workspace},
+			},
+			Views: pinnedSkillsTestViews{root: workspace},
+			Registrations: map[string]lingercontext.RegistrationBinding{
+				"reg-pi": {RegistrationID: "reg-pi", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "pi", Status: registration.StatusOnline},
+			},
+		}
+		if withCLI {
+			resolver.TeamHubCLIBin = teamHubBin
+			resolver.CLICredentials = pinnedSkillsFakeCLI{}
+		}
+		cmd := protocol.Command{
+			TenantID: "tenant-acme", AgentID: "agent-1", RegistrationID: "reg-pi", AssignmentRevision: 1,
+			WorkspaceGrantID: "grant-local", RuntimeType: "pi", HostAccess: hostAccess,
+			ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+		}
+		req, err := json.Marshal(map[string]any{
+			"kind":    "run.start",
+			"runtime": map[string]any{"type": "pi", "model": model24K},
+			"session_options": map[string]any{
+				"thread_name":            "Meta",
+				"base_instructions":      "Agent Persona",
+				"developer_instructions": staticPrefix + "\n\n" + lingercontext.StaticPrefixEndMarker + "\n\nDynamicMeta",
+			},
+			"session": map[string]any{},
+			"input":   map[string]any{"type": "text", "text": "Hi"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cmd, resolver, req
+	}
+
+	t.Run("persisted_cache_survives_daemon_restart", func(t *testing.T) {
+		cachePath := filepath.Join(stateDir, "pinned-minimal-skills.json")
+		beforeRestart := native.NewPinnedMinimalSkillsCacheWithPath(cachePath)
+		gen := beforeRestart.Begin(model24K)
+		if !beforeRestart.Commit(model24K, gen, universal) {
+			t.Fatal("Commit failed")
+		}
+
+		// Simulate Daemon restart with fresh cache instance loaded from disk and NO new warmup yet.
+		afterRestart := native.NewPinnedMinimalSkillsCacheWithPath(cachePath)
+		d := &Daemon{pinnedMinimalSkills: afterRestart}
+		cmd, resolver, req := resolveMeta(t, generalWS, metaStatic, "trusted", toolGuide, true)
+		spec, err := resolver.Resolve(t.Context(), cmd, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.applyPinnedMinimalSkills(&spec)
+		if !spec.SkillsIndexed || spec.SystemPrompt[:spec.StaticPrefixBytes] != wantStaticPrefix {
+			t.Fatalf("restart recovery failed: indexed=%t\ngot =%q\nwant=%q",
+				spec.SkillsIndexed, spec.SystemPrompt[:spec.StaticPrefixBytes], wantStaticPrefix)
+		}
+	})
+
+	t.Run("empty_cache_and_zero_skill_pin_do_not_walk_views_or_mutate_prefix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			prep func(*native.PinnedMinimalSkillsCache)
+		}{
+			{
+				name: "empty_cache_non_polystrata_or_unwarmed",
+				prep: func(*native.PinnedMinimalSkillsCache) {},
+			},
+			{
+				name: "polystrata_zero_skill_pin_commit",
+				prep: func(c *native.PinnedMinimalSkillsCache) {
+					g := c.Begin(model24K)
+					c.Commit(model24K, g, nil)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cache := native.NewPinnedMinimalSkillsCache()
+				tc.prep(cache)
+				d := &Daemon{
+					pinnedMinimalSkills: cache,
+					stateDirectory:      stateDir,
+				}
+				cmd, resolver, req := resolveMeta(t, anotherWS, metaStatic, "trusted", toolGuide, true)
+				spec, err := resolver.Resolve(t.Context(), cmd, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				beforePrompt := spec.SystemPrompt
+				beforeStatic := spec.StaticPrefixBytes
+				beforeInsert := spec.SkillsInsertBytes
+
+				d.applyPinnedMinimalSkills(&spec)
+				if spec.SkillsIndexed || spec.SystemPrompt != beforePrompt ||
+					spec.StaticPrefixBytes != beforeStatic || spec.SkillsInsertBytes != beforeInsert {
+					t.Fatalf("empty/0-skill cache mutated spec: indexed=%t static=%d/%d insert=%d/%d prompt=%q",
+						spec.SkillsIndexed, spec.StaticPrefixBytes, beforeStatic, spec.SkillsInsertBytes, beforeInsert, spec.SystemPrompt)
+				}
+			})
+		}
+	})
+
+	t.Run("leading_shared_slot_with_empty_static_guides_inserts_at_byte_zero", func(t *testing.T) {
+		leadingStatic := lingercontext.StaticPrefixSharedSlotMarker + "\n\n" + metaRole
+		skillBlock := native.FormatPiMinimalSkillIndex(universal)
+		wantWarmupPrefix := strings.TrimSuffix(
+			lingercontext.AssembleWarmupSystemPromptWithSkills(leadingStatic, nil, skillBlock),
+			"\n\n"+lingercontext.StaticPrefixEndMarker,
+		)
+		if wantWarmupPrefix != skillBlock+"\n\n"+metaRole {
+			t.Fatalf("unexpected warmup prefix: %q", wantWarmupPrefix)
+		}
+
+		cache := native.NewPinnedMinimalSkillsCache()
+		cache.Set(model24K, universal)
+		d := &Daemon{pinnedMinimalSkills: cache}
+
+		// Exact workspace: HostAccess="", ToolGuide="", no CLI => 0 static guides => SkillsInsertBytes=0, HasSkillsInsertOffset=true.
+		cmd, resolver, req := resolveMeta(t, generalWS, leadingStatic, "", "", false)
+		spec, err := resolver.Resolve(t.Context(), cmd, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !spec.HasSkillsInsertOffset || spec.SkillsInsertBytes != 0 {
+			t.Fatalf("Resolve offsets = (HasSkillsInsertOffset=%t, SkillsInsertBytes=%d), want (true, 0)",
+				spec.HasSkillsInsertOffset, spec.SkillsInsertBytes)
+		}
+		d.applyPinnedMinimalSkills(&spec)
+		if !spec.SkillsIndexed {
+			t.Fatal("SkillsIndexed = false, want true")
+		}
+		if spec.SystemPrompt[:spec.StaticPrefixBytes] != wantWarmupPrefix {
+			t.Fatalf("byte-0 insert parity mismatch:\nresolve=%q\nwarmup =%q",
+				spec.SystemPrompt[:spec.StaticPrefixBytes], wantWarmupPrefix)
+		}
+		if strings.HasPrefix(spec.SystemPrompt, "\n\n") {
+			t.Fatalf("byte-0 insert produced leading separator: %q", spec.SystemPrompt)
+		}
+		if spec.SkillsInsertBytes != len(skillBlock) || spec.StaticPrefixBytes != len(wantWarmupPrefix) {
+			t.Fatalf("post-insert offsets = (StaticPrefixBytes=%d, SkillsInsertBytes=%d), want (%d, %d)",
+				spec.StaticPrefixBytes, spec.SkillsInsertBytes, len(wantWarmupPrefix), len(skillBlock))
+		}
+		if spec.SystemPrompt[spec.StaticPrefixBytes:] != "\n\nAgent Persona\n\nDynamicMeta" {
+			t.Fatalf("dynamic tail = %q, want %q", spec.SystemPrompt[spec.StaticPrefixBytes:], "\n\nAgent Persona\n\nDynamicMeta")
+		}
+
+		// Superset workspace also aligns byte-0 prefix and appends <additional-skills> at the tail.
+		supCmd, supResolver, supReq := resolveMeta(t, anotherWS, leadingStatic, "", "", false)
+		supSpec, err := supResolver.Resolve(t.Context(), supCmd, supReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.applyPinnedMinimalSkills(&supSpec)
+		wantExtra := native.FormatPiAdditionalSkillIndex([]native.PiSkillEntry{{Name: "extra", Hint: "Extra workflow"}})
+		if !supSpec.SkillsIndexed || supSpec.SystemPrompt[:supSpec.StaticPrefixBytes] != wantWarmupPrefix ||
+			!strings.HasSuffix(supSpec.SystemPrompt, "\n\nDynamicMeta\n\n"+wantExtra) {
+			t.Fatalf("byte-0 superset mismatch: indexed=%t prompt=%q", supSpec.SkillsIndexed, supSpec.SystemPrompt)
+		}
+	})
 }

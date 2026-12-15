@@ -189,12 +189,12 @@ export function renderMinimalMetaInstructions(
   const shellDialect = input.shellDialect ?? "posix";
   return {
     static: [
+      PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL,
       TURN,
       renderVoice(shellDialect),
       TALK,
       renderTaskDelegation(shellDialect),
       STATIC_ENVIRONMENT(input.connectedApps, shellDialect),
-      PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL,
     ].join("\n\n"),
     dynamic: [
       identity(input),

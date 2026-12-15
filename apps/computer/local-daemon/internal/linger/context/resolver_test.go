@@ -439,23 +439,25 @@ func TestExecutionResolverPlacesStaticGuidesBeforeMarkerAndBaseAfter(t *testing.
 	expectedStaticPrefix := strings.Join([]string{
 		"StaticCore",
 		trustedHostServiceInstructions,
-		boundServiceInstructions(nil),
 		"StaticToolGuide",
 	}, "\n\n")
 	if !strings.HasPrefix(specA.SystemPrompt, expectedStaticPrefix+"\n\n") || !strings.HasPrefix(specB.SystemPrompt, expectedStaticPrefix+"\n\n") {
 		t.Fatalf("static prefix mismatch across agents:\nwant prefix=%q\nA=%q\nB=%q", expectedStaticPrefix, specA.SystemPrompt, specB.SystemPrompt)
 	}
-	wantSystemA := expectedStaticPrefix + "\n\nAgent A Prompt\n\nDynamicA\n\n<user-memory version=\"1\">MemA</user-memory>"
+	wantSystemA := expectedStaticPrefix + "\n\n" + boundServiceInstructions(nil) + "\n\nAgent A Prompt\n\nDynamicA\n\n<user-memory version=\"1\">MemA</user-memory>"
 	if specA.SystemPrompt != wantSystemA {
 		t.Fatalf("specA.SystemPrompt = %q, want %q", specA.SystemPrompt, wantSystemA)
 	}
-	wantSystemB := expectedStaticPrefix + "\n\nAgent B Prompt\n\nDynamicB\n\n<user-memory version=\"2\">MemB</user-memory>"
+	wantSystemB := expectedStaticPrefix + "\n\n" + boundServiceInstructions(nil) + "\n\nAgent B Prompt\n\nDynamicB\n\n<user-memory version=\"2\">MemB</user-memory>"
 	if specB.SystemPrompt != wantSystemB {
 		t.Fatalf("specB.SystemPrompt = %q, want %q", specB.SystemPrompt, wantSystemB)
 	}
-	wantDevA := expectedStaticPrefix + "\n\nDynamicA\n\n<user-memory version=\"1\">MemA</user-memory>"
+	wantDevA := expectedStaticPrefix + "\n\n" + boundServiceInstructions(nil) + "\n\nDynamicA\n\n<user-memory version=\"1\">MemA</user-memory>"
 	if *specA.DeveloperInstructions != wantDevA {
 		t.Fatalf("specA.DeveloperInstructions = %q, want %q", *specA.DeveloperInstructions, wantDevA)
+	}
+	if specA.StaticPrefixBytes != len(expectedStaticPrefix) || strings.Contains(specA.SystemPrompt[:specA.StaticPrefixBytes], boundServiceInstructions(nil)) {
+		t.Fatalf("boundServiceInstructions leaked into static prefix: bytes=%d prefix=%q", specA.StaticPrefixBytes, specA.SystemPrompt[:specA.StaticPrefixBytes])
 	}
 	if specA.BaseInstructions == nil || *specA.BaseInstructions != "Agent A Prompt" {
 		t.Fatalf("BaseInstructions altered: %v", specA.BaseInstructions)
@@ -549,17 +551,16 @@ func TestExecutionResolverPlacesStaticGuidesInCodexBaseInstructionsAndStripsMark
 	expectedStaticPrefix := strings.Join([]string{
 		"Responsibility\n\nStaticCore",
 		trustedHostServiceInstructions,
-		boundServiceInstructions(nil),
 		"StaticToolGuide",
 	}, "\n\n")
 	if !strings.HasPrefix(*specA.BaseInstructions, expectedStaticPrefix+"\n\n") || !strings.HasPrefix(*specB.BaseInstructions, expectedStaticPrefix+"\n\n") {
 		t.Fatalf("Codex static prefix mismatch across agents:\nwant prefix=%q\nA=%q\nB=%q", expectedStaticPrefix, *specA.BaseInstructions, *specB.BaseInstructions)
 	}
-	wantBaseA := expectedStaticPrefix + "\n\nAgent A Prompt\n\nDynamicA"
+	wantBaseA := expectedStaticPrefix + "\n\n" + boundServiceInstructions(nil) + "\n\nAgent A Prompt\n\nDynamicA"
 	if *specA.BaseInstructions != wantBaseA {
 		t.Fatalf("specA.BaseInstructions = %q, want %q", *specA.BaseInstructions, wantBaseA)
 	}
-	wantBaseB := expectedStaticPrefix + "\n\nAgent B Prompt\n\nDynamicB"
+	wantBaseB := expectedStaticPrefix + "\n\n" + boundServiceInstructions(nil) + "\n\nAgent B Prompt\n\nDynamicB"
 	if *specB.BaseInstructions != wantBaseB {
 		t.Fatalf("specB.BaseInstructions = %q, want %q", *specB.BaseInstructions, wantBaseB)
 	}
@@ -960,14 +961,20 @@ func TestAssembleWarmupSystemPromptMatchesExecutionResolverPrefix(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	guides := PiDaemonStaticGuides(serviceCommand, toolGuide, WindowsHostEnvironmentGuide, true, true, true, false)
+	guides := PiDaemonStaticGuides([]string{"/different/launcher", "--config", "/other/config.json"}, toolGuide, WindowsHostEnvironmentGuide, true, true, true, false)
 	warmup := AssembleWarmupSystemPrompt(staticPart, guides)
 	if !strings.HasSuffix(warmup, "\n\n"+StaticPrefixEndMarker) {
 		t.Fatalf("warmup prompt missing trailing marker: %q", warmup)
 	}
+	if strings.Contains(warmup, boundServiceInstructions(serviceCommand)) || strings.Contains(warmup, "/different/launcher") {
+		t.Fatalf("warmup static prefix must not embed bound service command: %q", warmup)
+	}
 	warmupBeforeAnchor := strings.TrimSuffix(warmup, StaticPrefixEndMarker)
 	if !strings.HasPrefix(spec.SystemPrompt, warmupBeforeAnchor) {
 		t.Fatalf("warmup prefix is not an exact byte prefix of ExecutionResolver SystemPrompt:\nwarmupBeforeAnchor=%q\nsystemPrompt=%q", warmupBeforeAnchor, spec.SystemPrompt)
+	}
+	if !strings.HasPrefix(spec.SystemPrompt[spec.StaticPrefixBytes:], "\n\n"+boundServiceInstructions(serviceCommand)+"\n\n") {
+		t.Fatalf("boundServiceInstructions not placed immediately after static prefix:\ntail=%q", spec.SystemPrompt[spec.StaticPrefixBytes:])
 	}
 
 	// Verify byte-for-byte warmup prefix alignment across OS (posix vs windows),
@@ -1123,14 +1130,16 @@ func TestExecutionResolverStaticPrefixBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metaSpec.StaticPrefixBytes != len(wantStaticPrefix) {
-		t.Fatalf("meta StaticPrefixBytes = %d, want %d", metaSpec.StaticPrefixBytes, len(wantStaticPrefix))
+	if metaSpec.StaticPrefixBytes != len(wantStaticPrefix) || metaSpec.SkillsInsertBytes != len(wantStaticPrefix) {
+		t.Fatalf("meta offsets = (StaticPrefixBytes=%d, SkillsInsertBytes=%d), want (%d, %d)",
+			metaSpec.StaticPrefixBytes, metaSpec.SkillsInsertBytes, len(wantStaticPrefix), len(wantStaticPrefix))
 	}
 	if gotPrefix := metaSpec.SystemPrompt[:metaSpec.StaticPrefixBytes]; gotPrefix != wantStaticPrefix {
 		t.Fatalf("meta static prefix mismatch:\ngot=%q\nwant=%q", gotPrefix, wantStaticPrefix)
 	}
-	if gotTail := metaSpec.SystemPrompt[metaSpec.StaticPrefixBytes:]; gotTail != "\n\nAgent Persona\n\nDynamicMeta" {
-		t.Fatalf("meta tail = %q, want %q", gotTail, "\n\nAgent Persona\n\nDynamicMeta")
+	wantMetaTail := "\n\n" + boundServiceInstructions(serviceCommand) + "\n\nAgent Persona\n\nDynamicMeta"
+	if gotTail := metaSpec.SystemPrompt[metaSpec.StaticPrefixBytes:]; gotTail != wantMetaTail {
+		t.Fatalf("meta tail = %q, want %q", gotTail, wantMetaTail)
 	}
 
 	// AlterEgo context (StaticPrefixEndMarker in base_instructions).
@@ -1145,14 +1154,16 @@ func TestExecutionResolverStaticPrefixBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if alterSpec.StaticPrefixBytes != len(wantStaticPrefix) {
-		t.Fatalf("alter_ego StaticPrefixBytes = %d, want %d", alterSpec.StaticPrefixBytes, len(wantStaticPrefix))
+	if alterSpec.StaticPrefixBytes != len(wantStaticPrefix) || alterSpec.SkillsInsertBytes != len(wantStaticPrefix) {
+		t.Fatalf("alter_ego offsets = (StaticPrefixBytes=%d, SkillsInsertBytes=%d), want (%d, %d)",
+			alterSpec.StaticPrefixBytes, alterSpec.SkillsInsertBytes, len(wantStaticPrefix), len(wantStaticPrefix))
 	}
 	if gotPrefix := alterSpec.SystemPrompt[:alterSpec.StaticPrefixBytes]; gotPrefix != wantStaticPrefix {
 		t.Fatalf("alter_ego static prefix mismatch:\ngot=%q\nwant=%q", gotPrefix, wantStaticPrefix)
 	}
-	if gotTail := alterSpec.SystemPrompt[alterSpec.StaticPrefixBytes:]; gotTail != "\n\nDynamicAlterEgo" {
-		t.Fatalf("alter_ego tail = %q, want %q", gotTail, "\n\nDynamicAlterEgo")
+	wantAlterTail := "\n\n" + boundServiceInstructions(serviceCommand) + "\n\nDynamicAlterEgo"
+	if gotTail := alterSpec.SystemPrompt[alterSpec.StaticPrefixBytes:]; gotTail != wantAlterTail {
+		t.Fatalf("alter_ego tail = %q, want %q", gotTail, wantAlterTail)
 	}
 
 	// pi-default resolves ContextWindow from installation.DefaultModel.
@@ -1193,8 +1204,184 @@ func TestExecutionResolverStaticPrefixBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metaSpecAgain.SystemPrompt != metaSpec.SystemPrompt || metaSpecAgain.StaticPrefixBytes != metaSpec.StaticPrefixBytes {
-		t.Fatalf("Resolve was non-deterministic:\nfirst=(%d, %q)\nsecond=(%d, %q)",
-			metaSpec.StaticPrefixBytes, metaSpec.SystemPrompt, metaSpecAgain.StaticPrefixBytes, metaSpecAgain.SystemPrompt)
+	if metaSpecAgain.SystemPrompt != metaSpec.SystemPrompt || metaSpecAgain.StaticPrefixBytes != metaSpec.StaticPrefixBytes || metaSpecAgain.SkillsInsertBytes != metaSpec.SkillsInsertBytes {
+		t.Fatalf("Resolve was non-deterministic:\nfirst=(%d, %d, %q)\nsecond=(%d, %d, %q)",
+			metaSpec.StaticPrefixBytes, metaSpec.SkillsInsertBytes, metaSpec.SystemPrompt,
+			metaSpecAgain.StaticPrefixBytes, metaSpecAgain.SkillsInsertBytes, metaSpecAgain.SystemPrompt)
+	}
+}
+
+func TestExecutionResolverSharedStaticPrefixSlotAndLegacyParity(t *testing.T) {
+	serviceCmdA := []string{"/opt/linger/dev/linger-computer", "--config", "/tmp/dev.json"}
+	serviceCmdB := []string{"/Applications/Linger.app/Contents/MacOS/linger-computer-daemon", "--config", "/Users/u/config.json"}
+	const (
+		toolGuide  = "StaticToolGuide"
+		teamHubBin = "/opt/linger/cli"
+		sharedCore = "SharedCoreRules"
+		metaRole   = "MetaRoleStaticGuide"
+		alterRole  = "AlterEgoRoleStaticGuide"
+		skillBlock = "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\nalpha: Alpha workflow\n</skills>"
+		modelID    = "localmodels-lib-qwen4/Qwen4-24K"
+	)
+
+	newResolver := func(serviceCmd []string, tool string) ExecutionResolver {
+		return ExecutionResolver{
+			ServiceCommand: serviceCmd,
+			TeamHubCLIBin:  teamHubBin,
+			ToolGuide:      tool,
+			CLICredentials: fakeCLICredentialLookup{installed: true},
+			Providers: map[string]ProviderInstallation{
+				"pi": {
+					Type: "pi", ExecutablePath: "/local/bin/pi", ModelGateway: true, APILink: true,
+					DefaultModel:   modelID,
+					ContextWindows: map[string]int{modelID: 24 * 1024},
+				},
+			},
+			WorkspaceGrants: map[string]WorkspaceGrant{
+				"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: "/local/workspace"},
+			},
+			Views: testContextViews{root: "/local/workspace"},
+			Registrations: map[string]RegistrationBinding{
+				"reg-pi": {RegistrationID: "reg-pi", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "pi", Status: registration.StatusOnline},
+			},
+		}
+	}
+
+	piCmd := protocol.Command{
+		TenantID: "tenant-acme", AgentID: "agent-1", RegistrationID: "reg-pi", AssignmentRevision: 1,
+		WorkspaceGrantID: "grant-local", RuntimeType: "pi", HostAccess: "trusted",
+		ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+
+	metaStaticWithSlot := sharedCore + "\n\n" + StaticPrefixSharedSlotMarker + "\n\n" + metaRole
+	alterStaticWithSlot := sharedCore + "\n\n" + StaticPrefixSharedSlotMarker + "\n\n" + alterRole
+
+	metaReq := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"pi","model":"` + modelID + `"},
+		"session_options":{"thread_name":"Meta","base_instructions":"Agent Persona","developer_instructions":"` + sharedCore + `\n\n` + StaticPrefixSharedSlotMarker + `\n\n` + metaRole + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicMeta"},
+		"session":{},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	alterReq := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"pi","model":"` + modelID + `"},
+		"session_options":{"thread_name":"AlterEgo","base_instructions":"` + sharedCore + `\n\n` + StaticPrefixSharedSlotMarker + `\n\n` + alterRole + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicAlterEgo"},
+		"session":{},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+
+	metaSpecA, err := newResolver(serviceCmdA, toolGuide).Resolve(context.Background(), piCmd, metaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaSpecB, err := newResolver(serviceCmdB, toolGuide).Resolve(context.Background(), piCmd, metaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alterSpecA, err := newResolver(serviceCmdA, toolGuide).Resolve(context.Background(), piCmd, alterReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Internal markers must never leak to the model.
+	for _, s := range []string{metaSpecA.SystemPrompt, *metaSpecA.DeveloperInstructions, alterSpecA.SystemPrompt, *alterSpecA.BaseInstructions} {
+		if strings.Contains(s, StaticPrefixSharedSlotMarker) || strings.Contains(s, StaticPrefixEndMarker) {
+			t.Fatalf("internal marker leaked into resolved prompt: %q", s)
+		}
+	}
+
+	// Changing ServiceCommand must leave the static prefix and SkillsInsertBytes identical,
+	// while placing the respective boundServiceInstructions at the start of the dynamic tail.
+	if metaSpecA.StaticPrefixBytes != metaSpecB.StaticPrefixBytes || metaSpecA.SkillsInsertBytes != metaSpecB.SkillsInsertBytes {
+		t.Fatalf("ServiceCommand changed static offsets: A=(%d,%d) B=(%d,%d)",
+			metaSpecA.StaticPrefixBytes, metaSpecA.SkillsInsertBytes, metaSpecB.StaticPrefixBytes, metaSpecB.SkillsInsertBytes)
+	}
+	if metaSpecA.SystemPrompt[:metaSpecA.StaticPrefixBytes] != metaSpecB.SystemPrompt[:metaSpecB.StaticPrefixBytes] {
+		t.Fatalf("ServiceCommand changed static prefix bytes:\nA=%q\nB=%q",
+			metaSpecA.SystemPrompt[:metaSpecA.StaticPrefixBytes], metaSpecB.SystemPrompt[:metaSpecB.StaticPrefixBytes])
+	}
+	if !strings.HasPrefix(metaSpecA.SystemPrompt[metaSpecA.StaticPrefixBytes:], "\n\n"+boundServiceInstructions(serviceCmdA)+"\n\nAgent Persona\n\nDynamicMeta") {
+		t.Fatalf("metaSpecA dynamic tail unexpected: %q", metaSpecA.SystemPrompt[metaSpecA.StaticPrefixBytes:])
+	}
+	if !strings.HasPrefix(metaSpecB.SystemPrompt[metaSpecB.StaticPrefixBytes:], "\n\n"+boundServiceInstructions(serviceCmdB)+"\n\nAgent Persona\n\nDynamicMeta") {
+		t.Fatalf("metaSpecB dynamic tail unexpected: %q", metaSpecB.SystemPrompt[metaSpecB.StaticPrefixBytes:])
+	}
+
+	// Daemon static guides must sit inside the shared slot BEFORE role-specific static text,
+	// so Meta and AlterEgo share the exact same prefix through SkillsInsertBytes.
+	guides := PiDaemonStaticGuides(serviceCmdB, toolGuide, "", true, true, true, false)
+	wantSharedBeforeRole := strings.Join(append([]string{sharedCore}, guides...), "\n\n")
+	if metaSpecA.SkillsInsertBytes != len(wantSharedBeforeRole) || alterSpecA.SkillsInsertBytes != len(wantSharedBeforeRole) {
+		t.Fatalf("SkillsInsertBytes = (meta=%d, alter=%d), want %d", metaSpecA.SkillsInsertBytes, alterSpecA.SkillsInsertBytes, len(wantSharedBeforeRole))
+	}
+	if metaSpecA.SystemPrompt[:metaSpecA.SkillsInsertBytes] != wantSharedBeforeRole ||
+		alterSpecA.SystemPrompt[:alterSpecA.SkillsInsertBytes] != wantSharedBeforeRole {
+		t.Fatalf("shared prefix before role text mismatch:\nmeta=%q\nalter=%q\nwant=%q",
+			metaSpecA.SystemPrompt[:metaSpecA.SkillsInsertBytes], alterSpecA.SystemPrompt[:alterSpecA.SkillsInsertBytes], wantSharedBeforeRole)
+	}
+	if metaSpecA.SystemPrompt[metaSpecA.SkillsInsertBytes:metaSpecA.StaticPrefixBytes] != "\n\n"+metaRole {
+		t.Fatalf("meta role suffix = %q, want %q", metaSpecA.SystemPrompt[metaSpecA.SkillsInsertBytes:metaSpecA.StaticPrefixBytes], "\n\n"+metaRole)
+	}
+	if alterSpecA.SystemPrompt[alterSpecA.SkillsInsertBytes:alterSpecA.StaticPrefixBytes] != "\n\n"+alterRole {
+		t.Fatalf("alter role suffix = %q, want %q", alterSpecA.SystemPrompt[alterSpecA.SkillsInsertBytes:alterSpecA.StaticPrefixBytes], "\n\n"+alterRole)
+	}
+
+	// AssembleWarmupSystemPrompt (no skills) matches Resolve static prefix byte-for-byte.
+	warmupMetaNoSkills := AssembleWarmupSystemPrompt(metaStaticWithSlot, guides)
+	warmupAlterNoSkills := AssembleWarmupSystemPrompt(alterStaticWithSlot, guides)
+	if strings.TrimSuffix(warmupMetaNoSkills, "\n\n"+StaticPrefixEndMarker) != metaSpecA.SystemPrompt[:metaSpecA.StaticPrefixBytes] {
+		t.Fatalf("warmupMetaNoSkills mismatch:\nwarmup=%q\nresolve=%q",
+			strings.TrimSuffix(warmupMetaNoSkills, "\n\n"+StaticPrefixEndMarker), metaSpecA.SystemPrompt[:metaSpecA.StaticPrefixBytes])
+	}
+	if strings.TrimSuffix(warmupAlterNoSkills, "\n\n"+StaticPrefixEndMarker) != alterSpecA.SystemPrompt[:alterSpecA.StaticPrefixBytes] {
+		t.Fatalf("warmupAlterNoSkills mismatch:\nwarmup=%q\nresolve=%q",
+			strings.TrimSuffix(warmupAlterNoSkills, "\n\n"+StaticPrefixEndMarker), alterSpecA.SystemPrompt[:alterSpecA.StaticPrefixBytes])
+	}
+
+	// AssembleWarmupSystemPromptWithSkills places skillBlock inside the shared slot ahead of role text,
+	// while legacy staticPart without the shared marker appends skillBlock at the end before StaticPrefixEndMarker.
+	warmupMetaWithSkills := AssembleWarmupSystemPromptWithSkills(metaStaticWithSlot, guides, skillBlock)
+	wantMetaWithSkills := wantSharedBeforeRole + "\n\n" + skillBlock + "\n\n" + metaRole + "\n\n" + StaticPrefixEndMarker
+	if warmupMetaWithSkills != wantMetaWithSkills {
+		t.Fatalf("warmupMetaWithSkills =\n%q\nwant:\n%q", warmupMetaWithSkills, wantMetaWithSkills)
+	}
+	legacyWarmupWithSkills := AssembleWarmupSystemPromptWithSkills("LegacyCore", guides, skillBlock)
+	wantLegacyWithSkills := strings.Join(append(append([]string{"LegacyCore"}, guides...), skillBlock), "\n\n") + "\n\n" + StaticPrefixEndMarker
+	if legacyWarmupWithSkills != wantLegacyWithSkills {
+		t.Fatalf("legacyWarmupWithSkills =\n%q\nwant:\n%q", legacyWarmupWithSkills, wantLegacyWithSkills)
+	}
+
+	// Empty daemonStaticGuides with shared slot sets SkillsInsertBytes to len(sharedCore).
+	untrustedResolver := newResolver(nil, "")
+	untrustedResolver.CLICredentials = nil
+	untrustedCmd := piCmd
+	untrustedCmd.HostAccess = ""
+	emptyGuidesSpec, err := untrustedResolver.Resolve(context.Background(), untrustedCmd, metaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !emptyGuidesSpec.HasSkillsInsertOffset || emptyGuidesSpec.SkillsInsertBytes != len(sharedCore) ||
+		emptyGuidesSpec.SystemPrompt[:emptyGuidesSpec.StaticPrefixBytes] != sharedCore+"\n\n"+metaRole {
+		t.Fatalf("empty guides shared slot = (hasOffset=%t, skillsInsert=%d, static=%q), want (true, %d, %q)",
+			emptyGuidesSpec.HasSkillsInsertOffset, emptyGuidesSpec.SkillsInsertBytes, emptyGuidesSpec.SystemPrompt[:emptyGuidesSpec.StaticPrefixBytes],
+			len(sharedCore), sharedCore+"\n\n"+metaRole)
+	}
+
+	// Leading shared slot (byte 0) with empty guides sets HasSkillsInsertOffset=true and SkillsInsertBytes=0.
+	leadingReq := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"pi","model":"` + modelID + `"},
+		"session_options":{"thread_name":"Meta","base_instructions":"Agent Persona","developer_instructions":"` + StaticPrefixSharedSlotMarker + `\n\n` + metaRole + `\n\n` + StaticPrefixEndMarker + `\n\nDynamicMeta"},
+		"session":{},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	leadingSpec, err := untrustedResolver.Resolve(context.Background(), untrustedCmd, leadingReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !leadingSpec.HasSkillsInsertOffset || leadingSpec.SkillsInsertBytes != 0 || leadingSpec.SystemPrompt[:leadingSpec.StaticPrefixBytes] != metaRole {
+		t.Fatalf("leading shared slot empty guides = (hasOffset=%t, skillsInsert=%d, static=%q), want (true, 0, %q)",
+			leadingSpec.HasSkillsInsertOffset, leadingSpec.SkillsInsertBytes, leadingSpec.SystemPrompt[:leadingSpec.StaticPrefixBytes], metaRole)
 	}
 }

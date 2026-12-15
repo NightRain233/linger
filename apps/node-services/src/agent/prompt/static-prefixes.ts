@@ -16,7 +16,10 @@ import {
   isWindowsShellDialect,
   type ShellDialect,
 } from "./environment-knowledge.js";
-import { STATIC_PREFIX_END_MARKER } from "./prefix-boundary.js";
+import {
+  STATIC_PREFIX_END_MARKER,
+  stripStaticPrefixSharedSlotMarker,
+} from "./prefix-boundary.js";
 
 export { COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW };
 
@@ -42,6 +45,12 @@ export interface RenderStaticPrefixBundleOptions {
   readonly connectedApps: boolean;
   readonly permissionReview: boolean;
   readonly shellDialect?: ShellDialect;
+  /**
+   * Whether to retain `STATIC_PREFIX_SHARED_SLOT_MARKER` in rendered prefixes.
+   * Defaults to `true` for direct callers; `/static-prefixes/v1` sets `false`
+   * unless the Daemon opts in via `shared_prefix_slot=1`.
+   */
+  readonly sharedPrefixSlot?: boolean;
 }
 
 const STATIC_WARMUP_SPONSOR = {
@@ -125,7 +134,10 @@ function renderStaticPrefixVariant(
       `Expected ${STATIC_PREFIX_END_MARKER} in composed static prefix`,
     );
   }
-  return composed.slice(0, markerIndex);
+  const prefix = composed.slice(0, markerIndex);
+  return options.sharedPrefixSlot === false
+    ? stripStaticPrefixSharedSlotMarker(prefix)
+    : prefix;
 }
 
 /**

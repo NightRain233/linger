@@ -878,6 +878,20 @@ export class CascadedLiveSession implements LiveSession {
     if (fullSpoken) {
       assistantHistoryEntry = { role: "assistant", text: fullSpoken };
       this.#llm.pushHistory(assistantHistoryEntry);
+    } else if (
+      llmResult.llmErrored &&
+      !llmResult.emittedToolCalls &&
+      !state.params.update &&
+      !state.params.afterTool &&
+      (state.active.userHistoryEntry !== undefined ||
+        Boolean(state.active.userText))
+    ) {
+      // Roll back the unanswered user turn so an errored empty turn never
+      // leaves orphaned USER entries that poison subsequent reseeded turns.
+      this.#llm.removeUserHistoryEntry(
+        state.active.userHistoryEntry,
+        state.active.userText ?? "",
+      );
     }
     if (state.active.spokenLedger.length > 0) {
       this.#lastReplyRounds.push({

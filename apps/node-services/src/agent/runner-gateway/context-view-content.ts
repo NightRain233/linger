@@ -130,7 +130,10 @@ export function createContextViewContent(options: {
   /** Optional deployment-wide static system-prompt prefixes for warm-up. */
   readonly staticPrefixes?: (
     computerId: string,
-    options?: { readonly windowsGitBash?: boolean },
+    options?: {
+      readonly windowsGitBash?: boolean;
+      readonly sharedPrefixSlot?: boolean;
+    },
   ) => StaticPrefixBundle;
 }): ContextViewContent {
   const publicOrigin = new URL(options.publicOrigin).origin;
@@ -354,21 +357,23 @@ export function createContextViewContent(options: {
       if (!principal) return notFound();
       if (kind === "static-prefixes" && id === "v1") {
         if (!options.staticPrefixes) return notFound();
-        const rawGitBash = new URL(request.url).searchParams.get(
-          "windows_git_bash",
-        );
+        const searchParams = new URL(request.url).searchParams;
+        const rawGitBash = searchParams.get("windows_git_bash");
         const windowsGitBash =
           rawGitBash === "1" || rawGitBash === "true"
             ? true
             : rawGitBash === "0" || rawGitBash === "false"
               ? false
               : undefined;
+        const rawSharedPrefixSlot = searchParams.get("shared_prefix_slot");
+        const sharedPrefixSlot =
+          rawSharedPrefixSlot === "1" || rawSharedPrefixSlot === "true";
         return new Response(
           JSON.stringify(
-            options.staticPrefixes(
-              principal.computerId,
-              windowsGitBash === undefined ? undefined : { windowsGitBash },
-            ),
+            options.staticPrefixes(principal.computerId, {
+              ...(windowsGitBash === undefined ? {} : { windowsGitBash }),
+              sharedPrefixSlot,
+            }),
           ),
           {
             headers: {

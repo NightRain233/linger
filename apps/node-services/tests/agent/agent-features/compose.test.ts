@@ -36,7 +36,11 @@ const contextFeature = (
   id: string,
   ports: Record<
     string,
-    { after?: readonly string[]; requires?: readonly string[] }
+    {
+      after?: readonly string[];
+      before?: readonly string[];
+      requires?: readonly string[];
+    }
   >,
   handlers: Record<string, unknown>,
   extra?: { match?: FeatureDeclaration["match"] },
@@ -117,6 +121,30 @@ describe("assertValidFeatureCatalog", () => {
     );
   });
 
+  it("rejects before references to unknown features or missing ports", () => {
+    const unknownTarget = contextFeature(
+      "a",
+      { onRunEvent: { before: ["ghost"] } },
+      { onRunEvent: () => null },
+    );
+    expect(() => assertValidFeatureCatalog([unknownTarget])).toThrow(
+      /orders before unknown feature ghost/,
+    );
+    const a = contextFeature(
+      "a",
+      { onRunEvent: { before: ["b"] } },
+      { onRunEvent: () => null },
+    );
+    const b = contextFeature(
+      "b",
+      { onRunTerminal: {} },
+      { onRunTerminal: () => undefined },
+    );
+    expect(() => assertValidFeatureCatalog([a, b])).toThrow(
+      /before b, which does not declare that port/,
+    );
+  });
+
   it("rejects requires references to unknown features or missing scopes", () => {
     const a = contextFeature(
       "a",
@@ -160,6 +188,34 @@ describe("assertValidFeatureCatalog", () => {
       { onRunEvent: () => null },
     );
     expect(() => assertValidFeatureCatalog([a, b])).toThrow(/ordering cycle/);
+
+    const beforeA = contextFeature(
+      "a",
+      { onRunEvent: { before: ["b"] } },
+      { onRunEvent: () => null },
+    );
+    const beforeB = contextFeature(
+      "b",
+      { onRunEvent: { before: ["a"] } },
+      { onRunEvent: () => null },
+    );
+    expect(() => assertValidFeatureCatalog([beforeA, beforeB])).toThrow(
+      /ordering cycle/,
+    );
+
+    const mixedA = contextFeature(
+      "a",
+      { onRunEvent: { after: ["b"], before: ["b"] } },
+      { onRunEvent: () => null },
+    );
+    const mixedB = contextFeature(
+      "b",
+      { onRunEvent: {} },
+      { onRunEvent: () => null },
+    );
+    expect(() => assertValidFeatureCatalog([mixedA, mixedB])).toThrow(
+      /ordering cycle/,
+    );
   });
 });
 
@@ -269,7 +325,7 @@ describe("composeContextFeatures", () => {
     );
   });
 
-  it("orders handlers by after edges with stable id tie-break", () => {
+  it("orders handlers by after and before edges with stable id tie-break and deduplicated edges", () => {
     const calls: string[] = [];
     const record = (id: string) => () => {
       calls.push(id);
@@ -292,6 +348,35 @@ describe("composeContextFeatures", () => {
     );
     compose([a, b, c]).onRunEvent({ type: "run.started" });
     expect(calls).toEqual(["b", "c", "a"]);
+
+    // z -> y -> a via combined before/after (including redundant z before y + y after z),
+    // and ignoring an unmatched optional feature.
+    calls.length = 0;
+    const base = contextFeature(
+      "a-base",
+      { onRunEvent: {} },
+      { onRunEvent: record("a-base") },
+    );
+    const first = contextFeature(
+      "z-first",
+      { onRunEvent: { before: ["a-base", "y-second"] } },
+      { onRunEvent: record("z-first") },
+    );
+    const second = contextFeature(
+      "y-second",
+      { onRunEvent: { after: ["z-first"], before: ["a-base"] } },
+      { onRunEvent: record("y-second") },
+    );
+    const unmatched = contextFeature(
+      "x-unmatched",
+      { onRunEvent: { before: ["a-base"] } },
+      { onRunEvent: record("x-unmatched") },
+      { match: { contextKinds: ["document"] } },
+    );
+    compose([base, second, first, unmatched]).onRunEvent({
+      type: "run.started",
+    });
+    expect(calls).toEqual(["z-first", "y-second", "a-base"]);
   });
 
   it("joins context instructions in declared order", () => {
@@ -344,7 +429,7 @@ describe("composeContextFeatures", () => {
         instructionTier: "full",
       }),
     ).toBe(
-      "STATIC_BASE\n\nSTATIC_FEATURE\n\n<!-- LINGER_STATIC_PREFIX_END -->\n\nDYNAMIC_TAIL",
+      "<!-- LINGER_SHARED_STATIC_PREFIX_SLOT -->\n\nSTATIC_BASE\n\nSTATIC_FEATURE\n\n<!-- LINGER_STATIC_PREFIX_END -->\n\nDYNAMIC_TAIL",
     );
   });
 

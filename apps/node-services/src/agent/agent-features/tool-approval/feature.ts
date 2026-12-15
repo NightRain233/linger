@@ -25,7 +25,7 @@ export const createToolApprovalFeature = (): FeatureDeclaration =>
     context: {
       ports: {
         contributeContextInstructions: {
-          after: [CONTEXT_INSTRUCTIONS_FEATURE_ID],
+          before: [CONTEXT_INSTRUCTIONS_FEATURE_ID],
         },
       },
       create: () => ({

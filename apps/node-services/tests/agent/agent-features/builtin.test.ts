@@ -219,9 +219,13 @@ describe("createBuiltinAgentFeatures", () => {
     };
     const meta = instructions(["permissionReview"], testMetaRef);
     expect(meta.matched).toBe(true);
-    // The protocol closes the Context's own instructions, before emoji guidance.
+    // Shared static protocols precede role-specific Context instructions so Meta
+    // and AlterEgo share one leading static prefix.
     expect(meta.text.indexOf("</tool-approval-protocol>")).toBeLessThan(
       meta.text.indexOf(EMOJI_REACTION_INSTRUCTIONS),
+    );
+    expect(meta.text.indexOf(EMOJI_REACTION_INSTRUCTIONS)).toBeLessThan(
+      meta.text.indexOf("## How a turn works"),
     );
     expect(instructions([], testMetaRef).matched).toBe(false);
     expect(

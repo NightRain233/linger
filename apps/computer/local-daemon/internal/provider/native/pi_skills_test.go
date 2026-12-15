@@ -1,10 +1,12 @@
 package native
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -630,5 +632,164 @@ func TestEffectivePiSystemPrompt(t *testing.T) {
 	spec.SkillsIndexed = true
 	if gotIndexed := EffectivePiSystemPrompt(spec); gotIndexed != spec.SystemPrompt {
 		t.Fatalf("EffectivePiSystemPrompt(SkillsIndexed=true) = %q, want %q", gotIndexed, spec.SystemPrompt)
+	}
+}
+
+func TestPinnedMinimalSkillsCachePersistenceAndRecovery(t *testing.T) {
+	t.Parallel()
+
+	const (
+		directModel = "localmodels-lib-qwen4/Qwen4-24K"
+		legacyModel = "localmodels-library/localmodels-lib-qwen4/Qwen4-24K"
+		otherModel  = "localmodels-lib-other/Other-24K"
+	)
+	entriesA := []PiSkillEntry{{Name: "alpha", Hint: "Alpha workflow"}, {Name: "beta", Hint: ""}}
+	entriesB := []PiSkillEntry{{Name: "gamma", Hint: "Gamma workflow"}}
+
+	// 1. Missing file starts empty without error; Begin on an absent model skips disk write,
+	// while Commit and Set persist atomically.
+	cachePath := filepath.Join(t.TempDir(), "nested-state", "pinned-minimal-skills.json")
+	cache := NewPinnedMinimalSkillsCacheWithPath(cachePath)
+	if got := cache.Get(directModel); got != nil {
+		t.Fatalf("missing file initial Get = %#v, want nil", got)
+	}
+
+	gen := cache.Begin(legacyModel)
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("Begin on absent model unexpectedly created file: err=%v", err)
+	}
+	if !cache.Commit(directModel, gen, entriesA) {
+		t.Fatal("Commit failed")
+	}
+	cache.Set(otherModel, entriesB)
+
+	// Verify on-disk JSON schema and file permissions.
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("read persisted cache: %v", err)
+	}
+	var disk struct {
+		Version int                       `json:"version"`
+		ByModel map[string][]PiSkillEntry `json:"by_model"`
+	}
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatalf("unmarshal persisted cache: %v\nraw=%s", err, raw)
+	}
+	if disk.Version != 1 || !reflect.DeepEqual(disk.ByModel[directModel], entriesA) || !reflect.DeepEqual(disk.ByModel[otherModel], entriesB) {
+		t.Fatalf("unexpected persisted payload: %+v", disk)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(cachePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("persisted file perm = %o, want 600", mode)
+		}
+	}
+
+	// Reload in a brand-new cache instance (simulates Daemon restart).
+	reloaded := NewPinnedMinimalSkillsCacheWithPath(cachePath)
+	if got := reloaded.Get(legacyModel); !reflect.DeepEqual(got, entriesA) {
+		t.Fatalf("reloaded Get(legacy) = %#v, want %#v", got, entriesA)
+	}
+	if got := reloaded.Get(otherModel); !reflect.DeepEqual(got, entriesB) {
+		t.Fatalf("reloaded Get(other) = %#v, want %#v", got, entriesB)
+	}
+
+	// Begin on an existing persisted model immediately persists its clearing so a failed
+	// re-warm that never commits cannot resurrect the stale entry on restart.
+	abortedGen := reloaded.Begin(directModel)
+	afterAbortedBegin := NewPinnedMinimalSkillsCacheWithPath(cachePath)
+	if got := afterAbortedBegin.Get(directModel); got != nil {
+		t.Fatalf("reloaded after Begin without Commit = %#v, want nil", got)
+	}
+	if got := afterAbortedBegin.Get(otherModel); !reflect.DeepEqual(got, entriesB) {
+		t.Fatalf("reloaded after Begin disturbed other = %#v, want %#v", got, entriesB)
+	}
+
+	// Commit restores directModel; Invalidate clears it on disk and fences stale Begin.
+	if !reloaded.Commit(directModel, abortedGen, entriesA) {
+		t.Fatal("Commit after Begin failed")
+	}
+	staleGen := reloaded.Begin(directModel)
+	reloaded.Invalidate(directModel)
+	if reloaded.Commit(directModel, staleGen, entriesA) {
+		t.Fatal("stale Commit after Invalidate succeeded")
+	}
+	afterInvalidate := NewPinnedMinimalSkillsCacheWithPath(cachePath)
+	if got := afterInvalidate.Get(directModel); got != nil {
+		t.Fatalf("reloaded after Invalidate(direct) = %#v, want nil", got)
+	}
+	if got := afterInvalidate.Get(otherModel); !reflect.DeepEqual(got, entriesB) {
+		t.Fatalf("reloaded after Invalidate(direct) disturbed other = %#v, want %#v", got, entriesB)
+	}
+
+	// InvalidateAll clears persisted file to empty map.
+	afterInvalidate.InvalidateAll()
+	afterInvalidateAll := NewPinnedMinimalSkillsCacheWithPath(cachePath)
+	if afterInvalidateAll.Get(directModel) != nil || afterInvalidateAll.Get(otherModel) != nil {
+		t.Fatalf("reloaded after InvalidateAll left entries: direct=%#v other=%#v",
+			afterInvalidateAll.Get(directModel), afterInvalidateAll.Get(otherModel))
+	}
+
+	// 2. Corrupt JSON, wrong version, and symlinked file are ignored gracefully.
+	for name, content := range map[string]string{
+		"corrupt_json":  "{not valid json",
+		"wrong_version": `{"version":99,"by_model":{"m":[{"name":"a"}]}}`,
+	} {
+		p := filepath.Join(t.TempDir(), name+".json")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c := NewPinnedMinimalSkillsCacheWithPath(p)
+		if c.Get("m") != nil {
+			t.Fatalf("%s unexpectedly loaded entries", name)
+		}
+	}
+	symTarget := filepath.Join(t.TempDir(), "real.json")
+	if err := os.WriteFile(symTarget, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(t.TempDir(), "link.json")
+	if symlinkOrSkip(t, symTarget, symPath) {
+		c := NewPinnedMinimalSkillsCacheWithPath(symPath)
+		if c.Get(directModel) != nil {
+			t.Fatalf("symlinked cache file was loaded unexpectedly")
+		}
+	}
+
+	// 3. Concurrent mutations under -race keep disk state valid and consistent with final state.
+	racePath := filepath.Join(t.TempDir(), "race-pinned-skills.json")
+	raceCache := NewPinnedMinimalSkillsCacheWithPath(racePath)
+	var wg sync.WaitGroup
+	for worker := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			model := fmt.Sprintf("localmodels-lib-w%d/M", id%3)
+			for step := range 25 {
+				switch step % 4 {
+				case 0:
+					g := raceCache.Begin(model)
+					raceCache.Commit(model, g, []PiSkillEntry{{Name: "s", Hint: fmt.Sprintf("c-%d-%d", id, step)}})
+				case 1:
+					raceCache.Set(model, []PiSkillEntry{{Name: "s", Hint: fmt.Sprintf("s-%d-%d", id, step)}})
+				case 2:
+					raceCache.Invalidate(model)
+				case 3:
+					_ = raceCache.Get(model)
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+
+	finalEntries := []PiSkillEntry{{Name: "final", Hint: "Final persisted state"}}
+	raceCache.InvalidateAll()
+	raceCache.Set(directModel, finalEntries)
+	verified := NewPinnedMinimalSkillsCacheWithPath(racePath)
+	if got := verified.Get(directModel); !reflect.DeepEqual(got, finalEntries) {
+		t.Fatalf("post-race reloaded Get = %#v, want %#v", got, finalEntries)
 	}
 }

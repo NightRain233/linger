@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1234,25 +1236,27 @@ func TestSupportsNativeJSONSchemaChecksLlamaCppEngine(t *testing.T) {
 
 	fake.write("status.json", status(llama, polystrata, untyped))
 	library := newLibrary(t, fake, &recorder{}, time.Second)
-	if library.SupportsNativeJSONSchema(testPiModel) {
+	if library.SupportsNativeJSONSchema(testPiModel, false) {
 		t.Fatal("expected false before first Refresh")
 	}
 	library.Refresh(t.Context())
 
-	if !library.SupportsNativeJSONSchema(testPiModel) {
-		t.Fatalf("SupportsNativeJSONSchema(%q) = false, want true", testPiModel)
+	if !library.SupportsNativeJSONSchema(testPiModel, false) || !library.SupportsNativeJSONSchema(testPiModel, true) {
+		t.Fatalf("SupportsNativeJSONSchema(%q) = (non-stream=%v, stream=%v), want true/true",
+			testPiModel, library.SupportsNativeJSONSchema(testPiModel, false), library.SupportsNativeJSONSchema(testPiModel, true))
 	}
 	normalizedLlama := NormalizeLocalPiModel(testPiModel)
-	if !library.SupportsNativeJSONSchema(normalizedLlama) {
+	if !library.SupportsNativeJSONSchema(normalizedLlama, false) || !library.SupportsNativeJSONSchema(normalizedLlama, true) {
 		t.Fatalf("SupportsNativeJSONSchema(%q) = false, want true", normalizedLlama)
 	}
-	if library.SupportsNativeJSONSchema("localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M") {
-		t.Fatal("PolyStrata model must not report SupportsNativeJSONSchema")
+	if library.SupportsNativeJSONSchema("localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M", false) ||
+		library.SupportsNativeJSONSchema("localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M", true) {
+		t.Fatal("unprobed PolyStrata model must not report SupportsNativeJSONSchema")
 	}
-	if library.SupportsNativeJSONSchema("localmodels-lib-legacy-model-q4-k-m/Legacy-Q4_K_M") {
+	if library.SupportsNativeJSONSchema("localmodels-lib-legacy-model-q4-k-m/Legacy-Q4_K_M", false) {
 		t.Fatal("model without structured engine==llama.cpp must not report SupportsNativeJSONSchema")
 	}
-	if library.SupportsNativeJSONSchema("") || library.SupportsNativeJSONSchema("localmodels-byok/vendor/model") {
+	if library.SupportsNativeJSONSchema("", false) || library.SupportsNativeJSONSchema("localmodels-byok/vendor/model", false) {
 		t.Fatal("empty or BYOK model must not report SupportsNativeJSONSchema")
 	}
 
@@ -1283,8 +1287,247 @@ func TestSupportsNativeJSONSchemaChecksLlamaCppEngine(t *testing.T) {
 	if got := library.EngineForModel("localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit"); got != "mlx" {
 		t.Fatalf("EngineForModel(mlx) = %q, want mlx", got)
 	}
-	if library.SupportsNativeJSONSchema("localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit") {
+	if library.SupportsNativeJSONSchema("localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit", false) ||
+		library.SupportsNativeJSONSchema("localmodels-lib-qwen3-8b-mlx-4bit/Qwen3-8B-MLX-4bit", true) {
 		t.Fatal("mlx model must not report SupportsNativeJSONSchema")
+	}
+}
+
+func TestSupportsNativeJSONSchemaPolyStrataCapabilities(t *testing.T) {
+	const polyPiModel = "localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M"
+	const polyModelID = "gemma-4-26b:Q4_K_M"
+
+	for _, tc := range []struct {
+		name           string
+		engine         string
+		statusCode     int
+		statusBody     string
+		wantNonStream  bool
+		wantStreaming  bool
+		wantStatusHits int32
+	}{
+		{
+			name:           "xgrammar streaming enabled",
+			engine:         "polystrata",
+			statusCode:     http.StatusOK,
+			statusBody:     `{"service":"strata","concurrency":{"serving":4,"requested":4},"structured_output":{"constrained_decoding":true,"stream_buffered":false}}`,
+			wantNonStream:  true,
+			wantStreaming:  true,
+			wantStatusHits: 1,
+		},
+		{
+			name:           "xgrammar buffered only",
+			engine:         "strata",
+			statusCode:     http.StatusOK,
+			statusBody:     `{"service":"strata","concurrency":{"serving":2,"requested":2},"structured_output":{"constrained_decoding":true,"stream_buffered":true}}`,
+			wantNonStream:  true,
+			wantStreaming:  false,
+			wantStatusHits: 1,
+		},
+		{
+			name:           "omitted stream_buffered fails closed for streaming",
+			engine:         "polystrata",
+			statusCode:     http.StatusOK,
+			statusBody:     `{"service":"strata","concurrency":{"serving":2,"requested":2},"structured_output":{"constrained_decoding":true}}`,
+			wantNonStream:  true,
+			wantStreaming:  false,
+			wantStatusHits: 1,
+		},
+		{
+			name:           "legacy poly.10 constrained_decoding false",
+			engine:         "polystrata",
+			statusCode:     http.StatusOK,
+			statusBody:     `{"service":"strata","concurrency":{"serving":2,"requested":2},"structured_output":{"constrained_decoding":false,"stream_buffered":true}}`,
+			wantNonStream:  false,
+			wantStreaming:  false,
+			wantStatusHits: 1,
+		},
+		{
+			name:           "missing structured_output fails safe",
+			engine:         "polystrata",
+			statusCode:     http.StatusOK,
+			statusBody:     `{"service":"strata","concurrency":{"serving":2,"requested":2}}`,
+			wantNonStream:  false,
+			wantStreaming:  false,
+			wantStatusHits: 1,
+		},
+		{
+			name:           "unreachable /v1/status fails safe",
+			engine:         "polystrata",
+			statusCode:     http.StatusNotFound,
+			statusBody:     "",
+			wantNonStream:  false,
+			wantStreaming:  false,
+			wantStatusHits: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var statusHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/status" {
+					statusHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.statusCode)
+					_, _ = io.WriteString(w, tc.statusBody)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			fake := newFakeTool(t)
+			polyRow := model(polyModelID, "loaded")
+			polyRow["pi_model"] = polyPiModel
+			polyRow["engine"] = tc.engine
+			polyRow["concurrency"] = 1 // differs from probed serving slots so target match must ignore mutated concurrency
+			polyRow["endpoint"] = map[string]any{"base_url": srv.URL + "/v1"}
+			fake.write("status.json", status(polyRow))
+
+			lib := newProbeTestLibrary(t, fake, t.TempDir(), &recorder{})
+			lib.Refresh(t.Context())
+
+			if got := statusHits.Load(); got != tc.wantStatusHits {
+				t.Fatalf("/v1/status hits = %d, want %d", got, tc.wantStatusHits)
+			}
+			if got := lib.SupportsNativeJSONSchema(polyPiModel, false); got != tc.wantNonStream {
+				t.Fatalf("SupportsNativeJSONSchema(streaming=false) = %v, want %v", got, tc.wantNonStream)
+			}
+			if got := lib.SupportsNativeJSONSchema(polyPiModel, true); got != tc.wantStreaming {
+				t.Fatalf("SupportsNativeJSONSchema(streaming=true) = %v, want %v", got, tc.wantStreaming)
+			}
+		})
+	}
+}
+
+func TestEnrichLocalSpecsThinkingControlPolyStrataSkipsProps(t *testing.T) {
+	var propsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/props" {
+			propsHits.Add(1)
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	lib := New(Options{Tool: &Tool{StateDirectory: t.TempDir()}})
+	defer lib.Close()
+
+	// 1. Unprobed PolyStrata spec (BootstrapDiskFastPath before reconcileProbes)
+	// returns fallback reasoning_effort_none without hitting /props and without
+	// permanently caching the unprobed default in thinkingControls.
+	polySpecWithNone := DirectPiModelSpec{
+		Provider: "localmodels-lib-gemma",
+		Model:    "Gemma-4-26B",
+		PiModel:  "localmodels-lib-gemma/Gemma-4-26B",
+		BaseURL:  srv.URL + "/v1",
+		API:      "openai-completions",
+		Efforts:  []string{"none", "low", "medium", "high"},
+		Engine:   "polystrata",
+	}
+	_, gen := lib.stopState()
+	out := lib.enrichLocalSpecsThinkingControl(t.Context(), []DirectPiModelSpec{polySpecWithNone}, gen)
+	if propsHits.Load() != 0 {
+		t.Fatalf("PolyStrata spec hit /props %d times, want 0", propsHits.Load())
+	}
+	if len(out) != 1 || out[0].ThinkingControl != piThinkingControlReasoningEffortNone {
+		t.Fatalf("PolyStrata ThinkingControl = %+v, want %q", out, piThinkingControlReasoningEffortNone)
+	}
+	if !SpecSupportsThinkingDisable(out[0]) {
+		t.Fatal("expected SpecSupportsThinkingDisable=true for PolyStrata spec with Efforts containing none")
+	}
+	lib.mu.Lock()
+	_, cachedBeforeProbe := lib.thinkingControls[localThinkingControlKey(polySpecWithNone)]
+	lib.mu.Unlock()
+	if cachedBeforeProbe {
+		t.Fatal("unprobed PolyStrata fallback must not be permanently cached in thinkingControls")
+	}
+
+	// 2. PolyStrata spec omitting "none" in Efforts still gets reasoning_effort_none
+	// without hitting /props, while SpecSupportsThinkingDisable remains false.
+	polySpecNoNone := DirectPiModelSpec{
+		Provider: "localmodels-lib-inkling",
+		Model:    "Inkling-2-Mini",
+		PiModel:  "localmodels-lib-inkling/Inkling-2-Mini",
+		BaseURL:  srv.URL + "/v1",
+		API:      "openai-completions",
+		Efforts:  []string{"low", "medium", "high"},
+		Engine:   "strata",
+	}
+	outNoNone := lib.enrichLocalSpecsThinkingControl(t.Context(), []DirectPiModelSpec{polySpecNoNone}, gen)
+	if propsHits.Load() != 0 {
+		t.Fatalf("strata spec hit /props %d times, want 0", propsHits.Load())
+	}
+	if len(outNoNone) != 1 || outNoNone[0].ThinkingControl != piThinkingControlReasoningEffortNone {
+		t.Fatalf("strata ThinkingControl = %+v, want %q", outNoNone, piThinkingControlReasoningEffortNone)
+	}
+	if SpecSupportsThinkingDisable(outNoNone[0]) {
+		t.Fatal("expected SpecSupportsThinkingDisable=false when Efforts omit none")
+	}
+
+	// 3. Subsequent reconcileProbes reporting an authoritative /v1/status
+	// thinking_control overrides the unprobed default (and updates cached entries),
+	// and EngineForModel fallback identifies PolyStrata even when spec.Engine is blank.
+	lib.mu.Lock()
+	lib.diskEngines["localmodels-lib-qwen/Qwen4-35B"] = "polystrata"
+	lib.polySlots["gemma-4-26b"] = polySlotResult{
+		target: probeTarget{baseURL: srv.URL},
+		slots:  4,
+		status: polyStatusProbeResult{
+			hasStatus:       true,
+			thinkingControl: piThinkingControlQwenChatTemplate,
+		},
+	}
+	lib.mu.Unlock()
+
+	outAfterProbe := lib.enrichLocalSpecsThinkingControl(t.Context(), []DirectPiModelSpec{polySpecWithNone}, gen)
+	if len(outAfterProbe) != 1 || outAfterProbe[0].ThinkingControl != piThinkingControlQwenChatTemplate {
+		t.Fatalf("probed PolyStrata ThinkingControl = %+v, want %q", outAfterProbe, piThinkingControlQwenChatTemplate)
+	}
+
+	// Authoritative /v1/status switching thinking_control to "none" overrides the
+	// previously cached qwen_chat_template entry as well.
+	lib.mu.Lock()
+	lib.polySlots["gemma-4-26b"] = polySlotResult{
+		target: probeTarget{baseURL: srv.URL},
+		slots:  4,
+		status: polyStatusProbeResult{
+			hasStatus:       true,
+			thinkingControl: piThinkingControlNone,
+		},
+	}
+	lib.mu.Unlock()
+	outAfterDisable := lib.enrichLocalSpecsThinkingControl(t.Context(), []DirectPiModelSpec{polySpecWithNone}, gen)
+	if len(outAfterDisable) != 1 || outAfterDisable[0].ThinkingControl != piThinkingControlNone {
+		t.Fatalf("probed PolyStrata ThinkingControl(none) = %+v, want %q", outAfterDisable, piThinkingControlNone)
+	}
+	if SpecSupportsThinkingDisable(outAfterDisable[0]) {
+		t.Fatal("expected SpecSupportsThinkingDisable=false when /v1/status reports thinking_control=none")
+	}
+
+	lib.mu.Lock()
+	lib.polySlots["gemma-4-26b"] = polySlotResult{
+		target: probeTarget{baseURL: srv.URL},
+		slots:  4,
+		status: polyStatusProbeResult{
+			hasStatus:       true,
+			thinkingControl: piThinkingControlQwenChatTemplate,
+		},
+	}
+	lib.mu.Unlock()
+	specViaEngineLookup := DirectPiModelSpec{
+		Provider: "localmodels-lib-qwen",
+		Model:    "Qwen4-35B",
+		PiModel:  "localmodels-lib-qwen/Qwen4-35B",
+		BaseURL:  srv.URL + "/v1",
+		API:      "openai-completions",
+		Efforts:  []string{"none", "low"},
+	}
+	outCached := lib.enrichLocalSpecsThinkingControl(t.Context(), []DirectPiModelSpec{specViaEngineLookup}, gen)
+	if propsHits.Load() != 0 {
+		t.Fatalf("EngineForModel PolyStrata spec hit /props %d times, want 0", propsHits.Load())
+	}
+	if len(outCached) != 1 || outCached[0].ThinkingControl != piThinkingControlQwenChatTemplate {
+		t.Fatalf("cached /v1/status ThinkingControl = %+v, want %q", outCached, piThinkingControlQwenChatTemplate)
 	}
 }
 

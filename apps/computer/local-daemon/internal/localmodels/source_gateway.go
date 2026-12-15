@@ -239,6 +239,7 @@ func (m *ModelSource) refreshByokMetadataWithGen(ctx context.Context, expectedGe
 	foundEngine := ""
 	foundNativeJSONSchema := ""
 	foundThinkingControl := ""
+	foundThinkingFromStatus := false
 	if private {
 		wantSlots := creds.Concurrency < minByokConcurrency
 		if statusInfo, ok := fetchPolyStrataStatus(probeCtx, m.httpClient, endpoint.BaseURL+endpoint.Path, endpoint.APIKey, private); ok {
@@ -248,24 +249,30 @@ func (m *ModelSource) refreshByokMetadataWithGen(ctx context.Context, expectedGe
 			if wantSlots && statusInfo.ServingSlots > 0 {
 				foundSlots = statusInfo.ServingSlots
 			}
-			if creds.Protocol == "openai-chat" && statusInfo.disablesNativeJSONSchema() {
-				foundNativeJSONSchema = piNativeJSONSchemaUnsupported
+			if creds.Protocol == "openai-chat" {
+				if detected := statusInfo.nativeJSONSchemaSupport(); detected != "" {
+					foundNativeJSONSchema = detected
+				}
+				if statusInfo.ThinkingControl != "" {
+					foundThinkingControl = statusInfo.ThinkingControl
+					foundThinkingFromStatus = true
+				}
 			}
 		}
-		wantThinking := creds.Protocol == "openai-chat" && creds.ThinkingControl == ""
-		if (wantSlots && foundSlots == 0) || wantThinking {
+		wantLlamaThinking := creds.Protocol == "openai-chat" && creds.ThinkingControl == "" && foundThinkingControl == ""
+		if (wantSlots && foundSlots == 0) || wantLlamaThinking {
 			if doc, definitiveNonLlama := fetchLlamaPropsDoc(probeCtx, m.httpClient, endpoint.BaseURL+endpoint.Path, endpoint.APIKey, private); doc != nil {
 				if wantSlots && foundSlots == 0 {
 					foundSlots = extractLlamaPropsSlots(doc, maxByokConcurrency)
 				}
-				if wantThinking {
+				if wantLlamaThinking {
 					if detected := classifyLlamaPropsThinkingControl(doc); detected != "" {
 						foundThinkingControl = detected
 					} else {
 						foundThinkingControl = piThinkingControlNone
 					}
 				}
-			} else if wantThinking && definitiveNonLlama {
+			} else if wantLlamaThinking && definitiveNonLlama {
 				foundThinkingControl = piThinkingControlNone
 			}
 		}
@@ -316,11 +323,14 @@ func (m *ModelSource) refreshByokMetadataWithGen(ctx context.Context, expectedGe
 		updated.Engine = foundEngine
 		changed = true
 	}
-	if foundThinkingControl != "" && updated.ThinkingControl == "" {
+	if foundThinkingControl != "" && updated.ThinkingControl != foundThinkingControl &&
+		(foundThinkingFromStatus || updated.ThinkingControl == "") {
 		updated.ThinkingControl = foundThinkingControl
 		changed = true
 	}
-	if foundNativeJSONSchema != "" && updated.NativeJSONSchema != foundNativeJSONSchema {
+	if foundNativeJSONSchema != "" &&
+		(updated.NativeJSONSchema != foundNativeJSONSchema ||
+			updated.NativeJSONSchemaProbeVersion != byokNativeJSONSchemaProbeVersion) {
 		updated.NativeJSONSchema = foundNativeJSONSchema
 		updated.NativeJSONSchemaProbeVersion = byokNativeJSONSchemaProbeVersion
 		changed = true
@@ -683,7 +693,13 @@ func (m *ModelSource) backfillByokThinkingControlWithGen(ctx context.Context, sn
 		close(done)
 	}()
 
-	detected := probeLlamaThinkingControl(ctx, m.httpClient, snapshot.BaseURL+snapshot.Path, snapshot.APIKey, private)
+	var detected string
+	if statusInfo, ok := fetchPolyStrataStatus(ctx, m.httpClient, snapshot.BaseURL+snapshot.Path, snapshot.APIKey, private); ok && statusInfo.ThinkingControl != "" {
+		detected = statusInfo.ThinkingControl
+	}
+	if detected == "" {
+		detected = probeLlamaThinkingControl(ctx, m.httpClient, snapshot.BaseURL+snapshot.Path, snapshot.APIKey, private)
+	}
 	if detected == "" {
 		m.mu.Lock()
 		if m.byokGeneration == expectedGen && m.byokThinkingProbedKey == probeKey {
@@ -795,8 +811,8 @@ func (m *ModelSource) backfillByokNativeJSONSchemaWithGen(ctx context.Context, s
 	if statusInfo, ok := fetchPolyStrataStatus(ctx, m.httpClient, endpoint.BaseURL+endpoint.Path, endpoint.APIKey, private); ok {
 		statusEngine = statusInfo.Engine
 		statusSlots = statusInfo.ServingSlots
-		if statusInfo.disablesNativeJSONSchema() {
-			detected = piNativeJSONSchemaUnsupported
+		if detectedStatus := statusInfo.nativeJSONSchemaSupport(); detectedStatus != "" {
+			detected = detectedStatus
 		}
 	}
 	if detected == "" {

@@ -293,7 +293,7 @@ type localModelPiProfileProvider interface {
 }
 
 type localModelNativeSchemaProvider interface {
-	SupportsNativeJSONSchema(piModel string) bool
+	SupportsNativeJSONSchema(piModel string, streaming bool) bool
 }
 
 type byokNativeSchemaProvider interface {
@@ -407,9 +407,9 @@ func (d *Daemon) resolveModelInvokeThinkingLevel(runtimeType, model, mode, reque
 }
 
 // piSupportsNativeJSONSchema reports whether runtimeType and model target a
-// managed local llama.cpp model or a probed openai-chat BYOK model that
-// enforces response_format json_schema (and streams incremental deltas when
-// streaming is true).
+// managed local llama.cpp model, a capability-probed local PolyStrata model,
+// or a probed openai-chat BYOK model that enforces response_format json_schema
+// (and streams incremental deltas when streaming is true).
 func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string, streaming bool) bool {
 	if runtimeType != "pi" {
 		return false
@@ -430,7 +430,7 @@ func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string, streaming
 		return false
 	}
 	if schemaProvider, ok := d.localModels.(localModelNativeSchemaProvider); ok {
-		return schemaProvider.SupportsNativeJSONSchema(normalized)
+		return schemaProvider.SupportsNativeJSONSchema(normalized, streaming)
 	}
 	return false
 }

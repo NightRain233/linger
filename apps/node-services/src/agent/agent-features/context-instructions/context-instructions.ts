@@ -116,23 +116,23 @@ export function assembleExecutionContextDeveloperInstructions(
     });
   }
   const compact = tier !== "full";
-  const staticParts: string[] = [
+  const staticParts: string[] = [];
+  if (input.contextKind !== "document" && tier === "minimal") {
+    staticParts.push(PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL);
+  }
+  staticParts.push(
     tier === "minimal"
       ? PERSONALITY_SPEC_MINIMAL
       : tier === "compact"
         ? PERSONALITY_SPEC_COMPACT
         : PERSONALITY_SPEC,
     renderTeamHubCommands(input, tier, shellDialect),
-  ];
-  if (input.contextKind !== "document") {
-    if (tier === "minimal") {
-      staticParts.push(PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL);
-    } else {
-      staticParts.push(
-        PERSONAL_CONTEXT_METHOD_STATIC,
-        compact ? PERSONAL_KNOWLEDGE_POLICY_COMPACT : PERSONAL_KNOWLEDGE_POLICY,
-      );
-    }
+  );
+  if (input.contextKind !== "document" && tier !== "minimal") {
+    staticParts.push(
+      PERSONAL_CONTEXT_METHOD_STATIC,
+      compact ? PERSONAL_KNOWLEDGE_POLICY_COMPACT : PERSONAL_KNOWLEDGE_POLICY,
+    );
   }
   staticParts.push(
     renderEnvironmentKnowledgeStatic(input.contextKind, tier, shellDialect),

@@ -15,6 +15,10 @@ import { LocalMcpRelay } from "../../../src/agent/runner-gateway/local-mcp-relay
 import { CONSTRAINED_LOCAL_PRESENCE_HOLD_MS } from "../../../src/agent/runner-gateway/model-queue.js";
 import { RunnerModelInvokeYieldedError } from "../../../src/agent/runner-gateway/runner-model-invocation.js";
 import { modelCallPolicies } from "../../../src/model-tasks.js";
+import {
+  STATIC_PREFIX_END_MARKER,
+  STATIC_PREFIX_SHARED_SLOT_MARKER,
+} from "../../../src/agent/prompt/index.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 
 import {
@@ -1157,6 +1161,159 @@ describe("RunnerGateway", () => {
         }),
       );
       await operation.result;
+    },
+  );
+
+  it.each([
+    { daemonVersion: "0.79.0", preserveMarker: false },
+    { daemonVersion: "0.80.0", preserveMarker: true },
+    { daemonVersion: "dev", preserveMarker: true },
+  ])(
+    "gates STATIC_PREFIX_SHARED_SLOT_MARKER in provider.prepare, operation.prepare, and operation.start by Computer version ($daemonVersion)",
+    async ({ daemonVersion, preserveMarker }) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        createId: sequenceIds(),
+      });
+      const peer = new RecordingPeer();
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        { ...contextHello(), daemon_version: daemonVersion },
+        defaultAgentPlacement({ workspaceGrantId: "grant-owner" }),
+      );
+      try {
+        const context = localContextViewIdentity();
+        const baseInstructions = [
+          "<execution-responsibility>\nCarry work through verification.\n</execution-responsibility>",
+          STATIC_PREFIX_SHARED_SLOT_MARKER,
+          "Static base rules",
+          STATIC_PREFIX_END_MARKER,
+          "Dynamic base tail",
+        ].join("\n\n");
+        const developerInstructions = [
+          STATIC_PREFIX_SHARED_SLOT_MARKER,
+          "Static developer rules",
+          STATIC_PREFIX_END_MARKER,
+          "Dynamic developer tail",
+        ].join("\n\n");
+        const expectedBase = preserveMarker
+          ? baseInstructions
+          : [
+              "<execution-responsibility>\nCarry work through verification.\n</execution-responsibility>",
+              "Static base rules",
+              STATIC_PREFIX_END_MARKER,
+              "Dynamic base tail",
+            ].join("\n\n");
+        const expectedDeveloper = preserveMarker
+          ? developerInstructions
+          : [
+              "Static developer rules",
+              STATIC_PREFIX_END_MARKER,
+              "Dynamic developer tail",
+            ].join("\n\n");
+        const sessionOptions = {
+          thread_name: "Reviewer",
+          base_instructions: baseInstructions,
+          developer_instructions: developerInstructions,
+        };
+        const prepareTarget = {
+          tenantId: context.tenantId,
+          agentId: context.agentId,
+          runnerId: context.computerId,
+          ownerActorId: "actor-alice",
+          workspaceGrantId: context.workspaceGrantId,
+          executionContextKey: context.executionContextKey,
+          runtimeInstanceId: context.runtimeInstanceId,
+        };
+
+        expect(
+          gateway.prepareProvider(prepareTarget, {
+            runtime: { type: "codex" },
+            sessionOptions,
+            session: { threadId: "thread-existing" },
+            contextViewRef: { view_digest: context.viewDigest },
+          }),
+        ).toBeDefined();
+        const providerPrepare = peer.sent.find(
+          (envelope) =>
+            envelope.type === "prepare" && envelope.target === "provider",
+        );
+        if (
+          providerPrepare?.type !== "prepare" ||
+          providerPrepare.target !== "provider"
+        ) {
+          throw new Error("Expected provider.prepare");
+        }
+        expect(providerPrepare.session_options.base_instructions).toBe(
+          expectedBase,
+        );
+        expect(providerPrepare.session_options.developer_instructions).toBe(
+          expectedDeveloper,
+        );
+
+        const baseTarget = contextRunTarget(context, [
+          {
+            name: "teamhub",
+            relay_url: "https://agent.test/v1/local-mcp-relay/relay-slot-gate",
+            relay_token: "r".repeat(32),
+            tool_names: ["send_message"],
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+          },
+        ]);
+        const operation = await gateway.startOperation({
+          ...baseTarget,
+          request: {
+            ...baseTarget.request,
+            session_options: sessionOptions,
+          },
+        });
+        const opPrepare = peer.sent.find(
+          (envelope) =>
+            envelope.type === "prepare" && envelope.target === "operation",
+        );
+        const start = peer.sent.find(
+          (envelope) => envelope.type === "operation.start",
+        );
+        if (
+          opPrepare?.type !== "prepare" ||
+          opPrepare.target !== "operation" ||
+          start?.type !== "operation.start"
+        ) {
+          throw new Error("Expected operation.prepare and operation.start");
+        }
+        expect(opPrepare.session_options.base_instructions).toBe(expectedBase);
+        expect(opPrepare.session_options.developer_instructions).toBe(
+          expectedDeveloper,
+        );
+        expect(start.request.session_options.base_instructions).toBe(
+          expectedBase,
+        );
+        expect(start.request.session_options.developer_instructions).toBe(
+          expectedDeveloper,
+        );
+
+        await connection.receive(
+          event(start, 1, {
+            type: "operation.accepted",
+            command_id: start.command_id,
+            runner_pid: 100,
+          }),
+        );
+        await connection.receive(
+          event(start, 2, {
+            type: "operation.completed",
+            result: {
+              type: "run",
+              final_response: "done",
+              session: { thread_id: "thread-1" },
+            },
+          }),
+        );
+        await operation.result;
+      } finally {
+        connection.disconnect();
+      }
     },
   );
 
